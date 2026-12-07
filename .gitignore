@@ -1,0 +1,17 @@
+# Your network: copy wifi_credentials.example.h to wifi_credentials.h (never committed)
+wifi_credentials.h
+
+# Build output (Pico SDK, ESP-IDF, host tests)
+build/
+*.o
+*.exe
+tests/test_wifi_conn_mgr
+
+# ESP-IDF: generated from sdkconfig.defaults and the target on each machine
+sdkconfig
+sdkconfig.old
+managed_components/
+
+# Editors and Python
+.vscode/
+__pycache__/
