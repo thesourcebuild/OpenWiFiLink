@@ -1,4 +1,4 @@
-# wifi_conn_mgr: Wi-Fi connection manager
+# Embedded Wi-Fi connection manager
 
 One state machine owns the station's Wi-Fi connection: it joins, backs off with jitter after
 a failure, waits for the driver's own recovery, and restarts the radio after repeated
@@ -40,9 +40,9 @@ retry_ms=1430`), and prints the status lines every 30 s.
 
 | Example | Board | Build |
 |---|---|---|
-| [examples/basic](examples/basic) | ESP32, Pico W / Pico 2 W, UNO R4 WiFi | Arduino IDE: **File → Examples → wifi_conn_mgr → basic**; set `WIFI_SSID` and `WIFI_PASSWORD` in the sketch |
-| [examples-pico/basic](examples-pico/basic) | Pico W (`pico_w`), Pico 2 W (`-DPICO_BOARD=pico2_w`) | `cmake -B build -G Ninja && cmake --build build`, then copy `build/wifi_conn_mgr_basic.uf2` to the board |
-| [examples-esp-idf/basic](examples-esp-idf/basic) | ESP-IDF targets with WiFi | `idf.py set-target <target>`, `idf.py build flash monitor` |
+| [examples/arduino/basic](examples/arduino/basic) | ESP32, Pico W / Pico 2 W, UNO R4 WiFi | Arduino IDE: **File → Examples → wifi_conn_mgr → arduino → basic**; set `WIFI_SSID` and `WIFI_PASSWORD` in the sketch |
+| [examples/pico/basic](examples/pico/basic) | Pico W (`pico_w`), Pico 2 W (`-DPICO_BOARD=pico2_w`) | `cmake -B build -G Ninja && cmake --build build`, then copy `build/wifi_conn_mgr_basic.uf2` to the board |
+| [examples/esp-idf/basic](examples/esp-idf/basic) | ESP-IDF targets with WiFi | `idf.py set-target <target>`, `idf.py build flash monitor` |
 
 The Pico SDK and ESP-IDF examples take the network from `wifi_credentials.h`: copy
 `wifi_credentials.example.h` to `wifi_credentials.h` next to it and set your network there.
@@ -378,6 +378,30 @@ run with any MicroPython (the unix or windows port), from `tests/`:
 micropython test_wifi_conn_mgr.py
 ```
 
+## Contributions
+
+Contributions of all sizes are warmly welcome!. Please feel free to:
+
+- Report issues using [the issue guide](docs/create_a_issue.md)
+- Submit pull requests
+- Improve documentation
+- Suggest new features
+- Start a discussion
+
+Let's make the library better for everyone.
+
+---
+
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT License — see ['LICENSE'](LICENSE) file and source file headers.
+
+---
+
+## Author
+
+Muhammad Hassaan Shah
+
+- GitHub: [@thesourcebuild](https://github.com/thesourcebuild)
+- Project: [github.com/thesourcebuild/wifi_conn_mgr](https://github.com/thesourcebuild/wifi_conn_mgr)
+

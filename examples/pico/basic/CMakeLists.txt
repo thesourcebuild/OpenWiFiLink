@@ -30,7 +30,7 @@ project(wifi_conn_mgr_basic C CXX ASM)
 pico_sdk_init()
 
 # wifi_conn_mgr: the core, the status lines and the Pico W port (ports/pico_w).
-add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../ports/pico_w wifi_conn_mgr)
+add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../../ports/pico_w wifi_conn_mgr)
 
 add_executable(wifi_conn_mgr_basic main.c)
 
