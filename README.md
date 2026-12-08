@@ -28,10 +28,29 @@ application.
 |---|---|
 | Pico SDK | `add_subdirectory(<wifi_conn_mgr>/ports/pico_w wifi_conn_mgr)` after `pico_sdk_init()`, then link `wifi_conn_mgr_pico_w` and a `pico_cyw43_arch_lwip_*` library |
 | ESP-IDF | `set(EXTRA_COMPONENT_DIRS <wifi_conn_mgr>/ports/esp_idf/wifi_conn_mgr)` before `project()`, then add `wifi_conn_mgr` to `main`'s `REQUIRES` |
-| Arduino | the repository is an Arduino library: put it in your `libraries` folder (or **Sketch → Include Library → Add .ZIP Library**), then `#include <wifi_conn_mgr_arduino.h>` |
+| Arduino | the repository is an Arduino library (see **Arduino IDE** below), then `#include <wifi_conn_mgr_arduino.h>` |
 | MicroPython | copy `micropython/wifi_conn_mgr.py` to the board |
 
 As a git submodule: `git submodule add https://github.com/thesourcebuild/wifi_conn_mgr.git`.
+
+### Arduino IDE
+
+1. Install the board's core: Arduino ESP32 core 3.0 or later, arduino-pico (Pico W /
+   Pico 2 W) or Arduino UNO R4 Boards (UNO R4 WiFi).
+2. Put the repository in your Arduino `libraries` folder as `wifi_conn_mgr`, with
+   `git clone https://github.com/thesourcebuild/wifi_conn_mgr.git` there or
+   **Sketch → Include Library → Add .ZIP Library**. The IDE builds only `src/`, so the
+   other folders don't get in the way.
+
+   | OS | Folder |
+   |---|---|
+   | Windows | `Documents\Arduino\libraries\wifi_conn_mgr\` |
+   | macOS | `~/Documents/Arduino/libraries/wifi_conn_mgr/` |
+   | Linux | `~/Arduino/libraries/wifi_conn_mgr/` |
+
+3. Open **File → Examples → wifi_conn_mgr → arduino → basic** and set `WIFI_SSID` and
+   `WIFI_PASSWORD`.
+4. Select the board and port, upload, and open the Serial Monitor at 115200 baud.
 
 ## Examples
 
