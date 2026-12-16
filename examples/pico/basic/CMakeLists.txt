@@ -25,27 +25,27 @@ set(PICO_BOARD pico_w CACHE STRING "Board type")
 # Pull in the Raspberry Pi Pico SDK (must be before project)
 include(pico_sdk_import.cmake)
 
-project(wifi_conn_mgr_basic C CXX ASM)
+project(owlink_basic C CXX ASM)
 
 pico_sdk_init()
 
-# wifi_conn_mgr: the core, the status lines and the Pico W port (ports/pico_w).
-add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../../ports/pico_w wifi_conn_mgr)
+# OpenWiFiLink: the core, the status lines and the Pico W port (ports/pico_w).
+add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../../ports/pico_w owlink)
 
-add_executable(wifi_conn_mgr_basic main.c)
+add_executable(owlink_basic main.c)
 
 # lwipopts.h and wifi_credentials.h
-target_include_directories(wifi_conn_mgr_basic PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+target_include_directories(owlink_basic PRIVATE ${CMAKE_CURRENT_LIST_DIR})
 
-target_link_libraries(wifi_conn_mgr_basic
+target_link_libraries(owlink_basic
         pico_stdlib
         pico_cyw43_arch_lwip_threadsafe_background
-        wifi_conn_mgr_pico_w
+        owlink_pico_w
         )
 
 # The serial output goes over USB.
-pico_enable_stdio_usb(wifi_conn_mgr_basic 1)
-pico_enable_stdio_uart(wifi_conn_mgr_basic 0)
+pico_enable_stdio_usb(owlink_basic 1)
+pico_enable_stdio_uart(owlink_basic 0)
 
 # .uf2, .bin, .hex and .dis next to the .elf
-pico_add_extra_outputs(wifi_conn_mgr_basic)
+pico_add_extra_outputs(owlink_basic)

@@ -1,6 +1,6 @@
 /**
  * @file main.c
- * @brief wifi_conn_mgr on the Pico W / Pico 2 W (Pico SDK): keeps the board on your Wi-Fi
+ * @brief OpenWiFiLink on the Pico W / Pico 2 W (Pico SDK): keeps the board on your Wi-Fi
  *        network, logs every event and prints the status lines every 30 s over USB serial.
  *
  * SPDX-License-Identifier: MIT
@@ -18,9 +18,9 @@
 #endif
 #endif
 #include "wifi_credentials.h"
-#include "wifi_conn_mgr.h"
-#include "wifi_conn_mgr_pico_w.h"
-#include "wifi_conn_mgr_status.h"
+#include "owlink.h"
+#include "owlink_pico_w.h"
+#include "owlink_status.h"
 
 /* How often the status lines are printed. */
 #define STATUS_PERIOD_MS 30000U
@@ -28,7 +28,7 @@
 /* How long main() waits for a USB serial monitor. */
 #define USB_WAIT_MS 3000U
 
-static wifi_conn_mgr_t s_wifi;
+static owlink_t s_wifi;
 
 static uint32_t now_ms(void)
 {
@@ -36,26 +36,26 @@ static uint32_t now_ms(void)
 }
 
 /* The manager's events, as one log line each, and the address once connected. Runs inside
- * wifi_conn_mgr_poll(), in the superloop. */
-static void wifi_event(void *user, const wifi_conn_mgr_event_t *event)
+ * owlink_poll(), in the superloop. */
+static void wifi_event(void *user, const owlink_event_t *event)
 {
-  wifi_conn_mgr_info_t info;
+  owlink_info_t info;
 
   (void)user;
-  printf("WIFI %s", wifi_conn_mgr_event_name(event->id));
-  if (event->reason != WIFI_CONN_MGR_REASON_NONE)
+  printf("WIFI %s", owlink_event_name(event->id));
+  if (event->reason != OWLINK_REASON_NONE)
   {
-    printf(" reason=%s", wifi_conn_mgr_reason_name(event->reason));
+    printf(" reason=%s", owlink_reason_name(event->reason));
   }
-  if (event->id == WIFI_CONN_MGR_EVENT_FAILED)
+  if (event->id == OWLINK_EVENT_FAILED)
   {
     printf(" code=%ld retry_ms=%lu", (long)event->raw, (unsigned long)event->retry_ms);
   }
   printf("\n");
 
-  if (event->id == WIFI_CONN_MGR_EVENT_CONNECTED)
+  if (event->id == OWLINK_EVENT_CONNECTED)
   {
-    wifi_conn_mgr_get_info(&s_wifi, &info);
+    owlink_get_info(&s_wifi, &info);
     printf("WiFi connected. IP: %u.%u.%u.%u\n", (unsigned int)info.ip[0],
            (unsigned int)info.ip[1], (unsigned int)info.ip[2], (unsigned int)info.ip[3]);
   }
@@ -71,7 +71,7 @@ static void print_line(void *ctx, const char *line)
 int main(void)
 {
   int result = -1; /* main() returns only when the WiFi chip could not be initialised */
-  wifi_conn_mgr_port_t port;
+  owlink_port_t port;
   uint32_t start;
   uint32_t status_ms;
 
@@ -81,7 +81,7 @@ int main(void)
   {
     /* waiting for a USB serial monitor */
   }
-  printf("\nwifi_conn_mgr basic example\n");
+  printf("\nOpenWiFiLink basic example\n");
 
   if (cyw43_arch_init() != 0)
   {
@@ -89,28 +89,28 @@ int main(void)
   }
   else
   {
-    wifi_conn_mgr_pico_w_port(&port);
-    if (!wifi_conn_mgr_init(&s_wifi, &port, NULL, WIFI_SSID, WIFI_PASSWORD))
+    owlink_pico_w_port(&port);
+    if (!owlink_init(&s_wifi, &port, NULL, WIFI_SSID, WIFI_PASSWORD))
     {
-      printf("wifi_conn_mgr_init failed\n");
+      printf("owlink_init failed\n");
     }
     else
     {
-      wifi_conn_mgr_set_event_cb(&s_wifi, wifi_event, NULL);
+      owlink_set_event_cb(&s_wifi, wifi_event, NULL);
       /* The boot bring-up; after repeated failures the manager restarts the radio itself. */
       cyw43_arch_enable_sta_mode();
       printf("Connecting to %s ...\n", WIFI_SSID);
-      wifi_conn_mgr_start(&s_wifi);
+      owlink_start(&s_wifi);
 
-      /* Superloop: nothing blocks (wifi_conn_mgr_poll() limits its own rate). */
+      /* Superloop: nothing blocks (owlink_poll() limits its own rate). */
       status_ms = now_ms();
       while (true)
       {
-        (void)wifi_conn_mgr_poll(&s_wifi);
+        (void)owlink_poll(&s_wifi);
         if ((now_ms() - status_ms) >= STATUS_PERIOD_MS)
         {
           status_ms = now_ms();
-          wifi_conn_mgr_status_lines(&s_wifi, print_line, NULL);
+          owlink_status_lines(&s_wifi, print_line, NULL);
           printf("\n");
         }
       }

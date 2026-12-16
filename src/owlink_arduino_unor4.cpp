@@ -1,7 +1,7 @@
 /**
- * @file wifi_conn_mgr_arduino_unor4.cpp
- * @brief wifi_conn_mgr port for the Arduino UNO R4 WiFi (WiFiS3; see
- *        wifi_conn_mgr_arduino.h).
+ * @file owlink_arduino_unor4.cpp
+ * @brief OpenWiFiLink port for the Arduino UNO R4 WiFi (WiFiS3; see
+ *        owlink_arduino.h).
  *
  * Every WiFiS3 call is a serial exchange with the board's ESP32-S3 module, which runs
  * Arduino's bridge firmware. Its status is a value cached by the firmware's own event
@@ -17,18 +17,18 @@
 #include <Arduino.h>
 #include <WiFiS3.h>
 #include <Modem.h>
-#include "wifi_conn_mgr_map.h"
-#include "wifi_conn_mgr_arduino.h"
+#include "owlink_map.h"
+#include "owlink_arduino.h"
 
-/* wifi_conn_mgr_map.c uses these numbers: a library that renumbers fails the build here. */
-static_assert(WL_IDLE_STATUS == WIFI_CONN_MGR_WL_IDLE_STATUS, "WiFiS3 statuses changed");
-static_assert(WL_NO_SSID_AVAIL == WIFI_CONN_MGR_WL_NO_SSID_AVAIL, "WiFiS3 statuses changed");
-static_assert(WL_SCAN_COMPLETED == WIFI_CONN_MGR_WL_SCAN_COMPLETED, "WiFiS3 statuses changed");
-static_assert(WL_CONNECTED == WIFI_CONN_MGR_WL_CONNECTED, "WiFiS3 statuses changed");
-static_assert(WL_CONNECT_FAILED == WIFI_CONN_MGR_WL_CONNECT_FAILED, "WiFiS3 statuses changed");
-static_assert(WL_CONNECTION_LOST == WIFI_CONN_MGR_WL_CONNECTION_LOST, "WiFiS3 statuses changed");
-static_assert(WL_DISCONNECTED == WIFI_CONN_MGR_WL_DISCONNECTED, "WiFiS3 statuses changed");
-static_assert(WL_NO_MODULE == WIFI_CONN_MGR_WL_NO_MODULE, "WiFiS3 statuses changed");
+/* owlink_map.c uses these numbers: a library that renumbers fails the build here. */
+static_assert(WL_IDLE_STATUS == OWLINK_WL_IDLE_STATUS, "WiFiS3 statuses changed");
+static_assert(WL_NO_SSID_AVAIL == OWLINK_WL_NO_SSID_AVAIL, "WiFiS3 statuses changed");
+static_assert(WL_SCAN_COMPLETED == OWLINK_WL_SCAN_COMPLETED, "WiFiS3 statuses changed");
+static_assert(WL_CONNECTED == OWLINK_WL_CONNECTED, "WiFiS3 statuses changed");
+static_assert(WL_CONNECT_FAILED == OWLINK_WL_CONNECT_FAILED, "WiFiS3 statuses changed");
+static_assert(WL_CONNECTION_LOST == OWLINK_WL_CONNECTION_LOST, "WiFiS3 statuses changed");
+static_assert(WL_DISCONNECTED == OWLINK_WL_DISCONNECTED, "WiFiS3 statuses changed");
+static_assert(WL_NO_MODULE == OWLINK_WL_NO_MODULE, "WiFiS3 statuses changed");
 
 /* Turn off the module's own reconnect (its Arduino-ESP32 core's auto-reconnect, on by
  * default), so the manager is the only owner. The firmware's +RECONNECT command calls
@@ -76,12 +76,12 @@ static bool unor4_has_address(void)
 /* A status read the module doesn't answer returns 0, the same as idle (WiFi.cpp:558-567).
  * The address (+IPSTA, the module's WiFi.localIP(), read live) costs two more exchanges,
  * so it is read only while the status is 3. */
-static void unor4_link_status(void *ctx, wifi_conn_mgr_link_status_t *out)
+static void unor4_link_status(void *ctx, owlink_link_status_t *out)
 {
   int32_t status = (int32_t)WiFi.status();
 
   (void)ctx;
-  wifi_conn_mgr_wl_link(status, (status == WL_CONNECTED) ? unor4_has_address() : false, out);
+  owlink_wl_link(status, (status == WL_CONNECTED) ? unor4_has_address() : false, out);
 }
 
 /* +SOFTRESETWIFI: the module stops and deletes every socket (a server the sketch began
@@ -107,7 +107,7 @@ static uint32_t unor4_rand32(void *ctx)
   return ((uint32_t)random(0x10000L) << 16) | (uint32_t)random(0x10000L);
 }
 
-static void unor4_info(void *ctx, wifi_conn_mgr_info_t *out)
+static void unor4_info(void *ctx, owlink_info_t *out)
 {
   IPAddress ip = WiFi.localIP();
 
@@ -124,7 +124,7 @@ static void unor4_info(void *ctx, wifi_conn_mgr_info_t *out)
   }
 }
 
-bool wifi_conn_mgr_arduino_port(wifi_conn_mgr_port_t *port)
+bool owlink_arduino_port(owlink_port_t *port)
 {
   bool ok = false;
 

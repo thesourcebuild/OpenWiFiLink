@@ -1,14 +1,14 @@
-# wifi_conn_mgr scenarios
+# OpenWiFiLink scenarios
 
 The tested behaviour, one row per scenario. Two tests implement every row and name its ID:
 
-- `tests/test_wifi_conn_mgr.c`: the C core, the port rules in `wifi_conn_mgr_map.c` and the
+- `tests/test_owlink.c`: the C core, the port rules in `owlink_map.c` and the
   status lines;
-- `tests/test_wifi_conn_mgr.py`: the MicroPython twin.
+- `tests/test_owlink.py`: the MicroPython twin.
 
 A scenario that changes goes into both tests. The port rules M02, M03 and M06 are C only
 (MicroPython has no ESP-IDF event record and no UNO R4), as is C04 (no NULL in Python); the
-P rows are MicroPython only. The status lines (C rows) are `wifi_conn_mgr_status.c` in C and
+P rows are MicroPython only. The status lines (C rows) are `owlink_status.c` in C and
 `status_lines()` in Python.
 
 **Conventions.** Times are milliseconds on a fake clock. The configuration is the default
@@ -49,7 +49,7 @@ is what the fake port's `link_status()` returns from then on. The backoff delay 
 | S25 | connected, then: link JOINING, then link DOWN / link FAILED AUTH_FAILED raw 202 / `stop()`; and 5 drops and reconnects | DISCONNECTED (LINK_LOST) just before LINK_INTERRUPTED, and none when RECOVERING then fails / DISCONNECTED (AUTH_FAILED, raw 202) after `leave()` and just before FAILED / DISCONNECTED (NONE) just before STOPPED; exactly 5 DISCONNECTED, 5 disconnects counted |
 | S26 | join timeout 1000: 5 JOIN_TIMEOUTs (a restart due); `stop()` during the backoff; `start()`; FAILED AUTH_FAILED | the first backoff again (500 with `rand32()` 0) and no radio restart: `stop()` resets the backoff and the escalation count |
 
-## Port rules (`wifi_conn_mgr_map.c`)
+## Port rules (`owlink_map.c`)
 
 | ID | Scenario | Expected |
 |---|---|---|
@@ -60,7 +60,7 @@ is what the fake port's `link_status()` returns from then on. The backoff delay 
 | M05 | cyw43: arm; 1; 0; disarm; 0; arm; 3; 0 | JOINING; FAILED CONNECT_FAILED raw 0; DOWN; UP (disarms); DOWN |
 | M06 | UNO R4 status 0; 3 with / without address; 1; 4; 5; 6; 2, 7, 8, 9; 255 | DOWN; UP / NO_IP; AP_NOT_FOUND; CONNECT_FAILED; LINK_LOST; DOWN; DOWN; DRIVER_ERROR |
 
-## MicroPython twin only (`wifi_conn_mgr.py`)
+## MicroPython twin only (`owlink.py`)
 
 | ID | Scenario | Expected |
 |---|---|---|
@@ -72,7 +72,7 @@ is what the fake port's `link_status()` returns from then on. The backoff delay 
 | P06 | `radio_restart()` on rp2 / ESP32 | `deinit()` then `active(True)` (chip off, then up) / `active(False)` then `active(True)` |
 | P07 | `link_for()`: no WLAN (a port without WiFi); the cyw43 driver; the ESP32 port's `WLAN`; another driver | CONNECTED through the host's network; the cyw43 link; the ESP32 link; `ValueError` |
 
-## Status lines (`wifi_conn_mgr_status.c`)
+## Status lines (`owlink_status.c`)
 
 | ID | Scenario | Expected |
 |---|---|---|

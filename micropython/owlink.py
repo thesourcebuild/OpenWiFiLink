@@ -10,7 +10,7 @@ library's; SCENARIOS.md lists the behaviour both implement, and the tests name i
 
     wlan = network.WLAN(network.STA_IF)
     wlan.active(True)                        # the boot bring-up, before link_for()
-    wifi = WifiConnMgr(link_for(wlan), SSID, PASSWORD)
+    wifi = OWLink(link_for(wlan), SSID, PASSWORD)
     wifi.start()
     while True:
         wait_ms = wifi.poll()                # limits its own rate: call it on every pass
@@ -318,7 +318,7 @@ def link_for(wlan, platform=None):
     raise ValueError("no WiFi link for the %s driver" % driver)
 
 
-class WifiConnMgr:
+class OWLink:
     """The manager (README.md describes the transition table this class implements row by
     row). now_ms, ticks_diff and rand32 can be injected, for the
     tests: now_ms returns ticks that wrap at a port-defined period, and ticks_diff is the
@@ -657,12 +657,12 @@ _HINTS = {
 
 def reason_hint(reason):
     """What to check after a failure that needs the user, or None (as the C
-    wifi_conn_mgr_reason_hint())."""
+    owlink_reason_hint())."""
     return _HINTS.get(reason)
 
 
 def status_lines(wifi):
-    """The status as text lines, the same as the C wifi_conn_mgr_status_lines(): for a
+    """The status as text lines, the same as the C owlink_status_lines(): for a
     console, a log or a CLI command. The password is never part of the text."""
     st = wifi.status()
     info = wifi.info()

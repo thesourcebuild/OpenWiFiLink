@@ -5,7 +5,7 @@ wifi_credentials.h
 build/
 *.o
 *.exe
-tests/test_wifi_conn_mgr
+tests/test_owlink
 
 # ESP-IDF: generated from sdkconfig.defaults and the target on each machine
 sdkconfig

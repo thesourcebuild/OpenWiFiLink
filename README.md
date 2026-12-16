@@ -1,54 +1,58 @@
-# Embedded Wi-Fi connection manager
+# OpenWiFiLink: Embedded Wi-Fi connection manager
 
 One state machine owns the station's Wi-Fi connection: it joins, backs off with jitter after
 a failure, waits for the driver's own recovery, and restarts the radio after repeated
 failures that a restart can help with. It never reboots the board. Nothing else in the
 firmware reconnects, so there is one owner.
 
-- **Core:** `src/wifi_conn_mgr.{h,c}`, plain C99 with static memory (MISRA C:2012 rules 15.5
+- **Core:** `src/owlink.{h,c}`, plain C99 with static memory (MISRA C:2012 rules 15.5
   and 17.2: one `return` per function, no recursion). Runs from a bare-metal superloop or
   an RTOS task.
-- **Port rules:** `src/wifi_conn_mgr_map.{h,c}`, the platforms' codes and the ports' rules
+- **Port rules:** `src/owlink_map.{h,c}`, the platforms' codes and the ports' rules
   as pure functions, so the host tests run the code the ports use.
-- **Status lines:** `src/wifi_conn_mgr_status.{h,c}`, the status as text lines for a
+- **Status lines:** `src/owlink_status.{h,c}`, the status as text lines for a
   console, a log or a CLI command.
 - **Ports:** `ports/pico_w` (Pico SDK), `ports/esp_idf` (ESP-IDF), and the Arduino port in
   `src/` (the Arduino ESP32 core, arduino-pico and the UNO R4 WiFi).
-- **MicroPython twin:** `micropython/wifi_conn_mgr.py`, for the cyw43 (Pico W, Pico 2 W) and
+- **MicroPython twin:** `micropython/owlink.py`, for the cyw43 (Pico W, Pico 2 W) and
   ESP32 drivers: the same states, transitions, reasons, backoff, escalation and status lines.
-- **Tests:** `tests/test_wifi_conn_mgr.c` and `tests/test_wifi_conn_mgr.py` implement every
+- **Tests:** `tests/test_owlink.c` and `tests/test_owlink.py` implement every
   row of [SCENARIOS.md](SCENARIOS.md), so a scenario that changes goes into both.
 
 It keeps the connection; it doesn't provision. The SSID and password come from the
 application.
 
+In the code it is `owlink` (OpenWiFiLink): the files, the functions and the types start
+with `owlink_`, the macros and constants with `OWLINK_`, and the MicroPython class is
+`owlink.OWLink`.
+
 ## Getting it
 
 | Platform | How |
 |---|---|
-| Pico SDK | `add_subdirectory(<wifi_conn_mgr>/ports/pico_w wifi_conn_mgr)` after `pico_sdk_init()`, then link `wifi_conn_mgr_pico_w` and a `pico_cyw43_arch_lwip_*` library |
-| ESP-IDF | `set(EXTRA_COMPONENT_DIRS <wifi_conn_mgr>/ports/esp_idf/wifi_conn_mgr)` before `project()`, then add `wifi_conn_mgr` to `main`'s `REQUIRES` |
-| Arduino | the repository is an Arduino library (see **Arduino IDE** below), then `#include <wifi_conn_mgr_arduino.h>` |
-| MicroPython | copy `micropython/wifi_conn_mgr.py` to the board |
+| Pico SDK | `add_subdirectory(<OpenWiFiLink>/ports/pico_w owlink)` after `pico_sdk_init()`, then link `owlink_pico_w` and a `pico_cyw43_arch_lwip_*` library |
+| ESP-IDF | `set(EXTRA_COMPONENT_DIRS <OpenWiFiLink>/ports/esp_idf/owlink)` before `project()`, then add `owlink` to `main`'s `REQUIRES` |
+| Arduino | the repository is an Arduino library (see **Arduino IDE** below), then `#include <owlink_arduino.h>` |
+| MicroPython | copy `micropython/owlink.py` to the board |
 
-As a git submodule: `git submodule add https://github.com/thesourcebuild/wifi_conn_mgr.git`.
+As a git submodule: `git submodule add https://github.com/thesourcebuild/OpenWiFiLink.git`.
 
 ### Arduino IDE
 
 1. Install the board's core: Arduino ESP32 core 3.0 or later, arduino-pico (Pico W /
    Pico 2 W) or Arduino UNO R4 Boards (UNO R4 WiFi).
-2. Put the repository in your Arduino `libraries` folder as `wifi_conn_mgr`, with
-   `git clone https://github.com/thesourcebuild/wifi_conn_mgr.git` there or
+2. Put the repository in your Arduino `libraries` folder as `OpenWiFiLink`, with
+   `git clone https://github.com/thesourcebuild/OpenWiFiLink.git` there or
    **Sketch → Include Library → Add .ZIP Library**. The IDE builds only `src/`, so the
    other folders don't get in the way.
 
    | OS | Folder |
    |---|---|
-   | Windows | `Documents\Arduino\libraries\wifi_conn_mgr\` |
-   | macOS | `~/Documents/Arduino/libraries/wifi_conn_mgr/` |
-   | Linux | `~/Arduino/libraries/wifi_conn_mgr/` |
+   | Windows | `Documents\Arduino\libraries\OpenWiFiLink\` |
+   | macOS | `~/Documents/Arduino/libraries/OpenWiFiLink/` |
+   | Linux | `~/Arduino/libraries/OpenWiFiLink/` |
 
-3. Open **File → Examples → wifi_conn_mgr → arduino → basic** and set `WIFI_SSID` and
+3. Open **File → Examples → OpenWiFiLink → arduino → basic** and set `WIFI_SSID` and
    `WIFI_PASSWORD`.
 4. Select the board and port, upload, and open the Serial Monitor at 115200 baud.
 
@@ -59,8 +63,8 @@ retry_ms=1430`), and prints the status lines every 30 s.
 
 | Example | Board | Build |
 |---|---|---|
-| [examples/arduino/basic](examples/arduino/basic) | ESP32, Pico W / Pico 2 W, UNO R4 WiFi | Arduino IDE: **File → Examples → wifi_conn_mgr → arduino → basic**; set `WIFI_SSID` and `WIFI_PASSWORD` in the sketch |
-| [examples/pico/basic](examples/pico/basic) | Pico W (`pico_w`), Pico 2 W (`-DPICO_BOARD=pico2_w`) | `cmake -B build -G Ninja && cmake --build build`, then copy `build/wifi_conn_mgr_basic.uf2` to the board |
+| [examples/arduino/basic](examples/arduino/basic) | ESP32, Pico W / Pico 2 W, UNO R4 WiFi | Arduino IDE: **File → Examples → OpenWiFiLink → arduino → basic**; set `WIFI_SSID` and `WIFI_PASSWORD` in the sketch |
+| [examples/pico/basic](examples/pico/basic) | Pico W (`pico_w`), Pico 2 W (`-DPICO_BOARD=pico2_w`) | `cmake -B build -G Ninja && cmake --build build`, then copy `build/owlink_basic.uf2` to the board |
 | [examples/esp-idf/basic](examples/esp-idf/basic) | ESP-IDF targets with WiFi | `idf.py set-target <target>`, `idf.py build flash monitor` |
 
 The Pico SDK and ESP-IDF examples take the network from `wifi_credentials.h`: copy
@@ -85,9 +89,9 @@ code: `AUTH_FAILED` (a wrong password or a weak signal), `AP_NOT_FOUND`, `ASSOC_
 
 ## Transitions
 
-The link is read once per due `wifi_conn_mgr_poll()`. Rows are checked top to bottom; the
+The link is read once per due `owlink_poll()`. Rows are checked top to bottom; the
 first match wins; an input not listed keeps the state. Each transition raises one event
-(`wifi_conn_mgr_event_t`, see **Events** under Using it). A transition out of `CONNECTED`
+(`owlink_event_t`, see **Events** under Using it). A transition out of `CONNECTED`
 raises `DISCONNECTED` first, then its own event.
 
 | State | Input | Next state, and the port call | Event | Reason |
@@ -130,31 +134,31 @@ restartable failures, all of them since the last connection, restart or start.
 ## Using it
 
 ```c
-static wifi_conn_mgr_t wifi;
-wifi_conn_mgr_port_t port;
+static owlink_t wifi;
+owlink_port_t port;
 
-wifi_conn_mgr_pico_w_port(&port);                        /* 1. the port */
-wifi_conn_mgr_init(&wifi, &port, NULL, SSID, PASSWORD);  /* NULL: the default config */
-wifi_conn_mgr_set_event_cb(&wifi, on_wifi_event, NULL);  /* optional: log, notify */
+owlink_pico_w_port(&port);                               /* 1. the port */
+owlink_init(&wifi, &port, NULL, SSID, PASSWORD);         /* NULL: the default config */
+owlink_set_event_cb(&wifi, on_wifi_event, NULL);         /* optional: log, notify */
 cyw43_arch_enable_sta_mode();                            /* 2. the boot bring-up */
-wifi_conn_mgr_start(&wifi);
+owlink_start(&wifi);
 for (;;)
 {
-  uint32_t wait_ms = wifi_conn_mgr_poll(&wifi);          /* 3. bare metal: every pass */
+  uint32_t wait_ms = owlink_poll(&wifi);                 /* 3. bare metal: every pass */
   /* RTOS: sleep wait_ms (at least one tick) */
 }
 
-static void on_wifi_event(void *user, const wifi_conn_mgr_event_t *ev)
+static void on_wifi_event(void *user, const owlink_event_t *ev)
 {
   switch (ev->id)
   {
-  case WIFI_CONN_MGR_EVENT_CONNECTED:       /* online: start servers, publish */
+  case OWLINK_EVENT_CONNECTED:              /* online: start servers, publish */
     break;
-  case WIFI_CONN_MGR_EVENT_DISCONNECTED:    /* offline: stop publishing; ev->reason says why */
+  case OWLINK_EVENT_DISCONNECTED:           /* offline: stop publishing; ev->reason says why */
     break;
-  case WIFI_CONN_MGR_EVENT_FAILED:          /* ev->reason, ev->raw, ev->retry_ms */
+  case OWLINK_EVENT_FAILED:                 /* ev->reason, ev->raw, ev->retry_ms */
     break;
-  case WIFI_CONN_MGR_EVENT_RADIO_RESTARTED: /* undo what the restart reset */
+  case OWLINK_EVENT_RADIO_RESTARTED:        /* undo what the restart reset */
     break;
   default:                                  /* log only */
     break;
@@ -164,13 +168,13 @@ static void on_wifi_event(void *user, const wifi_conn_mgr_event_t *ev)
 
 - **Bring-up:** the application brings the interface up once at boot, after the port is
   initialised (an event-driven port registers its handlers there) and before
-  `wifi_conn_mgr_start()`. After an escalation the port does it in `radio_restart()`.
+  `owlink_start()`. After an escalation the port does it in `radio_restart()`.
 - **`poll()`** returns the time until it next needs to run: at most `poll_period_ms`, less
   when a timer ends sooner. It limits its own rate: an early call only reads the clock and
   returns the remaining time, so a superloop can call it on every pass.
 - **Requests:** `start()` / `stop()` only set one field under the lock (the last call wins);
   the next due `poll()` carries it out. Safe from any task and from the callback.
-- **Events:** `cb(user, const wifi_conn_mgr_event_t *ev)`, one per transition (the
+- **Events:** `cb(user, const owlink_event_t *ev)`, one per transition (the
   table's Event column), and the application does `switch (ev->id)`:
   - `STARTED`: `start()` carried out; waiting for the interface.
   - `JOINING`: a join attempt started.
@@ -187,16 +191,16 @@ static void on_wifi_event(void *user, const wifi_conn_mgr_event_t *ev)
     transition's own event (`LINK_INTERRUPTED`, `FAILED` or `STOPPED`), with its `reason`
     and `raw`; a `RECOVERING` that then fails raises none, as the link was already down.
 
-  The fields an event doesn't use are `NONE` / 0; `wifi_conn_mgr_event_name()` gives its
+  The fields an event doesn't use are `NONE` / 0; `owlink_event_name()` gives its
   name for logs. The callback runs inside `poll()`, with the lock released, after the
   transition's port call, in the task that calls `poll()`. So it only logs, sets state or
   calls thread-safe functions; it never drives something another task owns (a CLI session,
   a socket). Code in another task that must react to a radio restart watches
   `status.counters.radio_restarts`, which works across tasks.
-- **Status:** `wifi_conn_mgr_get_status()` copies the state, time in state, last failure
+- **Status:** `owlink_get_status()` copies the state, time in state, last failure
   (reason, raw code, age), counters and next retry under the lock;
-  `wifi_conn_mgr_get_info()` asks the port for the address, RSSI and channel.
-- **Status lines:** `wifi_conn_mgr_status_lines(&wifi, emit, ctx)` passes the status to
+  `owlink_get_info()` asks the port for the address, RSSI and channel.
+- **Status lines:** `owlink_status_lines(&wifi, emit, ctx)` passes the status to
   `emit(ctx, line)` one line at a time, without line endings (the password never appears):
 
   ```
@@ -212,20 +216,20 @@ static void on_wifi_event(void *user, const wifi_conn_mgr_event_t *ev)
   ```
 
   RSSI and Channel follow IP where the port reports them, Hint comes with a failure the
-  user can act on (`wifi_conn_mgr_reason_hint()`), Next retry only in `BACKOFF`. It formats
+  user can act on (`owlink_reason_hint()`), Next retry only in `BACKOFF`. It formats
   with `snprintf()` into a buffer on the stack, in its own file: a firmware that doesn't
   call it doesn't link it. In MicroPython, `status_lines(wifi)` returns the same lines.
 - **Clock:** the manager keeps its own 64-bit millisecond clock, adding up the differences
   between `now_ms()` readings, so time in state and failure age run on past the 2^32 wrap
   of `now_ms()` (49.7 days). The timers use the same clock.
 
-**Configuration** (`wifi_conn_mgr_config_defaults()` fills these; NULL gives the same):
+**Configuration** (`owlink_config_defaults()` fills these; NULL gives the same):
 `poll_period_ms` 50, `start_timeout_ms` 5000, `join_timeout_ms` 20000,
 `recovery_timeout_ms` 20000, `backoff_base_ms` 1000, `backoff_max_ms` 30000, `jitter_pct`
 50, `restart_after_failures` 5 (0 = never). `init()` rejects a zero period, timeout or
 base, a base above the maximum, and a jitter above 100 %.
 
-## Port contract (`wifi_conn_mgr_port_t`)
+## Port contract (`owlink_port_t`)
 
 Function pointers plus a context passed back to each:
 
@@ -243,7 +247,7 @@ Function pointers plus a context passed back to each:
 Ports keep no timers (the core does all the timing), and each documents which calls block.
 Ports whose interface is always up after the boot bring-up report `DOWN`, never `OFF`.
 
-**Adding a port:** fill the structure, map the platform's codes in `wifi_conn_mgr_map.c`
+**Adding a port:** fill the structure, map the platform's codes in `owlink_map.c`
 (pure functions, with a `SCENARIOS.md` row and a host test), and check the numbers against
 the SDK's names at compile time (`_Static_assert`, as `ports/pico_w` does), so an SDK that
 renumbers fails the build instead of mapping wrongly.
@@ -253,7 +257,7 @@ renumbers fails the build instead of mapping wrongly.
 ### `ports/pico_w` (Pico SDK, Pico W / Pico 2 W)
 
 Built and tested with `pico_cyw43_arch_lwip_threadsafe_background`, from a superloop; no
-lock. `ports/pico_w/CMakeLists.txt` defines the INTERFACE library `wifi_conn_mgr_pico_w`
+lock. `ports/pico_w/CMakeLists.txt` defines the INTERFACE library `owlink_pico_w`
 (the core, the port rules, the status lines and this port; it links `pico_rand`). The
 application links a `pico_cyw43_arch_lwip_*` library and provides its `lwipopts.h`.
 
@@ -277,21 +281,21 @@ application links a `pico_cyw43_arch_lwip_*` library and provides its `lwipopts.
 
 ### `ports/esp_idf` (ESP-IDF v6.1, FreeRTOS)
 
-The manager runs in its own task, which sleeps the time `wifi_conn_mgr_poll()` returns (at
+The manager runs in its own task, which sleeps the time `owlink_poll()` returns (at
 least one tick); the lock is a static FreeRTOS mutex. Create the station netif with
-`wifi_conn_mgr_esp_idf_create_sta_netif()` instead of `esp_netif_create_default_wifi_sta()`
+`owlink_esp_idf_create_sta_netif()` instead of `esp_netif_create_default_wifi_sta()`
 (after `esp_netif_init()` and `esp_event_loop_create_default()`), then call
-`wifi_conn_mgr_esp_idf_port()` right after `esp_wifi_init()`, before `esp_wifi_set_mode()`
+`owlink_esp_idf_port()` right after `esp_wifi_init()`, before `esp_wifi_set_mode()`
 and `esp_wifi_start()`.
 
-- **Build:** the component is `ports/esp_idf/wifi_conn_mgr/` (named after its folder): the
+- **Build:** the component is `ports/esp_idf/owlink/` (named after its folder): the
   core, the port rules, the status lines and this port. Its folder holds only its
   `CMakeLists.txt`: ESP-IDF counts every file under a component's folder as the
   component's, so the other ports, the tests and the examples stay out of it.
 - **No NVS:** the port sets `esp_wifi_set_storage(WIFI_STORAGE_RAM)`, so the configuration
   (the mode included) stays in RAM and no join writes flash. `nvs_flash_init()` stays in
   the application: with the default sdkconfig the driver itself uses NVS.
-- **Events:** `wifi_conn_mgr_esp_idf_create_sta_netif()` registers the handler (for
+- **Events:** `owlink_esp_idf_create_sta_netif()` registers the handler (for
   `WIFI_EVENT`, any id) before it creates the netif, whose own handlers come after it.
   ESP-IDF runs an event's handlers in registration order (its event loop docs, "Handler
   Registration and Handler Dispatch Order"), so the port records "not associated" before
@@ -314,11 +318,11 @@ and `esp_wifi_start()`.
 - a Wi-Fi disconnect clears the netif's address, which aborts the TCP connections bound to
   it: on ESP32 a TCP connection ends at any drop.
 
-### Arduino port (`src/wifi_conn_mgr_arduino*`: Arduino ESP32 core 3.0+, arduino-pico, UNO R4 WiFi)
+### Arduino port (`src/owlink_arduino*`: Arduino ESP32 core 3.0+, arduino-pico, UNO R4 WiFi)
 
 One file per core, each built only on its own board (`ARDUINO_ARCH_ESP32`,
 `ARDUINO_ARCH_RP2040` without mbed, `ARDUINO_UNOWIFIR4`), so all of them sit in `src/`.
-`wifi_conn_mgr_arduino_port()` sets the core up: call it in `setup()` before
+`owlink_arduino_port()` sets the core up: call it in `setup()` before
 `WiFi.mode(WIFI_STA)`. No lock: poll the manager and read its status from `loop()`.
 
 - **ESP32 core (3.0 or later, `#error` before):** `setAutoReconnect(false)`, so the manager
@@ -385,16 +389,16 @@ The C tests (the core, the port rules and the status lines, on a fake port), fro
 repository root:
 
 ```sh
-gcc -std=gnu99 -Wall -Wextra -Wundef -Werror -Isrc tests/test_wifi_conn_mgr.c \
-    src/wifi_conn_mgr.c src/wifi_conn_mgr_map.c src/wifi_conn_mgr_status.c \
-    -o test_wifi_conn_mgr && ./test_wifi_conn_mgr
+gcc -std=gnu99 -Wall -Wextra -Wundef -Werror -Isrc tests/test_owlink.c \
+    src/owlink.c src/owlink_map.c src/owlink_status.c \
+    -o test_owlink && ./test_owlink
 ```
 
 Add `-g -fsanitize=address,undefined` for the sanitizer run. The MicroPython twin's tests
 run with any MicroPython (the unix or windows port), from `tests/`:
 
 ```sh
-micropython test_wifi_conn_mgr.py
+micropython test_owlink.py
 ```
 
 ## Contributions
@@ -422,5 +426,4 @@ MIT License — see ['LICENSE'](LICENSE) file and source file headers.
 Muhammad Hassaan Shah
 
 - GitHub: [@thesourcebuild](https://github.com/thesourcebuild)
-- Project: [github.com/thesourcebuild/wifi_conn_mgr](https://github.com/thesourcebuild/wifi_conn_mgr)
-
+- Project: [github.com/thesourcebuild/OpenWiFiLink](https://github.com/thesourcebuild/OpenWiFiLink)

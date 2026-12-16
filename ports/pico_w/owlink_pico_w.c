@@ -1,6 +1,6 @@
 /**
- * @file wifi_conn_mgr_pico_w.c
- * @brief wifi_conn_mgr port for the Pico SDK (see wifi_conn_mgr_pico_w.h).
+ * @file owlink_pico_w.c
+ * @brief OpenWiFiLink port for the Pico SDK (see owlink_pico_w.h).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -10,21 +10,21 @@
 #include "pico/cyw43_arch.h"
 #include "pico/rand.h"
 #include "lwip/netif.h"
-#include "wifi_conn_mgr_map.h"
-#include "wifi_conn_mgr_pico_w.h"
+#include "owlink_map.h"
+#include "owlink_pico_w.h"
 
-/* wifi_conn_mgr_map.c uses these numbers: a driver that renumbers fails the build here. */
-_Static_assert(CYW43_LINK_DOWN == WIFI_CONN_MGR_CYW43_LINK_DOWN, "cyw43 link codes changed");
-_Static_assert(CYW43_LINK_JOIN == WIFI_CONN_MGR_CYW43_LINK_JOIN, "cyw43 link codes changed");
-_Static_assert(CYW43_LINK_NOIP == WIFI_CONN_MGR_CYW43_LINK_NOIP, "cyw43 link codes changed");
-_Static_assert(CYW43_LINK_UP == WIFI_CONN_MGR_CYW43_LINK_UP, "cyw43 link codes changed");
-_Static_assert(CYW43_LINK_FAIL == WIFI_CONN_MGR_CYW43_LINK_FAIL, "cyw43 link codes changed");
-_Static_assert(CYW43_LINK_NONET == WIFI_CONN_MGR_CYW43_LINK_NONET, "cyw43 link codes changed");
-_Static_assert(CYW43_LINK_BADAUTH == WIFI_CONN_MGR_CYW43_LINK_BADAUTH,
+/* owlink_map.c uses these numbers: a driver that renumbers fails the build here. */
+_Static_assert(CYW43_LINK_DOWN == OWLINK_CYW43_LINK_DOWN, "cyw43 link codes changed");
+_Static_assert(CYW43_LINK_JOIN == OWLINK_CYW43_LINK_JOIN, "cyw43 link codes changed");
+_Static_assert(CYW43_LINK_NOIP == OWLINK_CYW43_LINK_NOIP, "cyw43 link codes changed");
+_Static_assert(CYW43_LINK_UP == OWLINK_CYW43_LINK_UP, "cyw43 link codes changed");
+_Static_assert(CYW43_LINK_FAIL == OWLINK_CYW43_LINK_FAIL, "cyw43 link codes changed");
+_Static_assert(CYW43_LINK_NONET == OWLINK_CYW43_LINK_NONET, "cyw43 link codes changed");
+_Static_assert(CYW43_LINK_BADAUTH == OWLINK_CYW43_LINK_BADAUTH,
                "cyw43 link codes changed");
 
 /* Armed by join(): a fall back to DOWN before UP means the attempt ended. */
-static wifi_conn_mgr_cyw43_join_t s_join;
+static owlink_cyw43_join_t s_join;
 
 static bool pico_join(void *ctx, const char *ssid, const char *password)
 {
@@ -35,11 +35,11 @@ static bool pico_join(void *ctx, const char *ssid, const char *password)
   started = (cyw43_arch_wifi_connect_async(ssid, password, CYW43_AUTH_WPA2_AES_PSK) == 0);
   if (started)
   {
-    wifi_conn_mgr_cyw43_arm(&s_join);
+    owlink_cyw43_arm(&s_join);
   }
   else
   {
-    wifi_conn_mgr_cyw43_disarm(&s_join);
+    owlink_cyw43_disarm(&s_join);
   }
 
   return started;
@@ -48,16 +48,16 @@ static bool pico_join(void *ctx, const char *ssid, const char *password)
 static void pico_leave(void *ctx)
 {
   (void)ctx;
-  wifi_conn_mgr_cyw43_disarm(&s_join);
+  owlink_cyw43_disarm(&s_join);
   (void)cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
 }
 
-static void pico_link_status(void *ctx, wifi_conn_mgr_link_status_t *out)
+static void pico_link_status(void *ctx, owlink_link_status_t *out)
 {
   (void)ctx;
   /* Cheap: the driver's join state and the netif flags, no bus traffic. */
-  wifi_conn_mgr_cyw43_link(&s_join, (int32_t)cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA),
-                           out);
+  owlink_cyw43_link(&s_join, (int32_t)cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA),
+                    out);
 }
 
 /* Power-cycle the chip: cyw43_deinit() drives WL_REG_ON low and resets the driver (lwIP and
@@ -69,7 +69,7 @@ static void pico_link_status(void *ctx, wifi_conn_mgr_link_status_t *out)
 static void pico_radio_restart(void *ctx)
 {
   (void)ctx;
-  wifi_conn_mgr_cyw43_disarm(&s_join);
+  owlink_cyw43_disarm(&s_join);
   cyw43_deinit(&cyw43_state);
   cyw43_arch_enable_sta_mode();
 }
@@ -86,7 +86,7 @@ static uint32_t pico_rand32(void *ctx)
   return get_rand_32();
 }
 
-static void pico_info(void *ctx, wifi_conn_mgr_info_t *out)
+static void pico_info(void *ctx, owlink_info_t *out)
 {
   const ip4_addr_t *addr;
   int32_t rssi = 0;
@@ -112,12 +112,12 @@ static void pico_info(void *ctx, wifi_conn_mgr_info_t *out)
   }
 }
 
-void wifi_conn_mgr_pico_w_port(wifi_conn_mgr_port_t *port)
+void owlink_pico_w_port(owlink_port_t *port)
 {
   if (port != NULL)
   {
     (void)memset(port, 0, sizeof(*port));
-    wifi_conn_mgr_cyw43_disarm(&s_join);
+    owlink_cyw43_disarm(&s_join);
     port->ctx = NULL;
     port->join = pico_join;
     port->leave = pico_leave;

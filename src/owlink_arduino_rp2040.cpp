@@ -1,7 +1,7 @@
 /**
- * @file wifi_conn_mgr_arduino_rp2040.cpp
- * @brief wifi_conn_mgr port for arduino-pico on the Pico W / Pico 2 W (see
- *        wifi_conn_mgr_arduino.h).
+ * @file owlink_arduino_rp2040.cpp
+ * @brief OpenWiFiLink port for arduino-pico on the Pico W / Pico 2 W (see
+ *        owlink_arduino.h).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -11,19 +11,19 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <pico/cyw43_arch.h>
-#include "wifi_conn_mgr_map.h"
-#include "wifi_conn_mgr_arduino.h"
+#include "owlink_map.h"
+#include "owlink_arduino.h"
 
-/* wifi_conn_mgr_map.c uses these numbers: a driver that renumbers fails the build here. */
-static_assert(CYW43_LINK_DOWN == WIFI_CONN_MGR_CYW43_LINK_DOWN, "cyw43 link codes changed");
-static_assert(CYW43_LINK_JOIN == WIFI_CONN_MGR_CYW43_LINK_JOIN, "cyw43 link codes changed");
-static_assert(CYW43_LINK_UP == WIFI_CONN_MGR_CYW43_LINK_UP, "cyw43 link codes changed");
-static_assert(CYW43_LINK_FAIL == WIFI_CONN_MGR_CYW43_LINK_FAIL, "cyw43 link codes changed");
-static_assert(CYW43_LINK_NONET == WIFI_CONN_MGR_CYW43_LINK_NONET, "cyw43 link codes changed");
-static_assert(CYW43_LINK_BADAUTH == WIFI_CONN_MGR_CYW43_LINK_BADAUTH, "cyw43 link codes changed");
+/* owlink_map.c uses these numbers: a driver that renumbers fails the build here. */
+static_assert(CYW43_LINK_DOWN == OWLINK_CYW43_LINK_DOWN, "cyw43 link codes changed");
+static_assert(CYW43_LINK_JOIN == OWLINK_CYW43_LINK_JOIN, "cyw43 link codes changed");
+static_assert(CYW43_LINK_UP == OWLINK_CYW43_LINK_UP, "cyw43 link codes changed");
+static_assert(CYW43_LINK_FAIL == OWLINK_CYW43_LINK_FAIL, "cyw43 link codes changed");
+static_assert(CYW43_LINK_NONET == OWLINK_CYW43_LINK_NONET, "cyw43 link codes changed");
+static_assert(CYW43_LINK_BADAUTH == OWLINK_CYW43_LINK_BADAUTH, "cyw43 link codes changed");
 
 /* Armed by join(): a fall back to DOWN before UP means the attempt ended. */
-static wifi_conn_mgr_cyw43_join_t s_join;
+static owlink_cyw43_join_t s_join;
 
 static int32_t rp2040_link_code(void)
 {
@@ -58,11 +58,11 @@ static bool rp2040_join(void *ctx, const char *ssid, const char *password)
   }
   if (started)
   {
-    wifi_conn_mgr_cyw43_arm(&s_join);
+    owlink_cyw43_arm(&s_join);
   }
   else
   {
-    wifi_conn_mgr_cyw43_disarm(&s_join);
+    owlink_cyw43_disarm(&s_join);
   }
 
   return started;
@@ -71,7 +71,7 @@ static bool rp2040_join(void *ctx, const char *ssid, const char *password)
 static void rp2040_leave(void *ctx)
 {
   (void)ctx;
-  wifi_conn_mgr_cyw43_disarm(&s_join);
+  owlink_cyw43_disarm(&s_join);
   (void)WiFi.disconnect();
 }
 
@@ -79,7 +79,7 @@ static void rp2040_leave(void *ctx)
  * same two inputs it does: the chip's link code and the address. JOIN without an address is
  * JOINING (nothing public tells association from DHCP here). After a drop the core's
  * link-down hook clears the join state, so a drop is DOWN: LINK_LOST and a fresh join. */
-static void rp2040_link_status(void *ctx, wifi_conn_mgr_link_status_t *out)
+static void rp2040_link_status(void *ctx, owlink_link_status_t *out)
 {
   int32_t code = rp2040_link_code();
 
@@ -89,7 +89,7 @@ static void rp2040_link_status(void *ctx, wifi_conn_mgr_link_status_t *out)
     code = (WiFi.localIP() != IPAddress(0U, 0U, 0U, 0U)) ? (int32_t)CYW43_LINK_UP
                                                           : (int32_t)CYW43_LINK_JOIN;
   }
-  wifi_conn_mgr_cyw43_link(&s_join, code, out);
+  owlink_cyw43_link(&s_join, code, out);
 }
 
 /* Power-cycle the chip: powerOff() leaves and powers it off; powerOn(false) powers it up
@@ -97,7 +97,7 @@ static void rp2040_link_status(void *ctx, wifi_conn_mgr_link_status_t *out)
 static void rp2040_radio_restart(void *ctx)
 {
   (void)ctx;
-  wifi_conn_mgr_cyw43_disarm(&s_join);
+  owlink_cyw43_disarm(&s_join);
   (void)WiFi.powerOff();
   (void)WiFi.powerOn(false);
 }
@@ -114,7 +114,7 @@ static uint32_t rp2040_rand32(void *ctx)
   return rp2040.hwrand32();
 }
 
-static void rp2040_info(void *ctx, wifi_conn_mgr_info_t *out)
+static void rp2040_info(void *ctx, owlink_info_t *out)
 {
   IPAddress ip = WiFi.localIP();
 
@@ -133,13 +133,13 @@ static void rp2040_info(void *ctx, wifi_conn_mgr_info_t *out)
   }
 }
 
-bool wifi_conn_mgr_arduino_port(wifi_conn_mgr_port_t *port)
+bool owlink_arduino_port(owlink_port_t *port)
 {
   bool ok = false;
 
   if (port != NULL)
   {
-    wifi_conn_mgr_cyw43_disarm(&s_join);
+    owlink_cyw43_disarm(&s_join);
     /* No retries inside the core's join code: the manager is the only owner. */
     WiFi.setTimeout(0);
 

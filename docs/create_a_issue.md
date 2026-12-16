@@ -1,7 +1,7 @@
 # How to Create an Issue
 
 Use GitHub Issues to report bugs, request features, or point out documentation problems in
-wifi_conn_mgr.
+OpenWiFiLink.
 
 ## Table of Contents
 
@@ -44,10 +44,10 @@ wifi_conn_mgr.
   - MicroPython: the board and the firmware version (`os.uname()`).
 - **The network**: security (open, WPA2, WPA3), band, and anything unusual about the
   access point.
-- **Any configuration that isn't the default** (`wifi_conn_mgr_config_t`).
+- **Any configuration that isn't the default** (`owlink_config_t`).
 - **The event log** around the problem, e.g.
   `WIFI FAILED reason=AUTH_FAILED code=202 retry_ms=1430`, and **the status lines**
-  (`wifi_conn_mgr_status_lines()`, or `status_lines()` in MicroPython).
+  (`owlink_status_lines()`, or `status_lines()` in MicroPython).
 - Compiler output for a build failure, in full.
 
 Don't paste your Wi-Fi password or your `wifi_credentials.h`. The status lines never
@@ -62,6 +62,6 @@ print the password, but they do print the SSID: replace it if you'd rather not s
 
 ## Where to Submit
 
-Open a new issue on the wifi_conn_mgr GitHub repository:
+Open a new issue on the OpenWiFiLink GitHub repository:
 
-<https://github.com/thesourcebuild/wifi_conn_mgr/issues>
+<https://github.com/thesourcebuild/OpenWiFiLink/issues>

@@ -1,6 +1,6 @@
 /**
- * @file wifi_conn_mgr_esp_idf.c
- * @brief wifi_conn_mgr port for ESP-IDF (see wifi_conn_mgr_esp_idf.h).
+ * @file owlink_esp_idf.c
+ * @brief OpenWiFiLink port for ESP-IDF (see owlink_esp_idf.h).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -14,49 +14,49 @@
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
-#include "wifi_conn_mgr_map.h"
-#include "wifi_conn_mgr_esp_idf.h"
+#include "owlink_map.h"
+#include "owlink_esp_idf.h"
 
-/* wifi_conn_mgr_map.c uses these numbers: an ESP-IDF that renumbers fails the build here. */
-_Static_assert(WIFI_REASON_ASSOC_LEAVE == WIFI_CONN_MGR_ESP_REASON_ASSOC_LEAVE,
+/* owlink_map.c uses these numbers: an ESP-IDF that renumbers fails the build here. */
+_Static_assert(WIFI_REASON_ASSOC_LEAVE == OWLINK_ESP_REASON_ASSOC_LEAVE,
                "ESP-IDF disconnect reasons changed");
-_Static_assert(WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT == WIFI_CONN_MGR_ESP_REASON_4WAY_HANDSHAKE_TIMEOUT,
+_Static_assert(WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT == OWLINK_ESP_REASON_4WAY_HANDSHAKE_TIMEOUT,
                "ESP-IDF disconnect reasons changed");
-_Static_assert(WIFI_REASON_BEACON_TIMEOUT == WIFI_CONN_MGR_ESP_REASON_BEACON_TIMEOUT,
+_Static_assert(WIFI_REASON_BEACON_TIMEOUT == OWLINK_ESP_REASON_BEACON_TIMEOUT,
                "ESP-IDF disconnect reasons changed");
-_Static_assert(WIFI_REASON_NO_AP_FOUND == WIFI_CONN_MGR_ESP_REASON_NO_AP_FOUND,
+_Static_assert(WIFI_REASON_NO_AP_FOUND == OWLINK_ESP_REASON_NO_AP_FOUND,
                "ESP-IDF disconnect reasons changed");
-_Static_assert(WIFI_REASON_AUTH_FAIL == WIFI_CONN_MGR_ESP_REASON_AUTH_FAIL,
+_Static_assert(WIFI_REASON_AUTH_FAIL == OWLINK_ESP_REASON_AUTH_FAIL,
                "ESP-IDF disconnect reasons changed");
-_Static_assert(WIFI_REASON_ASSOC_FAIL == WIFI_CONN_MGR_ESP_REASON_ASSOC_FAIL,
+_Static_assert(WIFI_REASON_ASSOC_FAIL == OWLINK_ESP_REASON_ASSOC_FAIL,
                "ESP-IDF disconnect reasons changed");
-_Static_assert(WIFI_REASON_HANDSHAKE_TIMEOUT == WIFI_CONN_MGR_ESP_REASON_HANDSHAKE_TIMEOUT,
+_Static_assert(WIFI_REASON_HANDSHAKE_TIMEOUT == OWLINK_ESP_REASON_HANDSHAKE_TIMEOUT,
                "ESP-IDF disconnect reasons changed");
-_Static_assert(WIFI_REASON_CONNECTION_FAIL == WIFI_CONN_MGR_ESP_REASON_CONNECTION_FAIL,
+_Static_assert(WIFI_REASON_CONNECTION_FAIL == OWLINK_ESP_REASON_CONNECTION_FAIL,
                "ESP-IDF disconnect reasons changed");
 _Static_assert(WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY ==
-                   WIFI_CONN_MGR_ESP_REASON_NO_AP_FOUND_W_COMPATIBLE_SEC,
+                   OWLINK_ESP_REASON_NO_AP_FOUND_W_COMPATIBLE_SEC,
                "ESP-IDF disconnect reasons changed");
 _Static_assert(WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD ==
-                   WIFI_CONN_MGR_ESP_REASON_NO_AP_FOUND_IN_AUTHMODE,
+                   OWLINK_ESP_REASON_NO_AP_FOUND_IN_AUTHMODE,
                "ESP-IDF disconnect reasons changed");
 _Static_assert(WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD ==
-                   WIFI_CONN_MGR_ESP_REASON_NO_AP_FOUND_IN_RSSI,
+                   OWLINK_ESP_REASON_NO_AP_FOUND_IN_RSSI,
                "ESP-IDF disconnect reasons changed");
 
-static const char *TAG = "wifi_conn_mgr";
+static const char *TAG = "owlink";
 
-/* What the event handlers saw (wifi_conn_mgr_map.c holds the rules), under s_mux: the
+/* What the event handlers saw (owlink_map.c holds the rules), under s_mux: the
  * handlers run in the event-loop task, the reads in the manager's task. */
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
-static wifi_conn_mgr_esp_record_t s_rec;
+static owlink_esp_record_t s_rec;
 
 static esp_netif_t *s_netif = NULL;
 static StaticSemaphore_t s_mutex_buf;
 static SemaphoreHandle_t s_mutex = NULL;
 static bool s_registered = false;
 
-/* Registered before the station netif is created (wifi_conn_mgr_esp_idf_create_sta_netif()):
+/* Registered before the station netif is created (owlink_esp_idf_create_sta_netif()):
  * ESP-IDF runs an event's handlers in registration order, so this runs before esp_netif's
  * disconnect handler and the port records "not associated" before the address is cleared. */
 static void esp_on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
@@ -69,19 +69,19 @@ static void esp_on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void
   switch (id)
   {
   case WIFI_EVENT_STA_START:
-    wifi_conn_mgr_esp_on_start(&s_rec);
+    owlink_esp_on_start(&s_rec);
     break;
   case WIFI_EVENT_STA_STOP:
-    wifi_conn_mgr_esp_on_stop(&s_rec);
+    owlink_esp_on_stop(&s_rec);
     break;
   case WIFI_EVENT_STA_CONNECTED:
-    wifi_conn_mgr_esp_on_connected(&s_rec);
+    owlink_esp_on_connected(&s_rec);
     break;
   case WIFI_EVENT_STA_DISCONNECTED:
     disconnected = (const wifi_event_sta_disconnected_t *)data;
     if (disconnected != NULL)
     {
-      wifi_conn_mgr_esp_on_disconnected(&s_rec, (uint32_t)disconnected->reason);
+      owlink_esp_on_disconnected(&s_rec, (uint32_t)disconnected->reason);
     }
     break;
   default:
@@ -94,7 +94,7 @@ static void esp_on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void
 static void esp_clear_failure(void)
 {
   portENTER_CRITICAL(&s_mux);
-  wifi_conn_mgr_esp_clear_failure(&s_rec);
+  owlink_esp_clear_failure(&s_rec);
   portEXIT_CRITICAL(&s_mux);
 }
 
@@ -132,9 +132,9 @@ static void esp_leave(void *ctx)
   (void)esp_wifi_disconnect();
 }
 
-static void esp_link_status(void *ctx, wifi_conn_mgr_link_status_t *out)
+static void esp_link_status(void *ctx, owlink_link_status_t *out)
 {
-  wifi_conn_mgr_esp_record_t rec;
+  owlink_esp_record_t rec;
   esp_netif_ip_info_t ip;
   bool has_address = false;
 
@@ -150,7 +150,7 @@ static void esp_link_status(void *ctx, wifi_conn_mgr_link_status_t *out)
   {
     has_address = (ip.ip.addr != 0U);
   }
-  wifi_conn_mgr_esp_link(&rec, has_address, out);
+  owlink_esp_link(&rec, has_address, out);
 }
 
 /* Stop and start the Wi-Fi driver (radio off and on). OFF is recorded first: the STA_STOP
@@ -162,7 +162,7 @@ static void esp_radio_restart(void *ctx)
 
   (void)ctx;
   portENTER_CRITICAL(&s_mux);
-  wifi_conn_mgr_esp_mark_off(&s_rec);
+  owlink_esp_mark_off(&s_rec);
   portEXIT_CRITICAL(&s_mux);
 
   err = esp_wifi_stop();
@@ -204,7 +204,7 @@ static void esp_unlock(void *ctx)
   (void)xSemaphoreGive(s_mutex);
 }
 
-static void esp_info(void *ctx, wifi_conn_mgr_info_t *out)
+static void esp_info(void *ctx, owlink_info_t *out)
 {
   esp_netif_ip_info_t ip;
   wifi_ap_record_t ap;
@@ -228,14 +228,14 @@ static void esp_info(void *ctx, wifi_conn_mgr_info_t *out)
   }
 }
 
-esp_netif_t *wifi_conn_mgr_esp_idf_create_sta_netif(void)
+esp_netif_t *owlink_esp_idf_create_sta_netif(void)
 {
   esp_err_t err = ESP_OK;
 
   if (s_netif == NULL)
   {
     portENTER_CRITICAL(&s_mux);
-    wifi_conn_mgr_esp_record_init(&s_rec);
+    owlink_esp_record_init(&s_rec);
     portEXIT_CRITICAL(&s_mux);
     if (!s_registered)
     {
@@ -257,7 +257,7 @@ esp_netif_t *wifi_conn_mgr_esp_idf_create_sta_netif(void)
   return s_netif;
 }
 
-bool wifi_conn_mgr_esp_idf_port(wifi_conn_mgr_port_t *port)
+bool owlink_esp_idf_port(owlink_port_t *port)
 {
   bool ok = false;
   esp_err_t err = ESP_ERR_INVALID_ARG;
@@ -271,7 +271,7 @@ bool wifi_conn_mgr_esp_idf_port(wifi_conn_mgr_port_t *port)
 
     if (s_netif == NULL)
     {
-      err = ESP_ERR_INVALID_STATE; /* wifi_conn_mgr_esp_idf_create_sta_netif() first */
+      err = ESP_ERR_INVALID_STATE; /* owlink_esp_idf_create_sta_netif() first */
     }
     else if (s_mutex == NULL)
     {

@@ -1,20 +1,20 @@
-"""Tests for the MicroPython WiFi connection manager (../micropython/wifi_conn_mgr.py).
+"""Tests for the MicroPython WiFi connection manager (../micropython/owlink.py).
 
 Every row of ../SCENARIOS.md that MicroPython has is a test here named by its ID, the same
-as in test_wifi_conn_mgr.c: a scenario that changes goes into both. The manager runs on a
+as in test_owlink.c: a scenario that changes goes into both. The manager runs on a
 fake clock that wraps at 2^30 ms (the ticks period of rp2 and ESP32) and a fake link; the
 link classes run against fake WLANs.
 
 Run with any MicroPython (the unix or windows port), from this folder:
 
-    micropython test_wifi_conn_mgr.py
+    micropython test_owlink.py
 """
 
 import sys
 
 _HERE = __file__.rsplit("/", 1)[0] if "/" in __file__ else "."
 sys.path.append(_HERE + "/../micropython")
-import wifi_conn_mgr as w  # noqa: E402
+import owlink as w  # noqa: E402
 
 PERIOD = 1 << 30  # the fake ticks period
 _HALF = PERIOD // 2
@@ -81,8 +81,8 @@ class Rig:
         self.rand = 0
         self.events = []  # the Events, each with .tick: the fake clock when it came
         self.stop_in_cb = False
-        self.mgr = w.WifiConnMgr(self.link, "TestNet", "secret-pass", now_ms=self.clock.now,
-                                 ticks_diff=fake_ticks_diff, rand32=self._rand32, **config)
+        self.mgr = w.OWLink(self.link, "TestNet", "secret-pass", now_ms=self.clock.now,
+                            ticks_diff=fake_ticks_diff, rand32=self._rand32, **config)
         self.mgr.set_event_cb(self._on_event)
 
     def _rand32(self):
@@ -521,14 +521,14 @@ def test_S19_clock_wrap():
 
 def rejects(**config):
     try:
-        w.WifiConnMgr(FakeLink([]), "TestNet", **config)
+        w.OWLink(FakeLink([]), "TestNet", **config)
     except ValueError:
         return True
     return False
 
 
 def test_S20_init_and_config():
-    m = w.WifiConnMgr(FakeLink([]), "TestNet")
+    m = w.OWLink(FakeLink([]), "TestNet")
     assert (m.poll_period_ms, m.start_timeout_ms, m.join_timeout_ms, m.recovery_timeout_ms,
             m.backoff_base_ms, m.backoff_max_ms, m.jitter_pct,
             m.restart_after_failures) == (50, 5000, 20000, 20000, 1000, 30000, 50, 5)
@@ -559,7 +559,7 @@ def test_S20_init_and_config():
 
     for link, ssid in ((FakeLink([]), None), (None, "TestNet"), (NoRead(), "TestNet")):
         try:
-            w.WifiConnMgr(link, ssid)
+            w.OWLink(link, ssid)
             assert False, "accepted: %r, %r" % (link, ssid)
         except ValueError:
             pass
