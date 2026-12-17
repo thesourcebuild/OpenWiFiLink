@@ -1,0 +1,51 @@
+{
+  "name": "OpenWiFiLink",
+  "version": "0.2.0",
+  "description": "Keeps a Wi-Fi station connected: joins, backoff with jitter, recovery and radio restarts. Plain C99 with static memory. ESP32 (Arduino ESP32 core 3.0 or later), Pico W / Pico 2 W (arduino-pico) and UNO R4 WiFi.",
+  "keywords": [
+    "wifi",
+    "wi-fi",
+    "reconnect",
+    "connection-manager",
+    "backoff",
+    "station",
+    "network"
+  ],
+  "license": "MIT",
+  "homepage": "https://github.com/thesourcebuild/OpenWiFiLink",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/thesourcebuild/OpenWiFiLink.git"
+  },
+  "authors": [
+    {
+      "name": "Muhammad Hassaan Shah",
+      "maintainer": true
+    }
+  ],
+  "frameworks": "arduino",
+  "platforms": [
+    "espressif32",
+    "raspberrypi",
+    "renesas-ra"
+  ],
+  "headers": [
+    "owlink.h",
+    "owlink_arduino.h",
+    "owlink_status.h"
+  ],
+  "examples": "examples/arduino/*/*.ino",
+  "export": {
+    "include": [
+      "library.json",
+      "library.properties",
+      "LICENSE",
+      "README.md",
+      "src",
+      "examples/arduino"
+    ],
+    "exclude": [
+      "**/wifi_credentials.h"
+    ]
+  }
+}
