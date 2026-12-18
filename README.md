@@ -9,7 +9,7 @@ firmware reconnects, so there is one owner.
   and 17.2: one `return` per function, no recursion). Runs from a bare-metal superloop or
   an RTOS task.
 - **Port rules:** `src/owlink_map.{h,c}`, the platforms' codes and the ports' rules
-  as pure functions, so the host tests run the code the ports use.
+  as pure functions.
 - **Status lines:** `src/owlink_status.{h,c}`, the status as text lines for a
   console, a log or a CLI command.
 - **Ports:** `ports/pico_w` (Pico SDK), `ports/esp_idf` (ESP-IDF), and the Arduino port in
@@ -17,7 +17,7 @@ firmware reconnects, so there is one owner.
 - **MicroPython twin:** `micropython/owlink.py`, for the cyw43 (Pico W, Pico 2 W) and
   ESP32 drivers: the same states, transitions, reasons, backoff, escalation and status lines.
 - **Tests:** `tests/test_owlink.c` and `tests/test_owlink.py` implement every
-  row of [SCENARIOS.md](SCENARIOS.md), so a scenario that changes goes into both.
+  row of [SCENARIOS.md](SCENARIOS.md).
 
 It keeps the connection; it doesn't provision. The SSID and password come from the
 application.
