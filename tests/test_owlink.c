@@ -94,6 +94,7 @@ static bool s_join_ok;
 static uint32_t s_rand;
 static bool s_locked;
 static int s_lock_errors;
+static int s_lock_calls; /* takes of the fake lock since the latest after_init() */
 static int s_calls_join;
 static int s_calls_leave;
 static int s_calls_restart;
@@ -228,24 +229,28 @@ static uint32_t fp_rand32(void *ctx)
   return s_rand;
 }
 
-static void fp_lock(void *ctx)
+/* The manager's lock (owlink_set_lock()): taking it twice, or giving back one not held,
+ * is an error. */
+static void fp_lock(void *arg, bool lock)
 {
-  (void)ctx;
-  if (s_locked)
+  (void)arg;
+  if (lock)
   {
-    s_lock_errors++; /* nested */
+    if (s_locked)
+    {
+      s_lock_errors++; /* nested */
+    }
+    s_locked = true;
+    s_lock_calls++;
   }
-  s_locked = true;
-}
-
-static void fp_unlock(void *ctx)
-{
-  (void)ctx;
-  if (!s_locked)
+  else
   {
-    s_lock_errors++;
+    if (!s_locked)
+    {
+      s_lock_errors++;
+    }
+    s_locked = false;
   }
-  s_locked = false;
 }
 
 static void fp_info(void *ctx, owlink_info_t *out)
@@ -326,6 +331,15 @@ static void on_event(void *user, const owlink_event_t *event)
   }
 }
 
+/* The scenario's own calls took the fake lock (after after_init()), never nested, and no
+ * port call or callback ran under it (S21). */
+#define ASSERT_LOCKING()                                                                   \
+  do                                                                                       \
+  {                                                                                        \
+    ASSERT_EQ(s_lock_errors, 0);                                                           \
+    ASSERT_TRUE(s_lock_calls > 0);                                                         \
+  } while (0)
+
 static owlink_port_t fake_port(void)
 {
   owlink_port_t port;
@@ -337,8 +351,6 @@ static owlink_port_t fake_port(void)
   port.radio_restart = fp_radio_restart;
   port.now_ms = fp_now_ms;
   port.rand32 = fp_rand32;
-  port.lock = fp_lock;
-  port.unlock = fp_unlock;
   port.info = fp_info;
   return port;
 }
@@ -348,6 +360,16 @@ static void set_link(owlink_link_t link, owlink_reason_t reason, int32_t raw)
   s_link.link = link;
   s_link.reason = reason;
   s_link.raw = raw;
+}
+
+/* After every owlink_init() / owlink_init_networks() of s_mgr (they clear the lock): the
+ * fake lock, the event log, and the lock count from 0, so a scenario's ASSERT_LOCKING()
+ * shows its own calls took the lock. */
+static void after_init(void)
+{
+  ASSERT_TRUE(owlink_set_lock(&s_mgr, fp_lock, NULL));
+  owlink_set_event_cb(&s_mgr, on_event, NULL);
+  s_lock_calls = 0;
 }
 
 /* A fresh manager on the fake port, the clock at @p clock. */
@@ -382,7 +404,7 @@ static void reset_at(const owlink_config_t *cfg, uint32_t clock)
   s_reuse_buffer_in_disconnected = false;
   s_reuse_saw_copy = false;
   ASSERT_TRUE(owlink_init(&s_mgr, &port, cfg, "TestNet", "secret-pass"));
-  owlink_set_event_cb(&s_mgr, on_event, NULL);
+  after_init();
 }
 
 static void reset(const owlink_config_t *cfg)
@@ -398,7 +420,7 @@ static void reset_networks(const owlink_config_t *cfg, const owlink_network_t *n
 
   reset(cfg);
   ASSERT_TRUE(owlink_init_networks(&s_mgr, &port, cfg, networks, count));
-  owlink_set_event_cb(&s_mgr, on_event, NULL);
+  after_init();
 }
 
 /* Run the manager for @p ms of fake time, polling whenever it is due. */
@@ -524,7 +546,7 @@ static void test_S01_start_and_connect(void)
   ASSERT_EQ(status().counters.join_attempts, 1);
   ASSERT_EQ(status().counters.join_successes, 1);
   ASSERT_EQ(status().counters.failures, 0);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_S02_interface_off_at_start(void)
@@ -542,7 +564,7 @@ static void test_S02_interface_off_at_start(void)
             5000);
   ASSERT_EQ(s_calls_join, 0);
   ASSERT_EQ(s_calls_leave, 0);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_S03_join_cannot_start(void)
@@ -554,7 +576,7 @@ static void test_S03_join_cannot_start(void)
   ASSERT_EQ(status().last_reason, OWLINK_REASON_DRIVER_ERROR);
   ASSERT_TRUE(strstr(s_log, "join;cb:JOINING;leave;cb:FAILED;") != NULL);
   ASSERT_EQ(s_calls_leave, 1);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_S04_join_failure_with_reason(void)
@@ -570,7 +592,7 @@ static void test_S04_join_failure_with_reason(void)
   ASSERT_EQ(last_event()->reason, OWLINK_REASON_AUTH_FAILED);
   ASSERT_EQ(last_event()->raw, 202);
   ASSERT_EQ(s_calls_leave, 1);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_S05_drop_before_join_finished(void)
@@ -581,7 +603,7 @@ static void test_S05_drop_before_join_finished(void)
   advance(60U);
   ASSERT_EQ(status().last_reason, OWLINK_REASON_CONNECT_FAILED);
   ASSERT_EQ(last_event()->reason, OWLINK_REASON_CONNECT_FAILED);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void check_join_timeout(owlink_link_t link, owlink_reason_t shown,
@@ -596,7 +618,7 @@ static void check_join_timeout(owlink_link_t link, owlink_reason_t shown,
                 first_event(OWLINK_EVENT_JOINING)->at,
             20000);
   ASSERT_EQ(s_calls_leave, 1);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_S06_join_timeouts(void)
@@ -620,7 +642,7 @@ static void test_S07_interface_off_while_joining(void)
   ASSERT_EQ(state(), OWLINK_STATE_BACKOFF);
   ASSERT_EQ(status().last_reason, OWLINK_REASON_DRIVER_ERROR);
   ASSERT_EQ(s_calls_leave, 0);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_S08_driver_rejoin(void)
@@ -638,7 +660,7 @@ static void test_S08_driver_rejoin(void)
   ASSERT_EQ(status().counters.disconnects, 1);
   ASSERT_EQ(status().counters.failures, 0);
   ASSERT_EQ(status().counters.join_successes, 1);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_S09_address_lost(void)
@@ -650,7 +672,7 @@ static void test_S09_address_lost(void)
   ASSERT_EQ(state(), OWLINK_STATE_RECOVERING);
   ASSERT_EQ(last_event()->id, OWLINK_EVENT_LINK_INTERRUPTED);
   ASSERT_EQ(last_event()->reason, OWLINK_REASON_IP_LOST);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_S10_recovery_timeout(void)
@@ -665,7 +687,7 @@ static void test_S10_recovery_timeout(void)
                 first_event(OWLINK_EVENT_LINK_INTERRUPTED)->at,
             20000);
   ASSERT_EQ(s_calls_leave, 1);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void check_drop(owlink_link_t link, owlink_reason_t reason,
@@ -679,7 +701,7 @@ static void check_drop(owlink_link_t link, owlink_reason_t reason,
   ASSERT_EQ(status().last_reason, expected);
   ASSERT_EQ(s_calls_leave, leaves);
   ASSERT_EQ(status().counters.disconnects, 1);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_S11_drops_while_connected(void)
@@ -700,7 +722,7 @@ static void test_S11_drops_while_connected(void)
   ASSERT_EQ(state(), OWLINK_STATE_BACKOFF);
   ASSERT_EQ(status().last_reason, OWLINK_REASON_LINK_LOST);
   ASSERT_EQ(s_calls_leave, 1);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_S12_backoff_progression(void)
@@ -730,7 +752,7 @@ static void test_S12_backoff_progression(void)
   set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
   advance(60U);
   ASSERT_EQ(last_event()->retry_ms, 500);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void check_jitter(uint32_t rand, uint32_t expected)
@@ -741,7 +763,7 @@ static void check_jitter(uint32_t rand, uint32_t expected)
   set_link(OWLINK_LINK_FAILED, OWLINK_REASON_AUTH_FAILED, 202);
   advance(60U);
   ASSERT_EQ(last_event()->retry_ms, expected);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_S13_jitter_bounds(void)
@@ -805,7 +827,7 @@ static void test_S14_escalation(void)
   run_restarts(1);
   ASSERT_EQ(s_calls_restart, 1);
   ASSERT_EQ(status().counters.failures, 9);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_S15_no_escalation(void)
@@ -840,7 +862,7 @@ static void test_S15_no_escalation(void)
   run_failures(12U);
   ASSERT_EQ(status().counters.failures, 12);
   ASSERT_EQ(s_calls_restart, 0);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_S16_backoff_ends_with_interface_off(void)
@@ -858,7 +880,7 @@ static void test_S16_backoff_ends_with_interface_off(void)
   advance(60U);
   ASSERT_EQ(state(), OWLINK_STATE_JOINING);
   ASSERT_EQ(s_calls_join, 2);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_S17_requests(void)
@@ -905,7 +927,7 @@ static void test_S17_requests(void)
   connect_now();
   ASSERT_EQ(state(), OWLINK_STATE_IDLE);
   ASSERT_TRUE(strstr(s_log, "cb:CONNECTED;leave;cb:DISCONNECTED;cb:STOPPED;") != NULL);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_S18_poll_rate(void)
@@ -951,7 +973,7 @@ static void test_S18_poll_rate(void)
   s_clock = last_event()->at + 470U;
   wait = owlink_poll(&s_mgr);
   ASSERT_EQ(wait, 30);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_S19_clock_wrap(void)
@@ -966,7 +988,7 @@ static void test_S19_clock_wrap(void)
                        first_event(OWLINK_EVENT_JOINING)->at),
             20000);
   ASSERT_TRUE(first_event(OWLINK_EVENT_FAILED)->at < 30000U); /* after the wrap */
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 /* Polled once a day for @p days. */
@@ -1006,7 +1028,7 @@ static void test_S23_long_states(void)
   run_days(60);
   ASSERT_EQ(status().time_in_state_ms, before + days60);
   ASSERT_EQ(status().failure_age_ms, age + days60);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void check_event(const event_t *ev, owlink_event_id_t id,
@@ -1084,7 +1106,7 @@ static void test_S24_events(void)
     ASSERT_TRUE(strcmp(owlink_event_name((owlink_event_id_t)id), names[id]) == 0);
   }
   ASSERT_TRUE(strcmp(owlink_event_name(OWLINK_EVENT_COUNT), "?") == 0);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_S25_disconnected(void)
@@ -1142,7 +1164,7 @@ static void test_S25_disconnected(void)
   }
   ASSERT_EQ(disconnects, 5);
   ASSERT_EQ(status().counters.disconnects, 5);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 
   /* A callback that unsets itself during DISCONNECTED still gets the rest of that
    * transition's events (FAILED), and nothing after. */
@@ -1157,7 +1179,7 @@ static void test_S25_disconnected(void)
   advance(2000U);
   ASSERT_EQ(state(), OWLINK_STATE_JOINING);
   ASSERT_EQ(s_event_count, 5);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_S26_stop_starts_over(void)
@@ -1187,7 +1209,7 @@ static void test_S26_stop_starts_over(void)
               500U);
   advance(1000U);
   ASSERT_EQ(s_calls_restart, 0);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 /* Report no traffic on the current connection, see FAILED NO_TRAFFIC with the first backoff,
@@ -1318,7 +1340,7 @@ static void test_S27_no_traffic_report(void)
   ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
   ASSERT_EQ(status().connection, 1);
   ASSERT_EQ(last_event()->connection, 1);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_S28_escalation_by_no_traffic(void)
@@ -1400,7 +1422,7 @@ static void test_S28_escalation_by_no_traffic(void)
   ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
   ASSERT_EQ(s_mgr.restartable_failures, 1);
   ASSERT_TRUE(s_mgr.traffic_unproven);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 /* Three networks (test credentials only); NetC is open. */
@@ -1527,7 +1549,7 @@ static void test_S29_several_networks(void)
   no_traffic_cycle();
   ASSERT_TRUE(ssid_is(status().ssid, "NetB"));
   check_join(s_calls_join - 1, "NetB", "pass-b");
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 /* How many events @p id came. */
@@ -1720,7 +1742,7 @@ static void test_S30_network_change(void)
   reset(NULL);
   (void)snprintf(s_reuse_buf, sizeof(s_reuse_buf), "%s", "BufNetA");
   ASSERT_TRUE(owlink_init(&s_mgr, &port, NULL, s_reuse_buf, NULL));
-  owlink_set_event_cb(&s_mgr, on_event, NULL);
+  after_init();
   connect_now();
   ASSERT_TRUE(owlink_set_network(&s_mgr, "NetB", "pass-b"));
   s_reuse_buffer_in_disconnected = true;
@@ -1729,7 +1751,7 @@ static void test_S30_network_change(void)
   n = s_event_count;
   ASSERT_TRUE(ssid_is(s_events[n - 2].ssid, "BufNetA"));
   ASSERT_TRUE(ssid_is(status().ssid, "NetB"));
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 /* Poll whenever due for @p ms of fake time while the port reads LEAVING: no join, and every
@@ -1839,7 +1861,7 @@ static void test_S31_join_waits_for_leaving(void)
   set_link(OWLINK_LINK_LEAVING, OWLINK_REASON_NONE, 3);
   advance(60U);
   check_event(last_event(), OWLINK_EVENT_FAILED, OWLINK_REASON_LINK_LOST, 3, 500U);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static bool init_with(const owlink_config_t *cfg)
@@ -1911,12 +1933,6 @@ static void test_S20_init_and_config(void)
   ASSERT_FALSE(owlink_init(&m, NULL, NULL, "TestNet", NULL));
   ASSERT_FALSE(owlink_init(&m, &port, NULL, NULL, NULL));
   ASSERT_FALSE(owlink_init(NULL, &port, NULL, "TestNet", NULL));
-  port.unlock = NULL;
-  ASSERT_FALSE(owlink_init(&m, &port, NULL, "TestNet", NULL));
-  port = fake_port();
-  port.lock = NULL;
-  port.unlock = NULL;
-  ASSERT_TRUE(owlink_init(&m, &port, NULL, "TestNet", NULL));
   port = fake_port();
   port.rand32 = NULL;
   ASSERT_FALSE(owlink_init(&m, &port, NULL, "TestNet", NULL));
@@ -1935,6 +1951,35 @@ static void test_S20_init_and_config(void)
   ASSERT_FALSE(owlink_init(&m, &port, NULL, "TestNet",
                            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefX"));
   ASSERT_TRUE(owlink_init(&m, &port, NULL, "TestNet", ""));
+
+  /* The lock hook: not on a NULL or an uninitialised manager; NULL is no lock; init clears
+   * it. */
+  {
+    static owlink_t blank; /* zero-filled: not initialised */
+
+    ASSERT_FALSE(owlink_set_lock(NULL, fp_lock, NULL));
+    ASSERT_FALSE(owlink_set_lock(&blank, fp_lock, NULL));
+    ASSERT_TRUE(blank.lock_fn == NULL);
+    port = fake_port();
+    ASSERT_TRUE(owlink_init(&m, &port, NULL, "TestNet", NULL));
+    ASSERT_TRUE(m.lock_fn == NULL);
+    ASSERT_TRUE(owlink_set_lock(&m, fp_lock, &m));
+    ASSERT_TRUE((m.lock_fn == fp_lock) && (m.lock_arg == &m));
+    ASSERT_TRUE(owlink_set_lock(&m, NULL, &m));
+    ASSERT_TRUE((m.lock_fn == NULL) && (m.lock_arg == NULL));
+    ASSERT_TRUE(owlink_set_lock(&m, fp_lock, NULL));
+    ASSERT_TRUE(owlink_init(&m, &port, NULL, "TestNet", NULL));
+    ASSERT_TRUE(m.lock_fn == NULL);
+
+    /* With no lock set, the requests take none. */
+    reset(NULL);
+    ASSERT_TRUE(owlink_set_lock(&s_mgr, NULL, NULL));
+    s_lock_calls = 0;
+    owlink_start(&s_mgr);
+    advance(100U);
+    ASSERT_EQ(s_lock_calls, 0);
+    ASSERT_EQ(s_lock_errors, 0);
+  }
 
   /* owlink_init_networks(): a list of 1 to 255 valid networks. */
   {
@@ -1967,7 +2012,7 @@ static void test_S21_lock_and_callback_order(void)
   reset(NULL);
   join_now();
   ASSERT_TRUE(strstr(s_log, "join;cb:JOINING;") != NULL);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_S22_own_leave_not_a_failure(void)
@@ -1983,7 +2028,7 @@ static void test_S22_own_leave_not_a_failure(void)
   advance(200U);
   ASSERT_EQ(state(), OWLINK_STATE_JOINING);
   ASSERT_EQ(status().counters.failures, 1);
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 /*=======================================================================================
@@ -2401,7 +2446,7 @@ static void test_C01_status_connected(void)
   ASSERT_NOT_OUT("Hint");
   ASSERT_NOT_OUT("secret-pass");
   ASSERT_NOT_OUT("Next retry");
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_C02_status_backoff(void)
@@ -2416,7 +2461,7 @@ static void test_C02_status_backoff(void)
   ASSERT_OUT("Hint        : check the password (a weak signal can cause this too)\n");
   ASSERT_OUT("Next retry  : in 0.");
   ASSERT_NOT_OUT("secret-pass");
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 static void test_C03_status_failure_without_hint(void)
@@ -2489,7 +2534,7 @@ static void test_C05_status_several_networks(void)
     ASSERT_OUT("Last failure: AUTH_FAILED (code 202), 0 s ago\n");
     ASSERT_NOT_OUT(" on ");
   }
-  ASSERT_EQ(s_lock_errors, 0);
+  ASSERT_LOCKING();
 }
 
 /*=======================================================================================

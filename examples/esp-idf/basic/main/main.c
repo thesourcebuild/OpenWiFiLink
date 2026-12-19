@@ -15,6 +15,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "esp_event.h"
 #include "esp_netif.h"
@@ -30,6 +31,7 @@
 #include "wifi_credentials.h"
 #include "owlink.h"
 #include "owlink_esp_idf.h"
+#include "owlink_rtos_freertos.h"
 #include "owlink_status.h"
 
 /* How often the status lines are printed. */
@@ -44,6 +46,7 @@
 #endif
 
 static owlink_t s_wifi;
+static StaticSemaphore_t s_wifi_mutex_buf; /* the manager's lock */
 
 /* The manager's events, as one log line each, and the address once connected. Runs in the
  * manager's task (inside owlink_poll()). */
@@ -78,29 +81,30 @@ static void print_line(void *ctx, const char *line)
   printf("%s\n", line);
 }
 
-/* The manager's own task. It blocks on its task notification until the time owlink_poll()
- * returns (at least one tick: pdMS_TO_TICKS() of a few ms can be 0, which would spin), or
- * until the port wakes it on a Wi-Fi or IP event; then owlink_wake() makes the next poll run
- * at once, so the manager reacts to the event without waiting for its poll period. The
+/* The manager's own task. It blocks until the time owlink_poll() returns
+ * (owlink_freertos_wait(): rounded up to ticks, at least one, so it never spins), or until
+ * the port's wake hook signals a Wi-Fi or IP event; then owlink_wake() makes the next poll
+ * run at once, so the manager reacts to the event without waiting for its poll period. The
  * status lines are due every STATUS_PERIOD_MS on esp_timer's clock, checked on each pass:
  * no task sleeps for them. */
 static void wifi_task(void *arg)
 {
-  TickType_t ticks;
+  uint32_t wait_ms;
   int64_t status_due_us = esp_timer_get_time() + ((int64_t)STATUS_PERIOD_MS * 1000);
 
   (void)arg;
-  owlink_esp_idf_notify_task(xTaskGetCurrentTaskHandle());
+  /* The hook runs in ESP-IDF's event-loop task: the task variant of the wake. */
+  owlink_esp_idf_set_wake(owlink_freertos_wake, xTaskGetCurrentTaskHandle());
   for (;;)
   {
-    ticks = pdMS_TO_TICKS(owlink_poll(&s_wifi));
+    wait_ms = owlink_poll(&s_wifi);
     if (esp_timer_get_time() >= status_due_us)
     {
       owlink_status_lines(&s_wifi, print_line, NULL);
       printf("\n");
       status_due_us += (int64_t)STATUS_PERIOD_MS * 1000;
     }
-    if (ulTaskNotifyTake(pdTRUE, (ticks == 0U) ? 1U : ticks) != 0U)
+    if (owlink_freertos_wait(wait_ms))
     {
       owlink_wake(&s_wifi);
     }
@@ -138,6 +142,13 @@ void app_main(void)
   else if (!owlink_init(&s_wifi, &port, NULL, WIFI_SSID, WIFI_PASSWORD))
   {
     printf("owlink_init failed\n");
+  }
+  /* The lock before the manager's task starts: app_main sets it up, that task polls, and
+   * owlink_status_lines() would be safe from any other task too. */
+  else if (!owlink_freertos_lock_enable(&s_wifi,
+                                        xSemaphoreCreateMutexStatic(&s_wifi_mutex_buf)))
+  {
+    printf("owlink lock failed\n");
   }
   else
   {

@@ -17,14 +17,11 @@
 #include "owlink_map.h"
 #include "owlink_pico_w.h"
 
-#if OWLINK_PICO_W_FREERTOS
-#include "semphr.h"
-#if !defined(configSUPPORT_STATIC_ALLOCATION) || (configSUPPORT_STATIC_ALLOCATION != 1)
-#error "OpenWiFiLink's Pico W port under FreeRTOS needs #define configSUPPORT_STATIC_ALLOCATION 1 in FreeRTOSConfig.h (its lock is a static mutex). The application then provides the idle and timer tasks' memory, or sets #define configKERNEL_PROVIDED_STATIC_MEMORY 1 (FreeRTOS-Kernel V11.1.0 or later)."
-#endif
-#if !defined(LWIP_NETIF_EXT_STATUS_CALLBACK) || (LWIP_NETIF_EXT_STATUS_CALLBACK != 1)
-#error "OpenWiFiLink's Pico W port under FreeRTOS needs #define LWIP_NETIF_EXT_STATUS_CALLBACK 1 in lwipopts.h (owlink_pico_w_notify_task() wakes the task on the station's link and address changes)."
-#endif
+/* The wake hook needs lwIP's netif callback (lwipopts.h). */
+#if defined(LWIP_NETIF_EXT_STATUS_CALLBACK) && (LWIP_NETIF_EXT_STATUS_CALLBACK == 1)
+#define OWLINK_PICO_W_WAKE 1
+#else
+#define OWLINK_PICO_W_WAKE 0
 #endif
 
 /* owlink_map.c uses these numbers: a driver that renumbers fails the build here. */
@@ -39,19 +36,17 @@ _Static_assert(CYW43_LINK_BADAUTH == OWLINK_CYW43_LINK_BADAUTH,
 
 /* Armed by join(): a fall back to DOWN before UP means the attempt ended. It also keeps a
  * previous network's address from counting as a new one's (owlink_map.h). Read and changed
- * only under cyw43_arch_lwip_begin(), since info() may run in any task under FreeRTOS (and
+ * only under cyw43_arch_lwip_begin(), since info() may run in any task under an RTOS (and
  * owlink_pico_w_port() runs before the manager polls). */
 static owlink_cyw43_join_t s_join;
 
-#if OWLINK_PICO_W_FREERTOS
-/* The manager's lock: a static mutex, created once (a second owlink_pico_w_port() keeps it). */
-static StaticSemaphore_t s_mutex_buf;
-static SemaphoreHandle_t s_mutex = NULL;
-
-/* The task owlink_pico_w_notify_task() named: woken on the station netif's changes. */
-static TaskHandle_t s_notify_task = NULL;
+#if OWLINK_PICO_W_WAKE
+/* The wake hook (owlink_pico_w_set_wake()) and lwIP's netif callback that calls it, all
+ * under the lwIP core lock (cyw43_arch_lwip_begin(); the callback runs with it held). */
+static owlink_wake_fn_t s_wake_fn = NULL;
+static void *s_wake_arg = NULL;
 static netif_ext_callback_t s_netif_cb;
-static bool s_netif_cb_added = false; /* under the lwIP core lock */
+static bool s_netif_cb_added = false;
 #endif
 
 /* Under cyw43_arch_lwip_begin(): the station's link code, and whether DHCP runs on its
@@ -194,24 +189,13 @@ static void pico_info(void *ctx, owlink_info_t *out)
   }
 }
 
-#if OWLINK_PICO_W_FREERTOS
-static void pico_lock(void *ctx)
-{
-  (void)ctx;
-  (void)xSemaphoreTake(s_mutex, portMAX_DELAY);
-}
-
-static void pico_unlock(void *ctx)
-{
-  (void)ctx;
-  (void)xSemaphoreGive(s_mutex);
-}
-
-/* lwIP's netif callback, in task context with lwIP's core lock held. lwIP combines the
+#if OWLINK_PICO_W_WAKE
+/* lwIP's netif callback, with lwIP's core lock held: in an interrupt or a task, by the
+ * cyw43 arch mode (owlink_pico_w.h), and also inside the port's own calls. lwIP combines the
  * reasons in one call, so they are tested as bits. LWIP_NSC_IPV4_ADDR_VALID matters: a DHCP
- * bind of the same address as before reports only that one, and it is what ends NO_IP after a
- * join of another network. The old network's disassociation is a link change, so the end of
- * LEAVING wakes the task too. A failed join (wrong password, no network) leaves the netif
+ * bind of the same address as before reports only that one, and it is what ends NO_IP after
+ * a join of another network. The old network's disassociation is a link change, so the end
+ * of LEAVING wakes the task too. A failed join (wrong password, no network) leaves the netif
  * alone: the next poll, at most poll_period_ms later, sees it. */
 static void pico_netif_changed(struct netif *netif, netif_nsc_reason_t reason,
                                const netif_ext_callback_args_t *args)
@@ -221,49 +205,46 @@ static void pico_netif_changed(struct netif *netif, netif_nsc_reason_t reason,
                            LWIP_NSC_IPV4_ADDRESS_CHANGED | LWIP_NSC_IPV4_SETTINGS_CHANGED |
                            LWIP_NSC_IPV4_ADDR_VALID | LWIP_NSC_NETIF_ADDED |
                            LWIP_NSC_NETIF_REMOVED);
-  TaskHandle_t task;
 
   (void)args;
-  if ((netif == &cyw43_state.netif[CYW43_ITF_STA]) && ((reason & wake_on) != 0U))
+  if ((netif == &cyw43_state.netif[CYW43_ITF_STA]) && ((reason & wake_on) != 0U) &&
+      (s_wake_fn != NULL))
   {
-    taskENTER_CRITICAL();
-    task = s_notify_task;
-    taskEXIT_CRITICAL();
-    if (task != NULL)
-    {
-      (void)xTaskNotifyGive(task);
-    }
+    s_wake_fn(s_wake_arg);
   }
 }
+#endif
 
-void owlink_pico_w_notify_task(TaskHandle_t task)
+bool owlink_pico_w_set_wake(owlink_wake_fn_t fn, void *arg)
 {
-  taskENTER_CRITICAL();
-  s_notify_task = task;
-  taskEXIT_CRITICAL();
+  bool ok = false;
 
-  /* The check and the registration under one hold of the core lock: added twice, the entry
-   * would point at itself and lwIP would loop in netif_invoke_ext_callback(). */
+#if OWLINK_PICO_W_WAKE
+  /* The hook and the registration under one hold of the core lock: added twice, the
+   * callback entry would point at itself and lwIP would loop in
+   * netif_invoke_ext_callback(). */
   cyw43_arch_lwip_begin();
+  s_wake_fn = fn;
+  s_wake_arg = (fn != NULL) ? arg : NULL;
   if (!s_netif_cb_added)
   {
     netif_add_ext_callback(&s_netif_cb, pico_netif_changed);
     s_netif_cb_added = true;
   }
   cyw43_arch_lwip_end();
-}
+  ok = true;
+#else
+  (void)fn;
+  (void)arg;
 #endif
+
+  return ok;
+}
 
 void owlink_pico_w_port(owlink_port_t *port)
 {
   if (port != NULL)
   {
-#if OWLINK_PICO_W_FREERTOS
-    if (s_mutex == NULL)
-    {
-      s_mutex = xSemaphoreCreateMutexStatic(&s_mutex_buf);
-    }
-#endif
     (void)memset(port, 0, sizeof(*port));
     owlink_cyw43_disarm(&s_join);
     port->ctx = NULL;
@@ -273,13 +254,6 @@ void owlink_pico_w_port(owlink_port_t *port)
     port->radio_restart = pico_radio_restart;
     port->now_ms = pico_now_ms;
     port->rand32 = pico_rand32;
-#if OWLINK_PICO_W_FREERTOS
-    port->lock = pico_lock;
-    port->unlock = pico_unlock;
-#else
-    port->lock = NULL; /* bare metal: the superloop polls and reads the status */
-    port->unlock = NULL;
-#endif
     port->info = pico_info;
   }
 }

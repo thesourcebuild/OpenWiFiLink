@@ -233,8 +233,6 @@ bool owlink_arduino_port(owlink_port_t *port)
       port->radio_restart = esp32_radio_restart;
       port->now_ms = esp32_now_ms;
       port->rand32 = esp32_rand32;
-      port->lock = NULL;
-      port->unlock = NULL;
       port->info = esp32_info;
       ok = true;
     }

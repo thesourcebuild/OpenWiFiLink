@@ -7,8 +7,8 @@
 #define NO_SYS 0
 #include "lwipopts_examples_common.h"
 
-// OpenWiFiLink's Pico W port wakes the polling task on the station's link and address
-// changes (owlink_pico_w_notify_task()): it needs lwIP's netif callback.
+// OpenWiFiLink's Pico W port calls its wake hook on the station's link and address changes
+// (owlink_pico_w_set_wake()): it needs lwIP's netif callback.
 #define LWIP_NETIF_EXT_STATUS_CALLBACK 1
 
 // lwIP's threads and mailboxes, as pico-examples' FreeRTOS examples set them.

@@ -140,6 +140,10 @@ if(OWLINK_TOP_LEVEL)
   endif()
 endif()
 
+# The RTOS extensions (extensions/): INTERFACE libraries owlink_rtos_<name> for the
+# applications, and the host's (pthread or Win32) for the threaded test.
+add_subdirectory(extensions)
+
 # ---------------------------------------------------------------------------------------
 #  Tests (CMakePresets.json: desktop, sanitize; ctest --preset desktop). The C suite, and the
 #  MicroPython twin's suite under CPython and, when it is on the PATH, MicroPython's unix port.
@@ -161,6 +165,33 @@ if(OWLINK_BUILD_TESTS)
     target_compile_options(test_owlink PRIVATE -Wall -Wextra -Wpedantic -Werror)
   endif()
   add_test(NAME test_owlink COMMAND test_owlink)
+
+  # The core under real threads, through the host's extension: Win32 on Windows (MinGW
+  # included, whose posix thread model has pthreads too), else pthreads. The choice reads
+  # the targets: FindThreads' variables live in extensions/'s scope.
+  if(TARGET owlink_rtos_win32)
+    set(OWLINK_THREADS_EXTENSION owlink_rtos_win32)
+  elseif(TARGET owlink_rtos_pthread)
+    set(OWLINK_THREADS_EXTENSION owlink_rtos_pthread)
+  else()
+    set(OWLINK_THREADS_EXTENSION "")
+    message(STATUS "OpenWiFiLink: no host threads (Win32 or pthreads), so no threaded test")
+  endif()
+  if(OWLINK_THREADS_EXTENSION)
+    add_executable(test_owlink_threads tests/test_owlink_threads.c)
+    target_link_libraries(test_owlink_threads PRIVATE owlink ${OWLINK_THREADS_EXTENSION})
+    set_target_properties(test_owlink_threads PROPERTIES
+      C_STANDARD 99
+      C_STANDARD_REQUIRED ON
+      C_EXTENSIONS OFF)
+    if(MSVC)
+      target_compile_options(test_owlink_threads PRIVATE /W4 /WX)
+    else()
+      target_compile_options(test_owlink_threads PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME test_owlink_threads COMMAND test_owlink_threads)
+    set_tests_properties(test_owlink_threads PROPERTIES TIMEOUT 120)
+  endif()
 
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)

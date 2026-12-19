@@ -6,9 +6,13 @@ The tested behaviour, one row per scenario. Two tests implement every row and na
   status lines;
 - `tests/test_owlink.py`: the MicroPython twin.
 
+A third, `tests/test_owlink_threads.c`, runs the C core under real threads with the host's
+RTOS extension (the T rows).
+
 A scenario that changes goes into both tests. The port rules M02, M03, M06, M07, M08 and M09 are C
 only (MicroPython has no ESP-IDF event record, no UNO R4 and no lwIP access; its links have
-the P rows instead), as is C04 (no NULL in Python); the P rows are MicroPython only. The
+the P rows instead), as is C04 (no NULL in Python), and so are S20's lock-hook checks and S21
+(MicroPython has no lock) and the T rows; the P rows are MicroPython only. The
 status lines (C rows) are `owlink_status.c` in C and `status_lines()` in Python.
 
 **Conventions.** Times are milliseconds on a fake clock. The configuration is the default
@@ -41,8 +45,8 @@ is what the fake port's `link_status()` returns from then on. The backoff delay 
 | S17 | connected: `stop()` / running: `start()` / idle: `start(); stop()` / connected: `stop(); start()` / `stop()` from the callback | IDLE + one `leave()` / no change / stays IDLE / stays CONNECTED / IDLE at the next due poll |
 | S18 | poll before it is due; `wake()`, the link DOWN, and a poll 5 ms after the last; one more poll; and the returned wait | only `now_ms()` is called and the remaining time comes back (50 at once, 40 after 10 ms); never above 50; after `wake()` that poll runs at once (the link read: BACKOFF), and the next early one only reads the clock again; in BACKOFF with 30 ms left, 30 |
 | S19 | clock starts 5000 before the 2^32 wrap; link JOINING | JOIN_TIMEOUT 20000 after entering JOINING, across the wrap |
-| S20 | `config_defaults()`, NULL config; each zero period / timeout / base, base above max, jitter 101, NULL port or SSID, a lock without unlock, a missing port function; an SSID of 0, 1, 32 and 33 bytes, a password of 0, 64 and 65 bytes | the documented defaults (`leave_timeout_ms` 300), the same with NULL; `leave_timeout_ms` 0 accepted (no wait); every invalid case rejected; `restart_after_failures` 0 accepted; the SSIDs of 1 and 32 bytes and the passwords of 0 and 64 accepted, the others rejected; `init_networks()` accepts a list of 1 to 255 valid networks and rejects a NULL list, a count of 0, 256 or 257 (checked before it is narrowed), an entry with a NULL or 33-byte SSID or a 65-byte password, and what `init()` rejects. MicroPython: the link without one of its methods is rejected too, and a period, timeout or backoff maximum above 2^28 ms (its timers run on `ticks_diff()`); lengths count UTF-8 bytes (16 × "é" is 32), and an SSID or password that isn't a `str` (`bytes`, an int) or holds a NUL is rejected; `networks=` takes 1 to 255 (ssid, password) pairs instead of `ssid` and `password` (256, a non-list, a string or a 1- or 3-item entry rejected, and so is `networks` with `ssid` or `password`), frozen: changing the caller's list or its entries later changes nothing |
-| S21 | every scenario above | no port call and no callback with the lock held, no nested lock; the callback comes after the transition's port call (`join()` before JOINING, `radio_restart()` before RADIO_RESTARTED) |
+| S20 | `config_defaults()`, NULL config; each zero period / timeout / base, base above max, jitter 101, NULL port or SSID, a missing port function; an SSID of 0, 1, 32 and 33 bytes, a password of 0, 64 and 65 bytes | the documented defaults (`leave_timeout_ms` 300), the same with NULL; `leave_timeout_ms` 0 accepted (no wait); every invalid case rejected; `restart_after_failures` 0 accepted; the SSIDs of 1 and 32 bytes and the passwords of 0 and 64 accepted, the others rejected; `init_networks()` accepts a list of 1 to 255 valid networks and rejects a NULL list, a count of 0, 256 or 257 (checked before it is narrowed), an entry with a NULL or 33-byte SSID or a 65-byte password, and what `init()` rejects. C only, the lock hook: `set_lock()` on a NULL or a never-initialised (zero-filled) manager is rejected; NULL `fn` is no lock (the requests then take none); `init()` clears a lock set before. MicroPython: the link without one of its methods is rejected too, and a period, timeout or backoff maximum above 2^28 ms (its timers run on `ticks_diff()`); lengths count UTF-8 bytes (16 × "é" is 32), and an SSID or password that isn't a `str` (`bytes`, an int) or holds a NUL is rejected; `networks=` takes 1 to 255 (ssid, password) pairs instead of `ssid` and `password` (256, a non-list, a string or a 1- or 3-item entry rejected, and so is `networks` with `ssid` or `password`), frozen: changing the caller's list or its entries later changes nothing |
+| S21 | every scenario above, the fake lock set with `set_lock()` after every `init()` and its count zeroed | the scenario's own calls took the lock (a count above 0, so a lost lock fails), no port call and no callback with the lock held, no nested lock; the callback comes after the transition's port call (`join()` before JOINING, `radio_restart()` before RADIO_RESTARTED) |
 | S22 | a failure; link DOWN during the backoff (the port after our `leave()`) | still 1 failure when the backoff ends |
 | S23 | clock starts 5000 before the wrap; connected, polled once a day for 60 days; then link DOWN, `stop()`, and 60 more days | time in CONNECTED grows by exactly 60 days (past the 2^32 ms wrap, 49.7 days, and past MicroPython's shorter ticks period); then time in IDLE and the failure age grow by 60 days |
 | S24 | restart after 1 failure, join timeout 1000: connect; link NO_IP; FAILED AUTH_FAILED raw 202; link JOINING until a restart; a failure, then link OFF when the backoff ends; `set_network(NetB)`; `stop()` | one event per transition: STARTED, JOINING, CONNECTED; DISCONNECTED then LINK_INTERRUPTED, both with IP_LOST; FAILED with AUTH_FAILED, raw 202, retry 500; RADIO_RESTARTED; INTERFACE_OFF; NETWORK_CHANGED; STOPPED. Fields that don't apply are NONE / 0; every event name, and `?` out of range (C) |
@@ -67,6 +71,22 @@ is what the fake port's `link_status()` returns from then on. The backoff delay 
 | M07 | ESP32 record, joined NetA and UP: `on_leave()` then CONNECTED (NetA); `on_join(NetB)`; late CONNECTED (NetA) and DISCONNECTED (NetA) 202; DISCONNECTED 201 naming NetBB, then Net; DISCONNECTED 201 without an SSID; DISCONNECTED 202 with a NULL SSID of length 4, and 203 naming a 33-byte SSID; `on_join(NetB)`, CONNECTED (NetB) without / with address; a 32-byte SSID joined and connected | LEAVING (nothing joined; the leave's DISCONNECTED owed), then DOWN after `on_join(NetB)`; DOWN; still DOWN, no failure (another network's events); still DOWN; FAILED AP_NOT_FOUND (taken); AUTH_FAILED, then ASSOC_FAILED (no usable SSID: taken); NO_IP / UP; UP |
 | M08 | cyw43 tracker: `arm(NetA)`, 2 and 3 with DHCP running, unbound then bound / `arm(NetB)`: 3 with DHCP running and unbound, then 0 / `arm(NetB)`: 3 unbound, then bound / `arm(NetB)` again: 3 unbound / bound on NetA, `arm(NetB)` never seen UP, then `arm(NetA)`: 3 unbound, then bound / `leave(associated)`: 3, 1, then 0 / `leave(not associated)`: 3 / `leave(associated)`, then `arm(NetB)`: 1 / `leave(associated)`, then `disarm()`: 0 / `arm(NetC)`: 3 with DHCP off | distrusted (a first join); NO_IP, then UP and trusted / distrusted; NO_IP raw 3, still armed (`counts_up()` false and changes nothing), then FAILED CONNECT_FAILED / NO_IP, then UP, and NetB is the bound SSID / not distrusted: UP at once / the address nobody's after `arm(NetB)`; NetA distrusted, NO_IP, then UP and NetA bound again / LEAVING raw 3 (`counts_up()` false), LEAVING, DOWN (ended), DOWN / UP / JOINING (the join ended it) / DOWN / distrusted, but UP at once (a static address) |
 | M09 | ESP32 record: `on_leave()` while joining (not associated) / associated: `on_leave()`, then NetA's DISCONNECTED 8 / associated, `on_leave()`, a DISCONNECTED without an SSID / associated, `on_leave()`, then `on_join(NetB)` (the manager's wait ran out) and NetA's late DISCONNECTED 8 / associated, `on_leave()`, `mark_off()` / then STOP | nothing pending / pending and LEAVING (with or without an address), then DOWN / nothing pending / the join ends it: DOWN, and NetA's late event changes nothing / nothing pending / nothing pending |
+
+## Threads (`tests/test_owlink_threads.c`, C only)
+
+Real threads and the host's clock, with the host's extension (Win32 on Windows, else
+pthread). The manager's lock is the extension's, wrapped to record which thread holds it;
+every port call and the callback check that the calling thread doesn't, and a nested take
+is counted and refused.
+
+| ID | Scenario | Expected |
+|---|---|---|
+| T01 | poll period 1000; the poller in the extension's loop; joining, then the fake link UP and the extension's wake; then DOWN and the wake | CONNECTED, then FAILED, each within 500 ms of its wake (without the wake: about 1000) |
+| T02 | for 3 s: the poller; a thread reading the status every 1 ms; a thread cycling traffic reports, `set_network()`, `set_networks()`, `wake()`, `stop()` and `start()`; a thread flipping the link (UP, NO_IP, DOWN, JOINING) with a wake each time | no nested lock, no give by a non-owner, no port call or callback under the lock; every status consistent (`network < network_count`, the SSID one of the lists'); over 1000 lock takes, and more than 10 polls and 10 events |
+
+ThreadSanitizer (WSL, `-fsanitize=thread`, run under `setarch $(uname -m) -R`) reports nothing
+on them. The Zephyr extension runs the same two checks on Zephyr's `native_sim` (not in this
+repository).
 
 ## MicroPython twin only (`owlink.py`)
 

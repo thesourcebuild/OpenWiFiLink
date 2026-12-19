@@ -80,8 +80,10 @@ if(NOT EXISTS ${OWLINK_FREERTOS_IMPORT})
 endif()
 include(${OWLINK_FREERTOS_IMPORT})
 
-# OpenWiFiLink: the core, the status lines and the Pico W port (ports/pico_w).
+# OpenWiFiLink: the core, the status lines and the Pico W port (ports/pico_w), and the
+# FreeRTOS extension for the manager's lock and the wake (extensions/).
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../../ports/pico_w owlink)
+add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../../extensions owlink_extensions)
 
 add_executable(owlink_freertos main.c)
 
@@ -92,6 +94,7 @@ target_link_libraries(owlink_freertos
         pico_stdlib
         pico_cyw43_arch_lwip_sys_freertos
         owlink_pico_w
+        owlink_rtos_freertos
         FreeRTOS-Kernel-Heap4
         )
 

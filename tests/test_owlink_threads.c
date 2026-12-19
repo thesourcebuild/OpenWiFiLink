@@ -1,0 +1,756 @@
+/**
+ * @file test_owlink_threads.c
+ * @brief The manager under real threads, with the host's RTOS extension: Win32 on Windows,
+ *        pthreads elsewhere (SCENARIOS.md: T01, T02). C only.
+ *
+ * The manager's lock is the extension's, wrapped by test_lock(), which records the thread
+ * that holds it. Every port call and the event callback check that the calling thread
+ * doesn't hold it (the manager never holds its lock across them), and a nested take is
+ * counted and refused (it would deadlock a plain mutex). A global "locked" flag wouldn't do:
+ * another thread may hold the lock legitimately. The test's own state sits behind one small
+ * lock of its own, always taken last.
+ *
+ * T01, the wake: only the polling thread and this one. With a poll period of 1000 ms, a
+ * change of the fake link followed by the extension's wake must reach the manager within
+ * 500 ms (without the wake it would wait out the period).
+ * T02, the stress: the poller plus threads calling the requests, the reports, the status
+ * and the wake while the fake link flips, for a few seconds. Only invariants: no nesting,
+ * nothing under the lock, a consistent status.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L /* clock_gettime(), nanosleep() in C99 */
+#endif
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "owlink.h"
+
+#if defined(_WIN32)
+#include "owlink_rtos_win32.h"
+#else
+#include <pthread.h>
+#include <time.h>
+#include "owlink_rtos_pthread.h"
+#endif
+
+/* T01's bound and period, T02's length. */
+#define POLL_PERIOD_MS 1000U
+#define WAKE_BOUND_MS 500U
+#define STRESS_MS 3000U
+#define MAX_EVENTS 4096
+
+/* ------------------------------------------------------------------------------------- */
+/*  The host: threads, the test's own lock, a clock, a sleep (test threads only)          */
+/* ------------------------------------------------------------------------------------- */
+
+typedef struct
+{
+  void (*fn)(void);
+#if defined(_WIN32)
+  HANDLE handle;
+#else
+  pthread_t handle;
+#endif
+} test_thread_t;
+
+#if defined(_WIN32)
+typedef DWORD test_tid_t;
+static SRWLOCK s_test_lock = SRWLOCK_INIT;
+static SRWLOCK s_mgr_lock = SRWLOCK_INIT; /* the manager's, through the extension */
+static HANDLE s_wake_event;               /* the polling thread waits on it */
+
+static void test_lock_take(void)
+{
+  AcquireSRWLockExclusive(&s_test_lock);
+}
+
+static void test_lock_give(void)
+{
+  ReleaseSRWLockExclusive(&s_test_lock);
+}
+
+static test_tid_t self_id(void)
+{
+  return GetCurrentThreadId();
+}
+
+static bool same_thread(test_tid_t a, test_tid_t b)
+{
+  return a == b;
+}
+
+static uint64_t host_ms(void)
+{
+  return (uint64_t)GetTickCount64();
+}
+
+static void host_sleep(uint32_t ms)
+{
+  Sleep((DWORD)ms);
+}
+
+static DWORD WINAPI thread_main(LPVOID arg)
+{
+  ((test_thread_t *)arg)->fn();
+  return 0U;
+}
+
+static bool thread_start(test_thread_t *t)
+{
+  t->handle = CreateThread(NULL, 0U, thread_main, t, 0U, NULL);
+  return t->handle != NULL;
+}
+
+static void thread_join(test_thread_t *t)
+{
+  (void)WaitForSingleObject(t->handle, INFINITE);
+  (void)CloseHandle(t->handle);
+}
+
+static void ext_lock(void *arg, bool lock)
+{
+  owlink_win32_lock(arg, lock);
+}
+
+static void *ext_lock_object(void)
+{
+  return &s_mgr_lock;
+}
+
+static bool ext_lock_enable(owlink_t *m)
+{
+  return owlink_win32_lock_enable(m, &s_mgr_lock);
+}
+
+static bool ext_wake_init(void)
+{
+  s_wake_event = CreateEventW(NULL, FALSE, FALSE, NULL); /* auto-reset */
+  return s_wake_event != NULL;
+}
+
+static void ext_wake(void)
+{
+  owlink_win32_wake(s_wake_event);
+}
+
+static bool ext_wait(uint32_t ms)
+{
+  return owlink_win32_wait(s_wake_event, ms);
+}
+#else
+typedef pthread_t test_tid_t;
+static pthread_mutex_t s_test_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t s_mgr_lock = PTHREAD_MUTEX_INITIALIZER; /* the manager's */
+static owlink_pthread_wake_t s_wake;                           /* the poller waits on it */
+
+static void test_lock_take(void)
+{
+  (void)pthread_mutex_lock(&s_test_lock);
+}
+
+static void test_lock_give(void)
+{
+  (void)pthread_mutex_unlock(&s_test_lock);
+}
+
+static test_tid_t self_id(void)
+{
+  return pthread_self();
+}
+
+static bool same_thread(test_tid_t a, test_tid_t b)
+{
+  return pthread_equal(a, b) != 0;
+}
+
+static uint64_t host_ms(void)
+{
+  struct timespec now;
+
+  (void)clock_gettime(CLOCK_MONOTONIC, &now);
+  return ((uint64_t)now.tv_sec * 1000U) + ((uint64_t)now.tv_nsec / 1000000U);
+}
+
+static void host_sleep(uint32_t ms)
+{
+  struct timespec t;
+
+  t.tv_sec = (time_t)(ms / 1000U);
+  t.tv_nsec = (long)(ms % 1000U) * 1000000L;
+  (void)nanosleep(&t, NULL);
+}
+
+static void *thread_main(void *arg)
+{
+  ((test_thread_t *)arg)->fn();
+  return NULL;
+}
+
+static bool thread_start(test_thread_t *t)
+{
+  return pthread_create(&t->handle, NULL, thread_main, t) == 0;
+}
+
+static void thread_join(test_thread_t *t)
+{
+  (void)pthread_join(t->handle, NULL);
+}
+
+static void ext_lock(void *arg, bool lock)
+{
+  owlink_pthread_lock(arg, lock);
+}
+
+static void *ext_lock_object(void)
+{
+  return &s_mgr_lock;
+}
+
+static bool ext_lock_enable(owlink_t *m)
+{
+  return owlink_pthread_lock_enable(m, &s_mgr_lock);
+}
+
+static bool ext_wake_init(void)
+{
+  return owlink_pthread_wake_init(&s_wake);
+}
+
+static void ext_wake(void)
+{
+  owlink_pthread_wake(&s_wake);
+}
+
+static bool ext_wait(uint32_t ms)
+{
+  return owlink_pthread_wait(&s_wake, ms);
+}
+#endif
+
+/* ------------------------------------------------------------------------------------- */
+/*  The test's state (all under s_test_lock)                                              */
+/* ------------------------------------------------------------------------------------- */
+
+static owlink_t s_wifi;
+
+static int s_checks;
+static int s_failures;
+
+static bool s_owned;      /* the manager's lock is held, by s_owner */
+static test_tid_t s_owner;
+static int s_nested_depth; /* refused nested takes still to be given back */
+static int s_nested;       /* nested takes */
+static int s_bad_gives;    /* gives by a thread that didn't hold it */
+static int s_under_lock;   /* port calls and callbacks made while holding it */
+static int s_lock_takes;
+static int s_status_bad;
+static int s_polls;
+
+static owlink_link_t s_link; /* the fake port's link reading */
+static uint32_t s_rand;
+
+static owlink_event_id_t s_event_id[MAX_EVENTS];
+static uint64_t s_event_ms[MAX_EVENTS];
+static int s_event_count;
+
+static bool s_stop; /* the threads end */
+
+static void check(bool ok, const char *what, int line)
+{
+  test_lock_take();
+  s_checks++;
+  if (!ok)
+  {
+    s_failures++;
+  }
+  test_lock_give();
+  if (!ok)
+  {
+    printf("  FAIL line %d: %s\n", line, what);
+  }
+}
+
+#define CHECK(cond) check((cond), #cond, (int)__LINE__)
+
+static bool stop_requested(void)
+{
+  bool stop;
+
+  test_lock_take();
+  stop = s_stop;
+  test_lock_give();
+  return stop;
+}
+
+/* Does the calling thread hold the manager's lock? */
+static bool self_holds_lock(void)
+{
+  bool holds;
+
+  test_lock_take();
+  holds = s_owned && same_thread(s_owner, self_id());
+  test_lock_give();
+  return holds;
+}
+
+/* The manager's lock: the extension's adapter, with the owner recorded. The record is set
+ * after taking the real lock and cleared before giving it back, so a racing taker's record
+ * is never wiped. */
+static void test_lock(void *arg, bool lock)
+{
+  if (lock)
+  {
+    if (self_holds_lock())
+    {
+      /* a plain mutex would deadlock here: count it and don't take */
+      test_lock_take();
+      s_nested++;
+      s_nested_depth++;
+      test_lock_give();
+    }
+    else
+    {
+      ext_lock(arg, true);
+      test_lock_take();
+      s_owned = true;
+      s_owner = self_id();
+      s_lock_takes++;
+      test_lock_give();
+    }
+  }
+  else
+  {
+    bool nested = false;
+
+    test_lock_take();
+    if (s_nested_depth > 0)
+    {
+      nested = true;
+      s_nested_depth--;
+    }
+    else
+    {
+      if (!(s_owned && same_thread(s_owner, self_id())))
+      {
+        s_bad_gives++;
+      }
+      s_owned = false;
+    }
+    test_lock_give();
+    if (!nested)
+    {
+      ext_lock(arg, false);
+    }
+  }
+}
+
+/* A port call or the callback: the manager must not hold its lock. */
+static void not_under_lock(void)
+{
+  if (self_holds_lock())
+  {
+    test_lock_take();
+    s_under_lock++;
+    test_lock_give();
+  }
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  The fake port                                                                         */
+/* ------------------------------------------------------------------------------------- */
+
+static void set_link(owlink_link_t link)
+{
+  test_lock_take();
+  s_link = link;
+  test_lock_give();
+}
+
+static bool fp_join(void *ctx, const char *ssid, const char *password)
+{
+  (void)ctx;
+  (void)ssid;
+  (void)password;
+  not_under_lock();
+  set_link(OWLINK_LINK_JOINING);
+  return true;
+}
+
+static void fp_leave(void *ctx)
+{
+  (void)ctx;
+  not_under_lock();
+  set_link(OWLINK_LINK_DOWN);
+}
+
+static void fp_link_status(void *ctx, owlink_link_status_t *out)
+{
+  (void)ctx;
+  not_under_lock();
+  test_lock_take();
+  out->link = s_link;
+  test_lock_give();
+  out->reason = OWLINK_REASON_NONE;
+  out->raw = 0;
+}
+
+static void fp_radio_restart(void *ctx)
+{
+  (void)ctx;
+  not_under_lock();
+  set_link(OWLINK_LINK_DOWN);
+}
+
+static uint32_t fp_now_ms(void *ctx)
+{
+  (void)ctx;
+  not_under_lock();
+  return (uint32_t)host_ms();
+}
+
+static uint32_t fp_rand32(void *ctx)
+{
+  uint32_t r;
+
+  (void)ctx;
+  not_under_lock();
+  test_lock_take();
+  s_rand = (s_rand * 1664525U) + 1013904223U;
+  r = s_rand;
+  test_lock_give();
+  return r;
+}
+
+static void fp_info(void *ctx, owlink_info_t *out)
+{
+  (void)ctx;
+  not_under_lock();
+  memset(out, 0, sizeof(*out));
+}
+
+static void on_event(void *user, const owlink_event_t *event)
+{
+  (void)user;
+  not_under_lock();
+  test_lock_take();
+  if (s_event_count < MAX_EVENTS)
+  {
+    s_event_id[s_event_count] = event->id;
+    s_event_ms[s_event_count] = host_ms();
+    s_event_count++;
+  }
+  test_lock_give();
+}
+
+/* A fresh manager on the fake port, with the extension's lock wrapped by test_lock(). */
+static void fresh_manager(void)
+{
+  owlink_port_t port;
+  owlink_config_t cfg;
+
+  memset(&port, 0, sizeof(port));
+  port.join = fp_join;
+  port.leave = fp_leave;
+  port.link_status = fp_link_status;
+  port.radio_restart = fp_radio_restart;
+  port.now_ms = fp_now_ms;
+  port.rand32 = fp_rand32;
+  port.info = fp_info;
+  owlink_config_defaults(&cfg);
+  cfg.poll_period_ms = POLL_PERIOD_MS;
+
+  set_link(OWLINK_LINK_DOWN);
+  test_lock_take();
+  s_event_count = 0;
+  s_stop = false;
+  test_lock_give();
+
+  CHECK(owlink_init(&s_wifi, &port, &cfg, "TestNet", "secret-pass"));
+  CHECK(ext_lock_enable(&s_wifi)); /* the extension's own enable works */
+  CHECK(owlink_set_lock(&s_wifi, test_lock, ext_lock_object()));
+  owlink_set_event_cb(&s_wifi, on_event, NULL);
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  The threads                                                                           */
+/* ------------------------------------------------------------------------------------- */
+
+/* The polling thread: the loop every extension's header shows. */
+static void poller(void)
+{
+  while (!stop_requested())
+  {
+    uint32_t ms = owlink_poll(&s_wifi);
+
+    test_lock_take();
+    s_polls++;
+    test_lock_give();
+    if (ext_wait(ms))
+    {
+      owlink_wake(&s_wifi);
+    }
+  }
+}
+
+static bool known_ssid(const char *ssid)
+{
+  return (strcmp(ssid, "TestNet") == 0) || (strcmp(ssid, "NetA") == 0) ||
+         (strcmp(ssid, "NetB") == 0) || (strcmp(ssid, "NetC") == 0);
+}
+
+static void status_reader(void)
+{
+  owlink_status_t st;
+
+  while (!stop_requested())
+  {
+    owlink_get_status(&s_wifi, &st);
+    if ((st.network_count == 0U) || (st.network >= st.network_count) ||
+        (st.state >= OWLINK_STATE_COUNT) || !known_ssid(st.ssid))
+    {
+      test_lock_take();
+      s_status_bad++;
+      test_lock_give();
+    }
+    host_sleep(1U);
+  }
+}
+
+static void requester(void)
+{
+  static const owlink_network_t list[2] = {{"NetA", "pass-a"}, {"NetB", NULL}};
+  owlink_status_t st;
+  unsigned int i = 0U;
+
+  while (!stop_requested())
+  {
+    owlink_get_status(&s_wifi, &st);
+    switch (i % 8U)
+    {
+    case 0U:
+      (void)owlink_report_no_traffic(&s_wifi, st.connection);
+      break;
+    case 1U:
+      (void)owlink_report_traffic_ok(&s_wifi, st.connection);
+      break;
+    case 2U:
+      (void)owlink_set_network(&s_wifi, "NetC", "pass-c");
+      break;
+    case 3U:
+      (void)owlink_set_networks(&s_wifi, list, 2U);
+      break;
+    case 4U:
+      owlink_wake(&s_wifi);
+      break;
+    case 5U:
+      owlink_stop(&s_wifi);
+      break;
+    case 6U:
+      owlink_start(&s_wifi);
+      break;
+    default:
+      (void)owlink_set_network(&s_wifi, "TestNet", "secret-pass");
+      break;
+    }
+    i++;
+    host_sleep(2U);
+  }
+  owlink_start(&s_wifi);
+}
+
+/* The driver's side: the link flips, and the port's hook wakes the poller each time. */
+static void flipper(void)
+{
+  static const owlink_link_t links[4] = {OWLINK_LINK_UP, OWLINK_LINK_NO_IP, OWLINK_LINK_DOWN,
+                                         OWLINK_LINK_JOINING};
+  unsigned int i = 0U;
+
+  while (!stop_requested())
+  {
+    set_link(links[i % 4U]);
+    ext_wake();
+    i++;
+    host_sleep(7U);
+  }
+}
+
+static void stop_threads(test_thread_t *threads, int count)
+{
+  int i;
+
+  test_lock_take();
+  s_stop = true;
+  test_lock_give();
+  ext_wake(); /* the poller may be waiting out its period */
+  for (i = 0; i < count; i++)
+  {
+    thread_join(&threads[i]);
+  }
+}
+
+/* The first event @p id from index @p from on, waited for up to @p limit_ms; its time, or 0. */
+static uint64_t wait_for_event(owlink_event_id_t id, int from, uint32_t limit_ms)
+{
+  uint64_t start = host_ms();
+  uint64_t at = 0U;
+  int i;
+
+  while ((at == 0U) && ((host_ms() - start) < limit_ms))
+  {
+    test_lock_take();
+    for (i = from; (i < s_event_count) && (at == 0U); i++)
+    {
+      if (s_event_id[i] == id)
+      {
+        at = s_event_ms[i];
+      }
+    }
+    test_lock_give();
+    if (at == 0U)
+    {
+      host_sleep(2U);
+    }
+  }
+  return at;
+}
+
+static int event_count(void)
+{
+  int n;
+
+  test_lock_take();
+  n = s_event_count;
+  test_lock_give();
+  return n;
+}
+
+static bool wait_for_state(owlink_state_t state, uint32_t limit_ms)
+{
+  owlink_status_t st;
+  uint64_t start = host_ms();
+  bool seen = false;
+
+  while (!seen && ((host_ms() - start) < limit_ms))
+  {
+    owlink_get_status(&s_wifi, &st);
+    seen = (st.state == state);
+    if (!seen)
+    {
+      host_sleep(2U);
+    }
+  }
+  return seen;
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  T01, T02                                                                              */
+/* ------------------------------------------------------------------------------------- */
+
+static void test_T01_wake_latency(void)
+{
+  test_thread_t poll_thread = {poller, 0};
+  uint64_t t0;
+  uint64_t at;
+  int mark;
+
+  printf("T01 the wake reaches the manager before its poll period\n");
+  fresh_manager();
+  CHECK(thread_start(&poll_thread));
+  owlink_start(&s_wifi);
+  ext_wake();
+  CHECK(wait_for_state(OWLINK_STATE_JOINING, 5000U));
+
+  /* Joined: the link goes UP and the hook wakes the poller. */
+  mark = event_count();
+  t0 = host_ms();
+  set_link(OWLINK_LINK_UP);
+  ext_wake();
+  at = wait_for_event(OWLINK_EVENT_CONNECTED, mark, 3000U);
+  CHECK(at != 0U);
+  CHECK((at != 0U) && ((at - t0) < WAKE_BOUND_MS));
+  printf("  CONNECTED %llu ms after the wake\n", (unsigned long long)((at != 0U) ? (at - t0) : 0U));
+
+  /* Dropped: the link goes DOWN, the hook wakes the poller. */
+  mark = event_count();
+  t0 = host_ms();
+  set_link(OWLINK_LINK_DOWN);
+  ext_wake();
+  at = wait_for_event(OWLINK_EVENT_FAILED, mark, 3000U);
+  CHECK(at != 0U);
+  CHECK((at != 0U) && ((at - t0) < WAKE_BOUND_MS));
+  printf("  FAILED %llu ms after the wake\n", (unsigned long long)((at != 0U) ? (at - t0) : 0U));
+
+  stop_threads(&poll_thread, 1);
+}
+
+static void test_T02_stress(void)
+{
+  test_thread_t threads[4] = {{poller, 0}, {status_reader, 0}, {requester, 0}, {flipper, 0}};
+  int started = 0;
+  int i;
+  int takes;
+  int polls;
+
+  printf("T02 the lock under requests, reports, status reads and wakes from four threads\n");
+  fresh_manager();
+  test_lock_take();
+  s_lock_takes = 0;
+  s_polls = 0;
+  test_lock_give();
+  owlink_start(&s_wifi);
+  for (i = 0; i < 4; i++)
+  {
+    if (thread_start(&threads[i]))
+    {
+      started++;
+    }
+  }
+  CHECK(started == 4);
+  host_sleep(STRESS_MS);
+  stop_threads(threads, started);
+
+  test_lock_take();
+  takes = s_lock_takes;
+  polls = s_polls;
+  test_lock_give();
+  printf("  %d lock takes, %d polls, %d events\n", takes, polls, event_count());
+  CHECK(takes > 1000);
+  CHECK(polls > 10);
+  CHECK(event_count() > 10);
+}
+
+int main(void)
+{
+  int nested;
+  int bad_gives;
+  int under_lock;
+  int status_bad;
+
+  printf("OpenWiFiLink threaded tests\n");
+  if (!ext_wake_init())
+  {
+    printf("  FAIL: the wake object\n");
+    return 1;
+  }
+  test_T01_wake_latency();
+  test_T02_stress();
+
+  test_lock_take();
+  nested = s_nested;
+  bad_gives = s_bad_gives;
+  under_lock = s_under_lock;
+  status_bad = s_status_bad;
+  test_lock_give();
+  CHECK(nested == 0);
+  CHECK(bad_gives == 0);
+  CHECK(under_lock == 0);
+  CHECK(status_bad == 0);
+
+  printf("%d checks, %d failures\n", s_checks, s_failures);
+  return (s_failures == 0) ? 0 : 1;
+}

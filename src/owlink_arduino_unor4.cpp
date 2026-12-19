@@ -141,8 +141,6 @@ bool owlink_arduino_port(owlink_port_t *port)
     port->radio_restart = unor4_radio_restart;
     port->now_ms = unor4_now_ms;
     port->rand32 = unor4_rand32;
-    port->lock = NULL;
-    port->unlock = NULL;
     port->info = unor4_info;
     ok = true;
   }

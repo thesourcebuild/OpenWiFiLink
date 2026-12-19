@@ -36,11 +36,11 @@ with `owlink_`, the macros and constants with `OWLINK_`, and the MicroPython cla
 
 | Platform | How |
 |---|---|
-| Pico SDK | `add_subdirectory(<OpenWiFiLink>/ports/pico_w owlink)` after `pico_sdk_init()`, then link `owlink_pico_w` and a `pico_cyw43_arch_lwip_*` library (`_threadsafe_background` bare metal, `_sys_freertos` under FreeRTOS) |
+| Pico SDK | `add_subdirectory(<OpenWiFiLink>/ports/pico_w owlink)` after `pico_sdk_init()`, then link `owlink_pico_w` and a `pico_cyw43_arch_lwip_*` library (`_threadsafe_background` bare metal, `_sys_freertos` under FreeRTOS). Under FreeRTOS also `add_subdirectory(<OpenWiFiLink>/extensions owlink_extensions)` and link `owlink_rtos_freertos`: the lock and the wake |
 | ESP-IDF | `set(EXTRA_COMPONENT_DIRS <OpenWiFiLink>/ports/esp_idf/owlink)` before `project()`, then add `owlink` to `main`'s `REQUIRES` |
 | Arduino | the repository is an Arduino library (see **Arduino IDE** below), then `#include <owlink_arduino.h>` |
 | MicroPython | copy `micropython/owlink.py` to the board |
-| CMake, a port of your own | `add_subdirectory(<OpenWiFiLink>)`, then link `OpenWiFiLink::owlink` (the core, the port rules and the status lines; no tests) |
+| CMake, a port of your own | `add_subdirectory(<OpenWiFiLink>)`, then link `OpenWiFiLink::owlink` (the core, the port rules and the status lines; no tests). Under an RTOS also its extension: `OpenWiFiLink::rtos_<name>` ([Locks and waking](#locks-and-waking-rtos)) |
 
 As a git submodule: `git submodule add https://github.com/thesourcebuild/OpenWiFiLink.git`.
 Only the Pico FreeRTOS example needs OpenWiFiLink's own submodule, `lib/FreeRTOS-Kernel`
@@ -241,7 +241,7 @@ owlink_start(&wifi);
 for (;;)
 {
   uint32_t wait_ms = owlink_poll(&wifi);                 /* 3. bare metal: every pass */
-  /* RTOS: block until wait_ms (at least one tick) or an owlink_wake() */
+  /* RTOS: owlink_<rtos>_wait(wait_ms), owlink_wake() when woken (see Locks and waking) */
 }
 
 static void on_wifi_event(void *user, const owlink_event_t *ev)
@@ -270,8 +270,10 @@ static void on_wifi_event(void *user, const owlink_event_t *ev)
   clock. It limits its own rate: an early call only reads the clock and returns the
   remaining time, so a superloop can call it on every pass. After `owlink_wake()` (safe from
   any task) the next call runs at once: an RTOS task that blocks until the returned time
-  calls it when the port wakes it early on a Wi-Fi event (see the ESP-IDF port).
-- **Requests:** `start()` / `stop()` only set one field under the lock (the last call wins);
+  calls it when the port's wake hook wakes it early on a Wi-Fi event (see
+  [Locks and waking](#locks-and-waking-rtos)).
+- **Requests:** `start()` / `stop()` only set one field under the lock (the application's,
+  see [Locks and waking](#locks-and-waking-rtos); none on bare metal; the last call wins);
   the next due `poll()` carries it out. Safe from any task and from the callback. So are
   `owlink_set_network()` / `owlink_set_networks()` and the traffic reports (below), also from
   a port call; on bare metal, call them from the superloop, not an interrupt.
@@ -459,6 +461,71 @@ asyncio.create_task(owlink.run(wifi))              # the only poller from here o
   DHCP never answers, the stale address stays.
 - SSIDs and passwords can't hold a NUL (a C string can't), and `None` is the open network.
 
+## Locks and waking (RTOS)
+
+The core and the Wi-Fi ports know no RTOS. On bare metal, one superloop polls and nothing
+else is needed. Under an RTOS:
+
+- **The lock:** the application guards the manager with `owlink_set_lock(&wifi, fn, arg)`,
+  after `owlink_init()` (which clears it) and before another task uses the manager.
+  `fn(arg, true)` takes the lock, waiting as long as it takes; `fn(arg, false)` gives it
+  back. The manager never nests it and never holds it across a port call or the event
+  callback, so a plain mutex is enough; it is never taken from an interrupt.
+- **The wake:** a port that sees Wi-Fi events calls a wake hook, `fn(arg)`, when something
+  changed: `owlink_pico_w_set_wake()`, `owlink_esp_idf_set_wake()`. The hook signals the
+  polling task (a task notification, a semaphore, a queue, an event group: the application
+  chooses); it must return at once, never block and never take the manager's lock (so it
+  isn't `owlink_wake()` itself). The woken task calls `owlink_wake()`, and its next
+  `owlink_poll()` runs at once instead of waiting out the poll period. Without a hook, an
+  event is seen at the next poll, at most `poll_period_ms` later.
+
+[extensions/](extensions) has both for six RTOSes, one file pair each, as
+[microlog's extensions](https://github.com/an-dr/microlog/tree/main/extensions) do for its
+lock. The application creates the mutex and the wake object, statically where the RTOS can:
+
+| Extension | Lock | Wake | Wait |
+|---|---|---|---|
+| [FreeRTOS](extensions/owlink_rtos_freertos.h) | `SemaphoreHandle_t` | task notification (`owlink_freertos_wake`, `_wake_from_isr`) | `owlink_freertos_wait(ms)` |
+| [CMSIS-RTOS2](extensions/owlink_rtos_cmsis.h) | `osMutexId_t` | thread flag | `owlink_cmsis_wait(ms)` |
+| [ThreadX](extensions/owlink_rtos_threadx.h) | `TX_MUTEX *` | `TX_SEMAPHORE *`, ceiling 1 | `owlink_threadx_wait(sem, ms)` |
+| [Zephyr](extensions/owlink_rtos_zephyr.h) | `struct k_mutex *` | `struct k_sem *`, limit 1 | `owlink_zephyr_wait(sem, ms)` |
+| [pthread](extensions/owlink_rtos_pthread.h) | `pthread_mutex_t *` | `owlink_pthread_wake_t *` | `owlink_pthread_wait(wake, ms)` |
+| [Win32](extensions/owlink_rtos_win32.h) | `SRWLOCK *` | auto-reset event | `owlink_win32_wait(event, ms)` |
+
+Each has `owlink_<name>_lock_enable(&wifi, mutex)`, the public lock adapter
+`owlink_<name>_lock()`, the wake adapter `owlink_<name>_wake()` and the wait, which rounds
+up to ticks (at least one, so a 0 never spins). With FreeRTOS on the Pico W:
+
+```c
+static StaticSemaphore_t mutex_buf;
+
+owlink_init(&wifi, &port, NULL, SSID, PASSWORD);
+owlink_freertos_lock_enable(&wifi, xSemaphoreCreateMutexStatic(&mutex_buf));
+owlink_pico_w_set_wake(owlink_freertos_wake, xTaskGetCurrentTaskHandle());
+owlink_start(&wifi);
+for (;;)                                       /* the task that polls */
+{
+  uint32_t ms = owlink_poll(&wifi);
+  /* ... the task's own work ... */
+  if (owlink_freertos_wait(ms))                /* woken by the port's hook */
+  {
+    owlink_wake(&wifi);
+  }
+}
+```
+
+The other RTOSes use the same loop with their wait. **Building:** CMake links
+`owlink_rtos_<name>` ([extensions/CMakeLists.txt](extensions/CMakeLists.txt): INTERFACE
+libraries, so the source compiles in your target with your RTOS's configuration); the
+ESP-IDF component already compiles the FreeRTOS extension; elsewhere, add
+`extensions/owlink_rtos_<name>.c` and the folder to the build. The Arduino library and the
+PlatformIO package don't carry `extensions/`. [extensions/README.md](extensions/README.md)
+says how to add an RTOS.
+
+**Where a hook runs** is the port's to say: the ESP-IDF port calls it in ESP-IDF's
+event-loop task (`owlink_freertos_wake`); the Pico W port, by its cyw43 arch mode (see
+the Pico W port).
+
 ## Port contract (`owlink_port_t`)
 
 Function pointers plus a context passed back to each:
@@ -471,11 +538,11 @@ Function pointers plus a context passed back to each:
 | `radio_restart()` | power-cycle the radio, or the closest the platform offers, and bring the station interface up again |
 | `now_ms()` | milliseconds that wrap only at 2^32 |
 | `rand32()` | 32 random bits (the backoff jitter) |
-| `lock()` / `unlock()` | both NULL on bare metal, a mutex on an RTOS. Never held across a port call or the callback |
 | `info(&out)` | address, RSSI, channel where available; callable from any task. The address only when `link_status()` would count it |
 
 Ports keep no timers and never wait (the core does all the timing), and each documents
-which of its SDK's calls block.
+which of its SDK's calls block. A port takes no lock for the manager: that is the
+application's (`owlink_set_lock()`, [Locks and waking](#locks-and-waking-rtos)).
 Ports whose interface is always up after the boot bring-up report `DOWN`, never `OFF`.
 The credential and stale-association rules were checked against Pico SDK 2.3.0 (cyw43-driver
 and lwIP), arduino-pico 6.5.0 and the Arduino ESP32 core 4.0.0; ESP-IDF's event structures
@@ -492,8 +559,8 @@ renumbers fails the build instead of mapping wrongly.
 ### `ports/pico_w` (Pico SDK, Pico W / Pico 2 W)
 
 Bare metal: built and tested with `pico_cyw43_arch_lwip_threadsafe_background`, from a
-superloop; no lock. Under FreeRTOS (`pico_cyw43_arch_lwip_sys_freertos`): the same port,
-with a lock and a task wake (**FreeRTOS** below). `ports/pico_w/CMakeLists.txt` defines the INTERFACE library `owlink_pico_w`
+superloop; no lock. Under an RTOS: the same port, with the application's lock and the
+port's wake hook (**RTOS** below). `ports/pico_w/CMakeLists.txt` defines the INTERFACE library `owlink_pico_w`
 (the core, the port rules, the status lines and this port; it links `pico_rand`). The
 application links a `pico_cyw43_arch_lwip_*` library and provides its `lwipopts.h`.
 
@@ -535,59 +602,69 @@ application links a `pico_cyw43_arch_lwip_*` library and provides its `lwipopts.
 - **blocking:** `radio_restart()`, while the chip powers up and loads its firmware (the
   SDK's calls).
 
-**FreeRTOS** (`pico_cyw43_arch_lwip_sys_freertos`, which sets `PICO_CYW43_ARCH_FREERTOS`;
-example [examples/pico/freertos](examples/pico/freertos)):
+**RTOS** (example [examples/pico/freertos](examples/pico/freertos), FreeRTOS):
 
-- **lock:** a static FreeRTOS mutex, so the status, the traffic reports, `owlink_wake()` and
-  the setters are safe from any task. One task polls. The port's join tracker is read and
-  changed only under `cyw43_arch_lwip_begin()`, so `info()` (the status lines) is safe from
-  another task too;
-- **`owlink_pico_w_notify_task(task)`:** the port wakes that task (`xTaskNotifyGive()`)
-  from lwIP's netif callback on each change of the station's link or address: link up or
-  down (the old network's disassociation too, which ends `LEAVING`), the DHCP bind (also of
-  the same address as before), and the netif removed and added by a radio restart. The task
-  waits with `ulTaskNotifyTake(pdTRUE, ticks)` for the time `owlink_poll()` returned (at
-  least one tick) and calls `owlink_wake()` when woken. A failed join (wrong password, no
-  network) doesn't touch the netif: the next poll, at most `poll_period_ms` later, sees it;
-- **two settings**, or the build stops with the line to add:
-  `configSUPPORT_STATIC_ALLOCATION 1` in `FreeRTOSConfig.h` (the application then provides
-  the idle and timer tasks' memory, or sets `configKERNEL_PROVIDED_STATIC_MEMORY 1`,
-  FreeRTOS-Kernel V11.1.0 or later) and `LWIP_NETIF_EXT_STATUS_CALLBACK 1` in `lwipopts.h`;
-- `cyw43_arch_init()` runs in a task (the SDK needs the scheduler), then
-  `owlink_pico_w_port()` and `owlink_pico_w_notify_task()`. The port waits for nothing;
-  `radio_restart()` blocks in the SDK's calls, as above.
+- **lock:** the application's, with `owlink_set_lock()` or an extension
+  (`owlink_freertos_lock_enable()`). The port's join tracker is read and changed only under
+  `cyw43_arch_lwip_begin()`, so `info()` (the status lines) is safe from another task too;
+- **`owlink_pico_w_set_wake(fn, arg)`:** the port calls `fn(arg)` from lwIP's netif
+  callback on each change of the station's link or address: link up or down (the old
+  network's disassociation too, which ends `LEAVING`), the DHCP bind (also of the same
+  address as before), and the netif removed and added by a radio restart. A failed join
+  (wrong password, no network) doesn't touch the netif: the next poll, at most
+  `poll_period_ms` later, sees it. It needs `#define LWIP_NETIF_EXT_STATUS_CALLBACK 1` in
+  `lwipopts.h` (without it, it returns false and does nothing), and `cyw43_arch_init()`
+  before it;
+- **where the hook runs**, always with lwIP's lock held. In every mode also inside the
+  port's own calls, on the polling task (`join()`, `radio_restart()`,
+  `cyw43_arch_enable_sta_mode()`): a wake of the polling task by itself only costs one
+  extra check. Beyond that, by the cyw43 arch library:
+  - `pico_cyw43_arch_lwip_sys_freertos`: tasks only, so `owlink_freertos_wake`. **The mode
+    for a FreeRTOS application**, as the SDK's docs say;
+  - `pico_cyw43_arch_lwip_threadsafe_background`: the async context's low-priority
+    interrupt **or** any task that releases the outermost cyw43 lock, so the hook can't
+    know its context. Fine on bare metal (set a flag); under FreeRTOS no adapter of the
+    extension fits: poll without a wake, or write a hook that checks the context
+    (`portCHECK_IF_IN_ISR()`);
+  - `pico_cyw43_arch_lwip_poll`: inside `cyw43_arch_poll()`, wherever the application
+    calls it;
+- `cyw43_arch_init()` runs in a task under FreeRTOS (the SDK needs the scheduler), then
+  `owlink_pico_w_port()`. The port waits for nothing; `radio_restart()` blocks in the SDK's
+  calls, as above.
 
 ### `ports/esp_idf` (ESP-IDF v6.1, FreeRTOS)
 
-The manager runs in its own task, which blocks on its task notification until the time
-`owlink_poll()` returns (at least one tick). `owlink_esp_idf_notify_task(task)` has the port
-wake that task (`xTaskNotifyGive()`) on each of the station's Wi-Fi events (start, stop,
-connected, disconnected) and IP events (got or lost the address); the task then calls
-`owlink_wake()`, so the manager reacts at once instead of at its next poll period, and
-otherwise sleeps until its next deadline:
+The manager runs in its own task, which blocks until the time `owlink_poll()` returns or
+until the port's wake hook signals an event. `owlink_esp_idf_set_wake(fn, arg)` has the
+port call `fn(arg)` on each of the station's Wi-Fi events (start, stop, connected,
+disconnected) and IP events (got or lost the address), in ESP-IDF's event-loop task. With
+the FreeRTOS extension, which the component compiles:
 
 ```c
-owlink_esp_idf_notify_task(xTaskGetCurrentTaskHandle());
+owlink_freertos_lock_enable(&wifi, xSemaphoreCreateMutexStatic(&mutex_buf));
+owlink_esp_idf_set_wake(owlink_freertos_wake, xTaskGetCurrentTaskHandle());
 for (;;)
 {
-  TickType_t ticks = pdMS_TO_TICKS(owlink_poll(&wifi));
-  if (ulTaskNotifyTake(pdTRUE, (ticks == 0U) ? 1U : ticks) != 0U)
+  if (owlink_freertos_wait(owlink_poll(&wifi)))
   {
     owlink_wake(&wifi);
   }
 }
 ```
 
-The notification used is the task's default one (index 0). The example prints its status
-lines from the same task, on `esp_timer`'s clock, checked on each pass. The lock is a static
-FreeRTOS mutex. Create the station netif with
+The port takes no lock of its own: an application that uses the manager from more than one
+task enables one, as above. The FreeRTOS wake uses the task's notification
+`OWLINK_FREERTOS_NOTIFY_INDEX` (0 by default; another index for the whole build with
+`idf_build_set_property(COMPILE_DEFINITIONS "OWLINK_FREERTOS_NOTIFY_INDEX=1" APPEND)` in
+the project's `CMakeLists.txt`). The example prints its status lines from the same task, on
+`esp_timer`'s clock, checked on each pass. Create the station netif with
 `owlink_esp_idf_create_sta_netif()` instead of `esp_netif_create_default_wifi_sta()`
 (after `esp_netif_init()` and `esp_event_loop_create_default()`), then call
 `owlink_esp_idf_port()` right after `esp_wifi_init()`, before `esp_wifi_set_mode()`
 and `esp_wifi_start()`.
 
 - **Build:** the component is `ports/esp_idf/owlink/` (named after its folder): the
-  core, the port rules, the status lines and this port. Its folder holds only its
+  core, the port rules, the status lines, this port and the FreeRTOS extension. Its folder holds only its
   `CMakeLists.txt`: ESP-IDF counts every file under a component's folder as the
   component's, so the other ports, the tests and the examples stay out of it.
 - **No NVS:** the port sets `esp_wifi_set_storage(WIFI_STORAGE_RAM)`, so the configuration
@@ -705,7 +782,9 @@ UNO R4's 3 is `UP` with an address and `NO_IP` without, 4 is `CONNECT_FAILED` an
 ## Tests
 
 From the repository root, with CMake: the C tests (the core, the port rules and the status
-lines, on a fake port), and the MicroPython twin's tests under Python 3 when one is found and
+lines, on a fake port); the threaded test (`tests/test_owlink_threads.c`: the manager under
+real threads with the host's extension, Win32 or pthread: the wake's latency and the lock
+under four threads); and the MicroPython twin's tests under Python 3 when one is found and
 under MicroPython's unix port when `micropython` is on the PATH.
 
 ```sh
@@ -714,7 +793,7 @@ cmake --build --preset desktop
 ctest --preset desktop
 ```
 
-The C tests without CMake:
+The C tests without CMake (this builds `test_owlink` only, not the threaded test):
 
 ```sh
 mkdir -p build && gcc -std=gnu99 -Wall -Wextra -Wundef -Werror -Isrc tests/test_owlink.c \
@@ -732,6 +811,28 @@ own asyncio:
 ```sh
 micropython test_owlink.py
 ```
+
+## Changes in 0.4.0
+
+- **No Wi-Fi port locks by itself any more; there is no compile error for this.** The
+  ESP-IDF port and the Pico W port under FreeRTOS had their own mutex. An application that
+  uses the manager from more than one task (for example, reads the status from another task)
+  now calls `owlink_freertos_lock_enable()` after `owlink_init()`, or `owlink_set_lock()`
+  with its own lock. One that never touched the lock still compiles and runs, unlocked.
+- **`owlink_port_t` loses `lock` / `unlock`.** A custom port deletes them; the application
+  sets the lock with `owlink_set_lock(&wifi, fn, arg)` (`owlink_lock_fn_t`: one function,
+  `fn(arg, true)` to take, `fn(arg, false)` to give back).
+- **`owlink_pico_w_set_wake()` / `owlink_esp_idf_set_wake()` replace
+  `owlink_pico_w_notify_task()` / `owlink_esp_idf_notify_task()`** (a compile error points
+  at the change). The hook is any function (`owlink_wake_fn_t`), so the polling task can
+  wait on a notification, a queue, an event group or a semaphore.
+- **`extensions/`:** the lock, the wake and the wait for FreeRTOS, CMSIS-RTOS2, ThreadX,
+  Zephyr, pthread and Win32 ([Locks and waking](#locks-and-waking-rtos)). The ESP-IDF
+  component compiles the FreeRTOS one; the Pico FreeRTOS and ESP-IDF examples use it.
+- **The Pico W port knows no RTOS:** it no longer `#error`s on
+  `configSUPPORT_STATIC_ALLOCATION` or `LWIP_NETIF_EXT_STATUS_CALLBACK`; without the latter,
+  `owlink_pico_w_set_wake()` returns false.
+- **Tests:** the threaded test (`tests/test_owlink_threads.c`), run by ctest.
 
 ## Changes in 0.3.0
 

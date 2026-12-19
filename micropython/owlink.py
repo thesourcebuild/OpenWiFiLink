@@ -691,7 +691,7 @@ class OWLink:
 
     def _transition(self, event_id, reason=NONE, raw=0, retry_ms=0):
         """Raise the event and enter the state it stands for, with the event's bookkeeping
-        (the C core's mgr_account_locked()); the caller has already made the transition's
+        (the C core's owlink_account_locked()); the caller has already made the transition's
         call to the link. Leaving CONNECTED raises EVENT_DISCONNECTED first, with the same
         reason and raw."""
         from_state = self._state

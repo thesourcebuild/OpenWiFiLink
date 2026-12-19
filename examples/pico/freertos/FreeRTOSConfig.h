@@ -1,8 +1,8 @@
 /*
  * FreeRTOS configuration for OpenWiFiLink's Pico W / Pico 2 W FreeRTOS example: the values
  * of raspberrypi/pico-examples' pico_w/wifi/freertos/FreeRTOSConfig_examples_common.h, with
- * static allocation on (OpenWiFiLink's port locks with a static mutex, and this example's task
- * is static too). Dynamic allocation stays on for lwIP's threads (heap 4).
+ * static allocation on (this example's task and the manager's mutex are static). Dynamic
+ * allocation stays on for lwIP's threads (heap 4).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -37,8 +37,8 @@
 #define configSTACK_DEPTH_TYPE                  uint32_t
 #define configMESSAGE_BUFFER_LENGTH_TYPE        size_t
 
-/* Memory: static for OpenWiFiLink's port and this example; the kernel provides the idle and
- * timer tasks' memory (FreeRTOS-Kernel V11.1.0 or later). Dynamic for lwIP. */
+/* Memory: static for this example's task and mutex; the kernel provides the idle and timer
+ * tasks' memory (FreeRTOS-Kernel V11.1.0 or later). Dynamic for lwIP. */
 #define configSUPPORT_STATIC_ALLOCATION         1
 #define configKERNEL_PROVIDED_STATIC_MEMORY     1
 #define configSUPPORT_DYNAMIC_ALLOCATION        1

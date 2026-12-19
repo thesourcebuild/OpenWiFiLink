@@ -184,8 +184,6 @@ bool owlink_arduino_port(owlink_port_t *port)
     port->radio_restart = rp2040_radio_restart;
     port->now_ms = rp2040_now_ms;
     port->rand32 = rp2040_rand32;
-    port->lock = NULL;
-    port->unlock = NULL;
     port->info = rp2040_info;
     ok = true;
   }

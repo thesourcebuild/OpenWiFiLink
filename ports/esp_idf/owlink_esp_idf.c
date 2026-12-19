@@ -7,7 +7,6 @@
 
 #include <string.h>
 #include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -53,26 +52,28 @@ static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static owlink_esp_record_t s_rec;
 
 static esp_netif_t *s_netif = NULL;
-static StaticSemaphore_t s_mutex_buf;
-static SemaphoreHandle_t s_mutex = NULL;
 static bool s_registered = false;
 static bool s_ip_registered = false;
 
-/* The task to wake on the station's Wi-Fi and IP events (owlink_esp_idf_notify_task()), or
+/* The wake hook for the station's Wi-Fi and IP events (owlink_esp_idf_set_wake()), or
  * NULL; under s_mux. */
-static TaskHandle_t s_notify_task = NULL;
+static owlink_wake_fn_t s_wake_fn = NULL;
+static void *s_wake_arg = NULL;
 
-/* Wake the registered task: the event handlers call it after their critical section. */
+/* Call the wake hook: the event handlers call this after their critical section, in the
+ * event-loop task. */
 static void esp_notify(void)
 {
-  TaskHandle_t task;
+  owlink_wake_fn_t fn;
+  void *arg;
 
   portENTER_CRITICAL(&s_mux);
-  task = s_notify_task;
+  fn = s_wake_fn;
+  arg = s_wake_arg;
   portEXIT_CRITICAL(&s_mux);
-  if (task != NULL)
+  if (fn != NULL)
   {
-    (void)xTaskNotifyGive(task);
+    fn(arg);
   }
 }
 
@@ -136,10 +137,11 @@ static void esp_on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *
   }
 }
 
-void owlink_esp_idf_notify_task(TaskHandle_t task)
+void owlink_esp_idf_set_wake(owlink_wake_fn_t fn, void *arg)
 {
   portENTER_CRITICAL(&s_mux);
-  s_notify_task = task;
+  s_wake_fn = fn;
+  s_wake_arg = (fn != NULL) ? arg : NULL;
   portEXIT_CRITICAL(&s_mux);
 }
 
@@ -246,18 +248,6 @@ static uint32_t esp_rand32(void *ctx)
   return esp_random();
 }
 
-static void esp_lock(void *ctx)
-{
-  (void)ctx;
-  (void)xSemaphoreTake(s_mutex, portMAX_DELAY);
-}
-
-static void esp_unlock(void *ctx)
-{
-  (void)ctx;
-  (void)xSemaphoreGive(s_mutex);
-}
-
 static void esp_info(void *ctx, owlink_info_t *out)
 {
   owlink_esp_record_t rec;
@@ -333,18 +323,9 @@ bool owlink_esp_idf_port(owlink_port_t *port)
 
   if (port != NULL)
   {
-    if (s_mutex == NULL)
-    {
-      s_mutex = xSemaphoreCreateMutexStatic(&s_mutex_buf);
-    }
-
     if (s_netif == NULL)
     {
       err = ESP_ERR_INVALID_STATE; /* owlink_esp_idf_create_sta_netif() first */
-    }
-    else if (s_mutex == NULL)
-    {
-      err = ESP_ERR_NO_MEM;
     }
     else
     {
@@ -361,8 +342,6 @@ bool owlink_esp_idf_port(owlink_port_t *port)
       port->radio_restart = esp_radio_restart;
       port->now_ms = esp_now_ms;
       port->rand32 = esp_rand32;
-      port->lock = esp_lock;
-      port->unlock = esp_unlock;
       port->info = esp_info;
       ok = true;
     }
