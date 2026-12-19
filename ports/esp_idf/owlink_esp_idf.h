@@ -3,8 +3,9 @@
  * @brief OpenWiFiLink port for ESP-IDF (FreeRTOS, esp_wifi station).
  *
  * The event handlers only record what they see, under a spinlock; the manager runs in its
- * own task, which sleeps the time owlink_poll() returns (at least one tick). The
- * manager's lock is a FreeRTOS mutex. The Wi-Fi configuration is kept in RAM only
+ * own task, which blocks until the time owlink_poll() returns (at least one tick) or until
+ * the port wakes it on a Wi-Fi or IP event (owlink_esp_idf_notify_task()). The manager's
+ * lock is a FreeRTOS mutex. The Wi-Fi configuration is kept in RAM only
  * (esp_wifi_set_storage(WIFI_STORAGE_RAM)): no join writes NVS. Blocking: esp_wifi_stop()
  * and esp_wifi_start() in radio_restart(), in the manager's task only.
  *
@@ -15,6 +16,8 @@
 #define OWLINK_ESP_IDF_H
 
 #include <stdbool.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_netif.h"
 #include "owlink.h"
 
@@ -39,6 +42,28 @@ esp_netif_t *owlink_esp_idf_create_sta_netif(void);
  * created.
  */
 bool owlink_esp_idf_port(owlink_port_t *port);
+
+/**
+ * Wake @p task (xTaskNotifyGive()) on each of the station's Wi-Fi events (start, stop,
+ * connected, disconnected) and IP events (got or lost its address); NULL for none. Give it
+ * the task that runs owlink_poll(), which waits with ulTaskNotifyTake() instead of a fixed
+ * sleep and calls owlink_wake() when woken, so it reacts to an event at once and otherwise
+ * sleeps until the time owlink_poll() returns:
+ *
+ *   owlink_esp_idf_notify_task(xTaskGetCurrentTaskHandle());
+ *   for (;;)
+ *   {
+ *     TickType_t ticks = pdMS_TO_TICKS(owlink_poll(&wifi));
+ *     if (ulTaskNotifyTake(pdTRUE, (ticks == 0U) ? 1U : ticks) != 0U)
+ *     {
+ *       owlink_wake(&wifi);
+ *     }
+ *   }
+ *
+ * Safe from any task. The notification is the task's default one (index 0): a task that
+ * also uses it for something else gives that up.
+ */
+void owlink_esp_idf_notify_task(TaskHandle_t task);
 
 #ifdef __cplusplus
 }

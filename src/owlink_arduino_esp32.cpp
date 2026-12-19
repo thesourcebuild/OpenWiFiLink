@@ -61,6 +61,7 @@ static bool s_registered = false;
  * It also stays registered while WIFI_OFF unregisters the core's own event bridge. */
 static void esp32_on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
+  const wifi_event_sta_connected_t *connected;
   const wifi_event_sta_disconnected_t *disconnected;
 
   (void)arg;
@@ -75,13 +76,19 @@ static void esp32_on_wifi_event(void *arg, esp_event_base_t base, int32_t id, vo
     owlink_esp_on_stop(&s_rec);
     break;
   case WIFI_EVENT_STA_CONNECTED:
-    owlink_esp_on_connected(&s_rec);
+    /* With its SSID: a late event of the previous network changes nothing. */
+    connected = (const wifi_event_sta_connected_t *)data;
+    if (connected != NULL)
+    {
+      owlink_esp_on_connected(&s_rec, connected->ssid, (size_t)connected->ssid_len);
+    }
     break;
   case WIFI_EVENT_STA_DISCONNECTED:
     disconnected = (const wifi_event_sta_disconnected_t *)data;
     if (disconnected != NULL)
     {
-      owlink_esp_on_disconnected(&s_rec, (uint32_t)disconnected->reason);
+      owlink_esp_on_disconnected(&s_rec, disconnected->ssid, (size_t)disconnected->ssid_len,
+                                 (uint32_t)disconnected->reason);
     }
     break;
   default:
@@ -91,19 +98,18 @@ static void esp32_on_wifi_event(void *arg, esp_event_base_t base, int32_t id, vo
   portEXIT_CRITICAL(&s_mux);
 }
 
-static void esp32_clear_failure(void)
-{
-  portENTER_CRITICAL(&s_mux);
-  owlink_esp_clear_failure(&s_rec);
-  portEXIT_CRITICAL(&s_mux);
-}
-
 /* WiFi.STA.connect() reports whether the join started. WiFi.begin() can't: on success it
  * returns the stored status, which can still be WL_CONNECT_FAILED from the last attempt. */
 static bool esp32_join(void *ctx, const char *ssid, const char *password)
 {
   (void)ctx;
-  esp32_clear_failure();
+  /* Not associated, no kept failure, no leave pending, and this SSID joined, before the
+   * core's call: the previous association (or the core's own retry) and late events never
+   * count as this join's. There is no waiting here: while our leave()'s DISCONNECTED hasn't
+   * come, link_status() reads LEAVING and the manager holds this join, on its own clock. */
+  portENTER_CRITICAL(&s_mux);
+  owlink_esp_on_join(&s_rec, ssid);
+  portEXIT_CRITICAL(&s_mux);
 
   return WiFi.STA.connect(ssid, password);
 }
@@ -111,9 +117,12 @@ static bool esp32_join(void *ctx, const char *ssid, const char *password)
 static void esp32_leave(void *ctx)
 {
   (void)ctx;
-  /* Cleared first: the disconnect's own event (reason 8) is then a plain DOWN. Waits up to
-   * 100 ms while still associated. */
-  esp32_clear_failure();
+  /* Recorded first: not associated, no kept failure, no SSID joined, so the disconnect's own
+   * event (reason 8) and any late event change nothing. Waits up to 100 ms while still
+   * associated. */
+  portENTER_CRITICAL(&s_mux);
+  owlink_esp_on_leave(&s_rec);
+  portEXIT_CRITICAL(&s_mux);
   (void)WiFi.disconnect();
 }
 
@@ -161,9 +170,20 @@ static uint32_t esp32_rand32(void *ctx)
 
 static void esp32_info(void *ctx, owlink_info_t *out)
 {
-  IPAddress ip = WiFi.localIP();
+  owlink_esp_record_t rec;
+  IPAddress ip;
 
   (void)ctx;
+  portENTER_CRITICAL(&s_mux);
+  rec = s_rec;
+  portEXIT_CRITICAL(&s_mux);
+
+  /* The address only while associated (read outside the critical section): between our
+   * leave() or join() and the disconnect's event, the netif still holds the previous one. */
+  if (rec.started && rec.associated)
+  {
+    ip = WiFi.localIP();
+  }
   if (ip != IPAddress(0U, 0U, 0U, 0U))
   {
     out->has_ip = true;

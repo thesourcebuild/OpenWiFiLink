@@ -8,6 +8,7 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -55,12 +56,32 @@ static esp_netif_t *s_netif = NULL;
 static StaticSemaphore_t s_mutex_buf;
 static SemaphoreHandle_t s_mutex = NULL;
 static bool s_registered = false;
+static bool s_ip_registered = false;
+
+/* The task to wake on the station's Wi-Fi and IP events (owlink_esp_idf_notify_task()), or
+ * NULL; under s_mux. */
+static TaskHandle_t s_notify_task = NULL;
+
+/* Wake the registered task: the event handlers call it after their critical section. */
+static void esp_notify(void)
+{
+  TaskHandle_t task;
+
+  portENTER_CRITICAL(&s_mux);
+  task = s_notify_task;
+  portEXIT_CRITICAL(&s_mux);
+  if (task != NULL)
+  {
+    (void)xTaskNotifyGive(task);
+  }
+}
 
 /* Registered before the station netif is created (owlink_esp_idf_create_sta_netif()):
  * ESP-IDF runs an event's handlers in registration order, so this runs before esp_netif's
  * disconnect handler and the port records "not associated" before the address is cleared. */
 static void esp_on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
+  const wifi_event_sta_connected_t *connected;
   const wifi_event_sta_disconnected_t *disconnected;
 
   (void)arg;
@@ -75,13 +96,19 @@ static void esp_on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void
     owlink_esp_on_stop(&s_rec);
     break;
   case WIFI_EVENT_STA_CONNECTED:
-    owlink_esp_on_connected(&s_rec);
+    /* With its SSID: a late event of the previous network changes nothing. */
+    connected = (const wifi_event_sta_connected_t *)data;
+    if (connected != NULL)
+    {
+      owlink_esp_on_connected(&s_rec, connected->ssid, (size_t)connected->ssid_len);
+    }
     break;
   case WIFI_EVENT_STA_DISCONNECTED:
     disconnected = (const wifi_event_sta_disconnected_t *)data;
     if (disconnected != NULL)
     {
-      owlink_esp_on_disconnected(&s_rec, (uint32_t)disconnected->reason);
+      owlink_esp_on_disconnected(&s_rec, disconnected->ssid, (size_t)disconnected->ssid_len,
+                                 (uint32_t)disconnected->reason);
     }
     break;
   default:
@@ -89,12 +116,30 @@ static void esp_on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void
     break;
   }
   portEXIT_CRITICAL(&s_mux);
+  if ((id == WIFI_EVENT_STA_START) || (id == WIFI_EVENT_STA_STOP) ||
+      (id == WIFI_EVENT_STA_CONNECTED) || (id == WIFI_EVENT_STA_DISCONNECTED))
+  {
+    esp_notify();
+  }
 }
 
-static void esp_clear_failure(void)
+/* The station got or lost its address: nothing to record (the address is read live), but
+ * the manager's task is woken to read it now. */
+static void esp_on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+  (void)arg;
+  (void)base;
+  (void)data;
+  if ((id == IP_EVENT_STA_GOT_IP) || (id == IP_EVENT_STA_LOST_IP))
+  {
+    esp_notify();
+  }
+}
+
+void owlink_esp_idf_notify_task(TaskHandle_t task)
 {
   portENTER_CRITICAL(&s_mux);
-  owlink_esp_clear_failure(&s_rec);
+  s_notify_task = task;
   portEXIT_CRITICAL(&s_mux);
 }
 
@@ -106,7 +151,13 @@ static bool esp_join(void *ctx, const char *ssid, const char *password)
   bool started = false;
 
   (void)ctx;
-  esp_clear_failure();
+  /* Not associated, no kept failure, no leave pending, and this SSID joined, before the
+   * driver call: the previous association and its late events never count as this join's.
+   * There is no waiting here: while our leave()'s DISCONNECTED hasn't come, link_status()
+   * reads LEAVING and the manager holds this join, on its own clock (leave_timeout_ms). */
+  portENTER_CRITICAL(&s_mux);
+  owlink_esp_on_join(&s_rec, ssid);
+  portEXIT_CRITICAL(&s_mux);
   /* The SSID may use all 32 bytes and the password all 64 (a hex key): neither needs a
    * terminator there. Longer ones can't be joined. */
   if ((ssid_len <= sizeof(config.sta.ssid)) && (password_len <= sizeof(config.sta.password)))
@@ -127,8 +178,11 @@ static bool esp_join(void *ctx, const char *ssid, const char *password)
 static void esp_leave(void *ctx)
 {
   (void)ctx;
-  /* Cleared first: the disconnect's own event (reason 8) is then a plain DOWN. */
-  esp_clear_failure();
+  /* Recorded first: not associated, no kept failure, no SSID joined, so the disconnect's own
+   * event (reason 8) and any late event change nothing. */
+  portENTER_CRITICAL(&s_mux);
+  owlink_esp_on_leave(&s_rec);
+  portEXIT_CRITICAL(&s_mux);
   (void)esp_wifi_disconnect();
 }
 
@@ -206,11 +260,19 @@ static void esp_unlock(void *ctx)
 
 static void esp_info(void *ctx, owlink_info_t *out)
 {
+  owlink_esp_record_t rec;
   esp_netif_ip_info_t ip;
   wifi_ap_record_t ap;
 
   (void)ctx;
-  if ((esp_netif_get_ip_info(s_netif, &ip) == ESP_OK) && (ip.ip.addr != 0U))
+  portENTER_CRITICAL(&s_mux);
+  rec = s_rec;
+  portEXIT_CRITICAL(&s_mux);
+
+  /* The address only while associated (read outside the critical section): between our
+   * leave() or join() and the disconnect's event, the netif still holds the previous one. */
+  if (rec.started && rec.associated && (esp_netif_get_ip_info(s_netif, &ip) == ESP_OK) &&
+      (ip.ip.addr != 0U))
   {
     out->has_ip = true;
     out->ip[0] = esp_ip4_addr1(&ip.ip);
@@ -242,6 +304,13 @@ esp_netif_t *owlink_esp_idf_create_sta_netif(void)
       err = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, esp_on_wifi_event,
                                                 NULL, NULL);
       s_registered = (err == ESP_OK);
+    }
+    if ((err == ESP_OK) && !s_ip_registered)
+    {
+      /* Only wakes the manager's task: its order among IP_EVENT's handlers doesn't matter. */
+      err = esp_event_handler_instance_register(IP_EVENT, ESP_EVENT_ANY_ID, esp_on_ip_event,
+                                                NULL, NULL);
+      s_ip_registered = (err == ESP_OK);
     }
     if (err == ESP_OK)
     {

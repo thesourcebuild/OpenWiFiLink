@@ -5,16 +5,22 @@ WiFi connection manager for MicroPython: the twin of the C library in this repos
 One state machine owns the station's connection: it joins, backs off with jitter after a
 failure, waits for the driver's own recovery, and restarts the radio after repeated failures
 that a restart can help with. It never resets the board. The states, the transition table,
-the reasons, the backoff, the escalation, the counters and the status lines are the C
-library's; SCENARIOS.md lists the behaviour both implement, and the tests name its rows.
+the reasons, the backoff, the escalation, the networks, the traffic check, the counters and
+the status lines are the C library's; SCENARIOS.md lists the behaviour both implement, and
+the tests name its rows.
 
     wlan = network.WLAN(network.STA_IF)
     wlan.active(True)                        # the boot bring-up, before link_for()
-    wifi = OWLink(link_for(wlan), SSID, PASSWORD)
+    wifi = OWLink(link_for(wlan), SSID, PASSWORD)  # or networks=[(ssid, password), ...]
     wifi.start()
     while True:
         wait_ms = wifi.poll()                # limits its own rate: call it on every pass
         ...                                  # wait at most wait_ms before the next call
+
+With asyncio, asyncio.create_task(run(wifi)) polls instead. set_network() / set_networks()
+change the network while it runs; report_no_traffic() / report_traffic_ok() pass on the
+application's own traffic check. MicroPython has no lock: call them from the task that
+polls. MicroPython 1.24 or later is recommended (see README.md).
 
 A link adapts the board's WLAN: Cyw43Link (rp2: Pico W, Pico 2 W), Esp32Link (ESP32), and
 HostLink for a port without WiFi (unix: the host's network, always up).
@@ -30,22 +36,27 @@ STATE_NAMES = ("IDLE", "STARTING", "JOINING", "CONNECTED", "RECOVERING", "BACKOF
 
 # Reasons, kept apart from the state
 (NONE, AUTH_FAILED, AP_NOT_FOUND, ASSOC_FAILED, CONNECT_FAILED, DHCP_TIMEOUT, JOIN_TIMEOUT,
- LINK_LOST, IP_LOST, RECOVERY_TIMEOUT, DRIVER_ERROR) = range(11)
+ LINK_LOST, IP_LOST, RECOVERY_TIMEOUT, DRIVER_ERROR, NO_TRAFFIC) = range(12)
 REASON_NAMES = ("NONE", "AUTH_FAILED", "AP_NOT_FOUND", "ASSOC_FAILED", "CONNECT_FAILED",
                 "DHCP_TIMEOUT", "JOIN_TIMEOUT", "LINK_LOST", "IP_LOST", "RECOVERY_TIMEOUT",
-                "DRIVER_ERROR")
+                "DRIVER_ERROR", "NO_TRAFFIC")
 
 # A link's reading: (link, reason, raw code)
-LINK_OFF, LINK_DOWN, LINK_JOINING, LINK_NO_IP, LINK_UP, LINK_FAILED = range(6)
+# LINK_LEAVING: the link's leave() of an association hasn't finished (its disassociation not
+# yet handled): the manager holds the next join, without blocking, up to leave_timeout_ms
+LINK_OFF, LINK_DOWN, LINK_JOINING, LINK_NO_IP, LINK_UP, LINK_FAILED, LINK_LEAVING = range(7)
 
 # Events: what happened, one per transition, each implying the state it enters; leaving
 # CONNECTED also raises EVENT_DISCONNECTED first
 (EVENT_STARTED, EVENT_JOINING, EVENT_CONNECTED, EVENT_LINK_INTERRUPTED, EVENT_FAILED,
- EVENT_RADIO_RESTARTED, EVENT_INTERFACE_OFF, EVENT_STOPPED, EVENT_DISCONNECTED) = range(9)
+ EVENT_RADIO_RESTARTED, EVENT_INTERFACE_OFF, EVENT_STOPPED, EVENT_DISCONNECTED,
+ EVENT_NETWORK_CHANGED) = range(10)
 EVENT_NAMES = ("STARTED", "JOINING", "CONNECTED", "LINK_INTERRUPTED", "FAILED",
-               "RADIO_RESTARTED", "INTERFACE_OFF", "STOPPED", "DISCONNECTED")
+               "RADIO_RESTARTED", "INTERFACE_OFF", "STOPPED", "DISCONNECTED",
+               "NETWORK_CHANGED")
 # The state each event enters (EVENT_DISCONNECTED enters none)
-_EVENT_STATES = (STARTING, JOINING, CONNECTED, RECOVERING, BACKOFF, STARTING, STARTING, IDLE)
+_EVENT_STATES = (STARTING, JOINING, CONNECTED, RECOVERING, BACKOFF, STARTING, STARTING, IDLE,
+                 None, STARTING)
 
 
 class Event:
@@ -56,23 +67,40 @@ class Event:
       EVENT_LINK_INTERRUPTED (the link or the address went; the driver recovers by itself),
       EVENT_FAILED (a failure: BACKOFF until retry_ms has passed), EVENT_RADIO_RESTARTED
       (repeated failures restarted the radio), EVENT_INTERFACE_OFF (the backoff ended with the
-      interface off), EVENT_STOPPED (stop() carried out) or EVENT_DISCONNECTED (left
-      CONNECTED: raised just before the event of the transition that left it)
+      interface off), EVENT_STOPPED (stop() carried out), EVENT_DISCONNECTED (left
+      CONNECTED: raised just before the event of the transition that left it) or
+      EVENT_NETWORK_CHANGED (set_network() / set_networks() carried out while running:
+      STARTING, joining the new first network)
     - reason: FAILED: the failure; LINK_INTERRUPTED: LINK_LOST (the driver rejoins) or
       IP_LOST (DHCP renews); DISCONNECTED: the reason of the event that follows
     - raw: FAILED (and the DISCONNECTED before it): the platform's own code
     - retry_ms: FAILED: time until the next attempt
+    - connection: CONNECTED: the connection's number, for report_no_traffic() and
+      report_traffic_ok(); every entry to CONNECTED gets a new one
+    - ssid: the network the event concerns: STARTED and NETWORK_CHANGED the one it joins
+      first; every other event the network the manager was on when the transition began
+      (FAILED the one that failed, STOPPED and a DISCONNECTED the one it left)
     """
 
-    def __init__(self, event_id, reason=NONE, raw=0, retry_ms=0):
+    def __init__(self, event_id, reason=NONE, raw=0, retry_ms=0, connection=0, ssid=None):
         self.id = event_id
         self.reason = reason
         self.raw = raw
         self.retry_ms = retry_ms
+        self.connection = connection
+        self.ssid = ssid
 
 
 # Failures a radio restart can help with; the others never escalate
-_RESTARTABLE = (JOIN_TIMEOUT, ASSOC_FAILED, DHCP_TIMEOUT, RECOVERY_TIMEOUT, DRIVER_ERROR)
+_RESTARTABLE = (JOIN_TIMEOUT, ASSOC_FAILED, DHCP_TIMEOUT, RECOVERY_TIMEOUT, DRIVER_ERROR,
+                NO_TRAFFIC)
+
+# The application's traffic reports (report_no_traffic(), report_traffic_ok())
+_TRAFFIC_NO_TRAFFIC = 1
+_TRAFFIC_OK = 2
+
+# The connection numbers wrap here, as the C core's uint32_t, skipping 0 (none)
+_CONNECTION_MAX = 0xFFFFFFFF
 
 # The backoff exponent stops growing here (the delay reaches the maximum long before)
 _BACKOFF_N_MAX = 31
@@ -81,6 +109,14 @@ _BACKOFF_N_MAX = 31
 # on rp2 and ESP32): periods, timeouts and the backoff maximum stay below this, with margin
 # for the jitter and a late poll
 _MAX_TIMER_MS = 1 << 28
+
+# The longest SSID and password, in UTF-8 bytes (as the C OWLINK_SSID_MAX_LEN and
+# OWLINK_PASSWORD_MAX_LEN): a driver copies them into fixed fields
+_SSID_MAX_LEN = 32
+_PASSWORD_MAX_LEN = 64
+
+# The most networks a list can hold (the C core counts them in a uint8_t)
+_NETWORKS_MAX = 255
 
 # The long clock (time in state, failure age) takes in the ticks at least this often, so a
 # ticks_diff() over the ticks since is always in range
@@ -142,6 +178,37 @@ def map_cyw43(code, armed):
     return LINK_DOWN, NONE
 
 
+def _check_credentials(ssid, password):
+    """Raise ValueError unless the SSID is a str of 1 to 32 bytes (UTF-8) and the password is
+    None (an open network, the spelling every port understands) or a str of at most 64 bytes,
+    as the C owlink_init() checks. Neither may hold a NUL, which a C string can't."""
+    if (not isinstance(ssid, str) or not 0 < len(ssid.encode()) <= _SSID_MAX_LEN or
+            "\x00" in ssid):
+        raise ValueError("the SSID must be a str of 1 to 32 bytes, without NUL")
+    if password is not None and (not isinstance(password, str) or
+                                 len(password.encode()) > _PASSWORD_MAX_LEN or
+                                 "\x00" in password):
+        raise ValueError("the password must be None or a str of at most 64 bytes, without NUL")
+
+
+def _freeze_networks(networks):
+    """A list of 1 to 255 (ssid, password) pairs, validated, as a tuple of tuples: later
+    changes to the caller's list (or its entries) don't reach the manager."""
+    try:
+        entries = tuple(networks)
+    except TypeError:
+        raise ValueError("networks must be a list of (ssid, password) pairs")
+    if not 0 < len(entries) <= _NETWORKS_MAX:
+        raise ValueError("a list of 1 to 255 networks")
+    frozen = []
+    for entry in entries:
+        if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+            raise ValueError("each network must be an (ssid, password) pair")
+        _check_credentials(entry[0], entry[1])
+        frozen.append((entry[0], entry[1]))
+    return tuple(frozen)
+
+
 def _urandom32():
     return int.from_bytes(os.urandom(4), "little")
 
@@ -164,31 +231,90 @@ def _ip_info(wlan, connected):
 
 class Cyw43Link:
     """rp2 (Pico W, Pico 2 W): status() is cyw43_tcpip_link_status(), which checks the
-    address itself. The chip's own rejoin after a drop shows as 1 or 2 (RECOVERING)."""
+    address itself. The chip's own rejoin after a drop shows as 1 or 2 (RECOVERING).
+
+    A leave() of an association owes a disassociation event, which resets the driver's join
+    state: had it come after the next connect(), it would end that join. So until status()
+    shows the old link gone, read() returns LINK_LEAVING and the manager holds the next join
+    (no waiting here: the manager polls, on its own clock).
+
+    lwIP keeps the address across a link-down and asks DHCP for it again at each link-up, so
+    after a join of another SSID than the address last counted on, 3 counts as UP only once
+    status() has shown something else since the join, the old link gone (until then:
+    JOINING), and, where ipconfig() shows the DHCP state (MicroPython 1.24 or later), DHCP is
+    off or has bound the address (until then: NO_IP). A join of another SSID ends that
+    ownership at once (A, B never seen UP, then A is checked too). Same-SSID rejoins count at
+    once."""
 
     def __init__(self, wlan):
         self._wlan = wlan
-        self._armed = False  # a join of ours, until UP
+        self._armed = False          # a join of ours, until UP
+        self._join_ssid = None       # the SSID of our latest join
+        self._bound_ssid = None      # the SSID the address last counted on
+        self._distrust = False       # _join_ssid differs from _bound_ssid
+        self._seen_not_up = True     # status() showed something other than 3 since join()
+        self._leave_pending = False  # leave() of an association: its disassociation to come
 
     def join(self, ssid, password):
+        self._leave_pending = False  # the join supersedes a leave still pending
+        gone = self._wlan.status() != _CYW43_UP
         try:
             self._wlan.connect(ssid, password)
         except OSError:
             self._armed = False
             return False
         self._armed = True
+        self._join_ssid = ssid
+        self._distrust = ssid != self._bound_ssid
+        if self._distrust:
+            self._bound_ssid = None  # another network tried: the address is nobody's now
+        # The old link seen gone, or 1 right after connect() (3 would still be the old one)
+        self._seen_not_up = gone or self._wlan.status() != _CYW43_UP
         return True
 
     def leave(self):
         self._armed = False
+        # Leaving an association (the link up: 2 or 3): its disassociation event will come
+        self._leave_pending = self._wlan.status() in (2, _CYW43_UP)
         self._wlan.disconnect()
+
+    def _dhcp_off_or_bound(self):
+        """True unless ipconfig() shows DHCP running without a bound address (and True when
+        there is no ipconfig(): MicroPython before 1.24)."""
+        ipconfig = getattr(self._wlan, "ipconfig", None)
+        if ipconfig is None:
+            return True
+        try:
+            return not ipconfig("dhcp4") or bool(ipconfig("has_dhcp4"))
+        except (OSError, ValueError, TypeError):
+            return True
+
+    def _counts_up(self):
+        """Whether 3 counts as UP (changes nothing, for info())."""
+        return not self._distrust or (self._seen_not_up and self._dhcp_off_or_bound())
 
     def read(self):
         if not self._wlan.active():
             return LINK_OFF, NONE, 0
         code = self._wlan.status()
-        if code == _CYW43_UP:
+        if self._leave_pending:
+            if code in (1, 2, _CYW43_UP):
+                # The left association's state: its disassociation isn't handled yet
+                return LINK_LEAVING, NONE, code
+            self._leave_pending = False
+        if code != _CYW43_UP:
+            self._seen_not_up = True
+        elif self._distrust and not self._seen_not_up:
+            # Still the previous association's link: this join isn't associated yet
+            return LINK_JOINING, NONE, code
+        elif self._distrust and not self._dhcp_off_or_bound():
+            # This join's association, awaiting its own address: NO_IP, still armed
+            return LINK_NO_IP, NONE, code
+        else:
+            # The address counts: it is now this SSID's
             self._armed = False
+            self._distrust = False
+            self._bound_ssid = self._join_ssid
         link, reason = map_cyw43(code, self._armed)
         return link, reason, code
 
@@ -196,24 +322,36 @@ class Cyw43Link:
         # deinit() powers the chip off (cyw43_deinit()); active(True) powers it up and loads
         # its firmware. active(False) is not enough: for the station it only leaves.
         self._armed = False
+        self._leave_pending = False  # the driver is reset: no event of the old association
         self._wlan.deinit()
         self._wlan.active(True)
 
     def info(self):
-        return _ip_info(self._wlan, self._wlan.status() == _CYW43_UP)
+        return _ip_info(self._wlan, self._wlan.status() == _CYW43_UP and
+                        not self._leave_pending and self._counts_up())
 
 
 class Esp32Link:
     """ESP32. Create it after wlan.active(True): it sets reconnects=0 (config() reads the
     driver's configuration first), which MicroPython stores as 1 and which stops its own
-    reconnects; the default retries forever. The value survives active(False/True)."""
+    reconnects; the default retries forever. The value survives active(False/True).
+
+    After leave(), STAT_GOT_IP is the previous association's until the status shows anything
+    else (it clears only on the disconnect event): until then read() returns LINK_LEAVING, and
+    the manager holds the next join (no waiting here). After a join that came first (the
+    manager's leave_timeout_ms ran out), GOT_IP reads JOINING until something else is seen."""
 
     def __init__(self, wlan):
         self._wlan = wlan
         self._stale = None  # a code still showing from before our latest connect()
+        # After leave(): STAT_GOT_IP is still the previous association's until the status
+        # shows anything else (it clears only on the disconnect event)
+        self._await_down = False
+        self._leaving = False  # leave() done, no join since: GOT_IP is LINK_LEAVING
         wlan.config(reconnects=0)
 
     def join(self, ssid, password):
+        self._leaving = False  # the join supersedes a leave still pending
         try:
             self._wlan.connect(ssid, password)
         except _ESP32_ERRORS:
@@ -223,9 +361,13 @@ class Esp32Link:
         # posts no event): a code showing now is not this attempt's.
         status = self._wlan.status()
         self._stale = status if _is_esp_reason(status) else None
+        if status != _STAT_GOT_IP:
+            self._await_down = False  # the previous association is already gone
         return True
 
     def leave(self):
+        self._await_down = True
+        self._leaving = True
         # A driver that refuses (not started, or an internal error) is left as it is: the
         # manager backs off, and the next join() or radio restart starts from scratch
         try:
@@ -247,10 +389,15 @@ class Esp32Link:
             return LINK_OFF, NONE, 0
         status = wlan.status()
         if status == _STAT_GOT_IP:
+            if self._await_down:
+                # Still the previous association's (our leave()'s event hasn't come)
+                return (LINK_LEAVING if self._leaving else LINK_JOINING), NONE, status
             # STAT_GOT_IP is set on GOT_IP and cleared only on a disconnect: after a lease
             # expires while associated it would stay. The address is read live.
             self._stale = None
             return (LINK_UP if _has_address(wlan) else LINK_NO_IP), NONE, status
+        self._await_down = False
+        self._leaving = False
         is_reason = _is_esp_reason(status)
         if is_reason and status != self._stale:
             link, reason = map_esp_reason(status)
@@ -274,7 +421,7 @@ class Esp32Link:
 
     def info(self):
         return _ip_info(self._wlan, self._wlan.status() == _STAT_GOT_IP and
-                        _has_address(self._wlan))
+                        not self._await_down and _has_address(self._wlan))
 
 
 class HostLink:
@@ -328,12 +475,18 @@ class OWLink:
     most 2^28 ms (3.1 days; the C core allows up to 2^32). Time in state and the failure age
     come from a clock without limit, which poll() keeps up to date."""
 
-    def __init__(self, link, ssid, password=None, poll_period_ms=50, start_timeout_ms=5000,
+    def __init__(self, link, ssid=None, password=None, poll_period_ms=50, start_timeout_ms=5000,
                  join_timeout_ms=20000, recovery_timeout_ms=20000, backoff_base_ms=1000,
                  backoff_max_ms=30000, jitter_pct=50, restart_after_failures=5,
-                 now_ms=None, ticks_diff=None, rand32=None):
-        if ssid is None:
-            raise ValueError("no SSID")
+                 now_ms=None, ticks_diff=None, rand32=None, networks=None,
+                 leave_timeout_ms=300):
+        if networks is None:
+            _check_credentials(ssid, password)
+            networks = ((ssid, password),)
+        elif ssid is not None or password is not None:
+            raise ValueError("give either ssid (and password) or networks")
+        else:
+            networks = _freeze_networks(networks)
         for name in _LINK_METHODS:
             if not hasattr(link, name):
                 raise ValueError("the link has no " + name + "()")
@@ -347,9 +500,13 @@ class OWLink:
         if backoff_base_ms > backoff_max_ms or not 0 <= jitter_pct <= 100 or \
                 restart_after_failures < 0:
             raise ValueError("invalid backoff, jitter or restart setting")
+        if not 0 <= leave_timeout_ms <= _MAX_TIMER_MS:
+            raise ValueError("leave_timeout_ms from 0 (no wait) to 2^28 ms")
         self.link = link
-        self.ssid = ssid
-        self._password = password
+        self._networks = networks       # (ssid, password) pairs, validated and frozen
+        self._network_index = 0         # the network in use or tried next
+        self._failure_network = None    # the latest failure's network, in this list
+        self._pending_networks = None   # a change of networks not yet carried out
         self.poll_period_ms = poll_period_ms
         self.start_timeout_ms = start_timeout_ms
         self.join_timeout_ms = join_timeout_ms
@@ -358,6 +515,7 @@ class OWLink:
         self.backoff_max_ms = backoff_max_ms
         self.jitter_pct = jitter_pct
         self.restart_after_failures = restart_after_failures
+        self.leave_timeout_ms = leave_timeout_ms
         self._now = now_ms or time.ticks_ms
         self._ticks_diff = ticks_diff or time.ticks_diff
         self._rand32 = rand32 or _urandom32
@@ -369,6 +527,7 @@ class OWLink:
         self._state_tick = self._tick  # ticks at the entry to the state (the timers)
         self._state_ms = 0             # the long clock at the entry to the state
         self._polled = False
+        self._wake = False   # wake(): the next poll runs at once
         self._poll_tick = 0  # ticks at the latest poll that ran
         self._wait_ms = 0
         self._backoff_ms = 0
@@ -383,8 +542,17 @@ class OWLink:
             "radio_restarts": 0, "failures_by_reason": [0] * len(REASON_NAMES),
             "last_connect_ms": None,
         }
+        self._connection = 0          # the latest entry to CONNECTED's number (0: none yet)
+        self._traffic_report = None   # the application's latest traffic report
+        self._traffic_report_on = 0   # the connection that report is about
+        self._traffic_unproven = False  # since a NO_TRAFFIC failure, until traffic is OK
 
     # ---- API ----
+
+    @property
+    def ssid(self):
+        """The network in use or tried next (read-only)."""
+        return self._networks[self._network_index][0]
 
     def set_event_cb(self, cb):
         """cb(event): an Event, once per event, from inside poll(), after the transition's
@@ -399,11 +567,39 @@ class OWLink:
     def stop(self):
         self._run_requested = False
 
+    def set_network(self, ssid, password=None):
+        """Change the network: recorded, and carried out by the next due poll(), in the
+        transition it makes (a request made after that, also from that transition's
+        callbacks, waits for the next due poll). The last request wins. Running: leave(),
+        DISCONNECTED when it was connected, then NETWORK_CHANGED and STARTING, joining the new
+        network; the backoff and the escalation start over and the counters stay. A pending
+        stop() is carried out first (STOPPED), a pending start() from IDLE second (STARTED, on
+        the new network); in IDLE without a start the change is made with no event. Raises
+        ValueError for an invalid network (an earlier pending request then stays); returns
+        True. Call it from the task that polls (MicroPython has no lock)."""
+        _check_credentials(ssid, password)
+        self._pending_networks = ((ssid, password),)
+        return True
+
+    def set_networks(self, networks):
+        """Change the list of networks: (ssid, password) pairs, as the constructor's networks;
+        otherwise as set_network(). The list is copied: later changes to it don't count."""
+        self._pending_networks = _freeze_networks(networks)
+        return True
+
+    def wake(self):
+        """Something changed: the next poll() runs the state machine at once instead of
+        returning the remaining wait (as the C owlink_wake())."""
+        self._wake = True
+
     def poll(self):
         """Run the state machine; return the ms until it next needs to run (at most
-        poll_period_ms). A call before that only reads the clock."""
+        poll_period_ms). A call before that only reads the clock, unless wake() came first.
+        Never waits."""
+        woken = self._wake
+        self._wake = False
         tick = self._now()
-        if self._polled:
+        if self._polled and not woken:
             elapsed = self._ticks_diff(tick, self._poll_tick)
             if elapsed < self._wait_ms:
                 return self._wait_ms - elapsed
@@ -419,6 +615,38 @@ class OWLink:
 
     def is_connected(self):
         return self._state == CONNECTED
+
+    def report_no_traffic(self, connection):
+        """The application's own check (a probe of the gateway or a LAN host) saw no traffic
+        on this connection: the CONNECTED event's number, or status()["connection"] taken when
+        the probe started (0 outside CONNECTED). Recorded only while CONNECTED with that
+        connection current; True means recorded (queued for the next due poll), not carried out
+        yet. A probe that spanned a reconnect changes nothing (False): probe again with the new
+        number. The numbers keep counting across stop() and changes of networks. The next due poll() leaves, raises DISCONNECTED and FAILED with
+        NO_TRAFFIC, then backs off and rejoins; NO_TRAFFIC counts towards a radio restart, and
+        a connection made after it doesn't reset that count until report_traffic_ok(). The
+        last report wins. Call it from the task that polls (MicroPython has no lock)."""
+        return self._report_traffic(connection, _TRAFFIC_NO_TRAFFIC)
+
+    def report_traffic_ok(self, connection):
+        """The application's check passed on this connection: after a NO_TRAFFIC failure the
+        escalation count starts over. Report it whenever a probe passes after a failed one;
+        the same rules as report_no_traffic()."""
+        return self._report_traffic(connection, _TRAFFIC_OK)
+
+    def _report_traffic(self, connection, kind):
+        if self._state != CONNECTED or connection != self._connection:
+            return False
+        self._traffic_report = kind
+        self._traffic_report_on = connection
+        return True
+
+    def _take_traffic_report(self, kind):
+        """True when the report is of kind and about the current connection (then taken)."""
+        if self._traffic_report == kind and self._traffic_report_on == self._connection:
+            self._traffic_report = None
+            return True
+        return False
 
     def state(self):
         return self._state
@@ -438,6 +666,11 @@ class OWLink:
             "last_raw": self._last_raw,
             "failure_age_ms": now - self._failure_ms if self._has_failure else 0,
             "next_retry_ms": next_retry, "counters": counters, "ssid": self.ssid,
+            "network": self._network_index, "network_count": len(self._networks),
+            "failure_ssid": ("" if self._failure_network is None
+                             else self._networks[self._failure_network][0]),
+            "network_change_pending": self._pending_networks is not None,
+            "connection": self._connection if self._state == CONNECTED else 0,
         }
 
     def info(self):
@@ -464,6 +697,7 @@ class OWLink:
         from_state = self._state
         tick = self._now()
         now = self._clock_at(tick)
+        ssid_before = self.ssid  # the network the manager was on (the events name it)
         self._state = _EVENT_STATES[event_id]
         self._state_tick = tick
         self._state_ms = now
@@ -473,9 +707,13 @@ class OWLink:
         if event_id == EVENT_JOINING:
             counters["join_attempts"] += 1
         elif event_id == EVENT_CONNECTED:
-            # Connected: the backoff and the escalation start over
+            # Connected: the backoff starts over, and so does the escalation, unless this
+            # connection follows a NO_TRAFFIC failure (a hung driver "connects" on every
+            # rejoin: only report_traffic_ok() proves it). A new number for the reports.
             self._backoff_n = 0
-            self._restartable = 0
+            if not self._traffic_unproven:
+                self._restartable = 0
+            self._connection = 1 if self._connection >= _CONNECTION_MAX else self._connection + 1
             counters["last_connect_ms"] = now
             if from_state == JOINING:
                 counters["join_successes"] += 1
@@ -486,12 +724,19 @@ class OWLink:
                 self._backoff_n += 1
             if reason in _RESTARTABLE:
                 self._restartable += 1
+            if reason == NO_TRAFFIC:
+                self._traffic_unproven = True
             self._has_failure = True
             self._last_reason = reason
             self._last_raw = raw
             self._failure_ms = now
             counters["failures"] += 1
             counters["failures_by_reason"][reason] += 1
+            self._failure_network = self._network_index
+            if from_state == JOINING or reason == NO_TRAFFIC:
+                # A join that didn't connect, or a network that carries no traffic: the next
+                # one. A failure after a connection otherwise retries the same network first.
+                self._network_index = (self._network_index + 1) % len(self._networks)
         elif event_id == EVENT_RADIO_RESTARTED:
             counters["radio_restarts"] += 1
             self._restartable = 0
@@ -499,11 +744,37 @@ class OWLink:
             # Stopped: the next start() begins with a fresh backoff and escalation count
             self._backoff_n = 0
             self._restartable = 0
-        if self._event_cb is not None:
+            self._traffic_unproven = False
+            self._network_index = 0  # the next start() begins with the first network
+            self._swap_networks()    # of a pending change of networks, carried out now
+        elif event_id == EVENT_STARTED:
+            self._swap_networks()  # a pending change: it starts on the new list
+        elif event_id == EVENT_NETWORK_CHANGED:
+            # A new list: the backoff and the escalation start over; the counters stay
+            self._backoff_n = 0
+            self._restartable = 0
+            self._traffic_unproven = False
+            self._swap_networks()
+        # Read once, as the C core does: a callback that unsets itself during DISCONNECTED
+        # still gets the rest of this transition's events, and none after
+        cb = self._event_cb
+        if cb is not None:
             if from_state == CONNECTED:
                 # The edge first, then what happened
-                self._event_cb(Event(EVENT_DISCONNECTED, reason, raw))
-            self._event_cb(Event(event_id, reason, raw, retry_ms))
+                cb(Event(EVENT_DISCONNECTED, reason, raw, ssid=ssid_before))
+            cb(Event(event_id, reason, raw, retry_ms,
+                     self._connection if event_id == EVENT_CONNECTED else 0,
+                     self.ssid if event_id in (EVENT_STARTED, EVENT_NETWORK_CHANGED)
+                     else ssid_before))
+
+    def _swap_networks(self):
+        """Carry out a pending change of networks: the latest request becomes the list, from
+        its first network, and the failure's network is unknown in it."""
+        if self._pending_networks is not None:
+            self._networks = self._pending_networks
+            self._network_index = 0
+            self._failure_network = None
+            self._pending_networks = None
 
     def _backoff_delay(self):
         """nominal = min(max, base << n), drawn from nominal +/- jitter."""
@@ -521,7 +792,8 @@ class OWLink:
         self._transition(EVENT_FAILED, reason, raw, self._backoff_delay())
 
     def _begin_join(self):
-        started = self.link.join(self.ssid, self._password)
+        ssid, password = self._networks[self._network_index]
+        started = self.link.join(ssid, password)
         self._transition(EVENT_JOINING)
         if not started:
             self.link.leave()
@@ -549,12 +821,19 @@ class OWLink:
         return self._ticks_diff(tick, self._state_tick)
 
     def _step(self, tick):
+        # The requests first, in this order: stop, start, a change of networks (carried out
+        # in the transition's bookkeeping, or here in IDLE without a start, with no event)
         run = self._run_requested
+        if not run and self._state == IDLE:
+            self._swap_networks()
         if not run and self._state != IDLE:
             self.link.leave()
             self._transition(EVENT_STOPPED)
         elif run and self._state == IDLE:
             self._transition(EVENT_STARTED)
+        elif self._pending_networks is not None and self._state != IDLE:
+            self.link.leave()
+            self._transition(EVENT_NETWORK_CHANGED)
         elif self._state == STARTING:
             self._step_starting(tick)
         elif self._state == JOINING:
@@ -566,15 +845,30 @@ class OWLink:
         elif self._state == BACKOFF:
             self._step_backoff(tick)
 
+    def _join_waits(self, reading, since):
+        """The link still leaves an association (LINK_LEAVING) and the join may wait for it:
+        at most leave_timeout_ms since since (ms in the state when the join became due).
+        Never a delay: the next due poll reads the link again."""
+        return reading[0] == LINK_LEAVING and since < self.leave_timeout_ms
+
+    @staticmethod
+    def _leaving_is_down(reading):
+        """LINK_LEAVING where no join is due (JOINING, CONNECTED, RECOVERING): DOWN."""
+        if reading[0] == LINK_LEAVING:
+            return (LINK_DOWN,) + tuple(reading[1:])
+        return reading
+
     def _step_starting(self, tick):
         reading = self.link.read()
-        if reading[0] != LINK_OFF:
+        if self._join_waits(reading, self._elapsed(tick)):
+            pass  # the previous association is still leaving: join at a later poll
+        elif reading[0] != LINK_OFF:
             self._begin_join()
         elif self._elapsed(tick) >= self.start_timeout_ms:
             self._fail(DRIVER_ERROR, reading[2])
 
     def _step_joining(self, tick):
-        reading = self.link.read()
+        reading = self._leaving_is_down(self.link.read())
         link = reading[0]
         if link == LINK_UP:
             self._transition(EVENT_CONNECTED)
@@ -588,8 +882,14 @@ class OWLink:
             self._fail(DRIVER_ERROR, reading[2])
 
     def _step_connected(self):
-        reading = self.link.read()
+        reading = self._leaving_is_down(self.link.read())
         link = reading[0]
+        # Traffic reported OK, right after the read (a report made during it counts) and
+        # before the driver's rows: it proves this connection whatever the reading. After a
+        # NO_TRAFFIC failure the escalation starts over.
+        if self._take_traffic_report(_TRAFFIC_OK) and self._traffic_unproven:
+            self._traffic_unproven = False
+            self._restartable = 0
         if link == LINK_JOINING:
             self._transition(EVENT_LINK_INTERRUPTED, LINK_LOST)  # the driver rejoins by itself
         elif link == LINK_NO_IP:
@@ -602,9 +902,13 @@ class OWLink:
             self._fail(self._failed_reason(reading, False), reading[2])
         elif link == LINK_OFF:
             self._fail(DRIVER_ERROR, reading[2])
+        elif self._take_traffic_report(_TRAFFIC_NO_TRAFFIC):
+            # UP, but the application's check saw no traffic: rejoin
+            self.link.leave()
+            self._fail(NO_TRAFFIC, 0)
 
     def _step_recovering(self, tick):
-        reading = self.link.read()
+        reading = self._leaving_is_down(self.link.read())
         link = reading[0]
         if link == LINK_DOWN:
             self.link.leave()
@@ -626,8 +930,12 @@ class OWLink:
         if self.restart_after_failures and self._restartable >= self.restart_after_failures:
             self.link.radio_restart()
             self._transition(EVENT_RADIO_RESTARTED)
-        elif self.link.read()[0] == LINK_OFF:
+            return
+        reading = self.link.read()
+        if reading[0] == LINK_OFF:
             self._transition(EVENT_INTERFACE_OFF)
+        elif self._join_waits(reading, self._elapsed(tick) - self._backoff_ms):
+            pass  # the previous association is still leaving: join at a later poll
         else:
             self._begin_join()
 
@@ -641,10 +949,47 @@ class OWLink:
         elif state == RECOVERING:
             timeout = self.recovery_timeout_ms
         elif state == BACKOFF:
+            # Past the delay, the join can only be waiting for a leaving link: the next poll
+            # is due within the leave timeout (the poll period at most), never at once
             timeout = self._backoff_ms
+            if self._elapsed(tick) >= timeout:
+                timeout += self.leave_timeout_ms
         else:
             return self.poll_period_ms
         return max(0, min(self.poll_period_ms, timeout - self._elapsed(tick)))
+
+
+def _default_sleep(mod):
+    """The sleep run() awaits, in milliseconds: mod.sleep_ms (MicroPython's asyncio), else
+    mod.sleep in seconds (CPython's)."""
+    sleep_ms = getattr(mod, "sleep_ms", None)
+    if sleep_ms is not None:
+        return sleep_ms
+
+    def sleep_seconds(ms):
+        return mod.sleep(ms / 1000)
+
+    return sleep_seconds
+
+
+async def run(wifi, sleep_ms=None):
+    """Poll wifi for ever in an asyncio task, awaiting the time each poll() returns:
+
+        wifi.start()
+        asyncio.create_task(owlink.run(wifi))
+
+    It is then the only poller of wifi. It doesn't call start() or stop(), and it can't
+    interrupt a link call that blocks (a radio restart while the firmware loads). Cancelling
+    the task stops the polling and leaves the link as it is. sleep_ms, an async function of
+    milliseconds, is for the tests; by default asyncio's (or uasyncio's) own."""
+    if sleep_ms is None:
+        try:
+            import asyncio
+        except ImportError:
+            import uasyncio as asyncio
+        sleep_ms = _default_sleep(asyncio)
+    while True:
+        await sleep_ms(wifi.poll())
 
 
 _HINTS = {
@@ -652,6 +997,7 @@ _HINTS = {
     AP_NOT_FOUND: "check that the access point is on and in range",
     CONNECT_FAILED: "check the password and the access point",
     JOIN_TIMEOUT: "check the password, the access point and the signal",
+    NO_TRAFFIC: "check the router, or the address the application checks",
 }
 
 
@@ -667,17 +1013,29 @@ def status_lines(wifi):
     st = wifi.status()
     info = wifi.info()
     counters = st["counters"]
+    several = st["network_count"] > 1
     lines = ["State       : %s for %d s" % (STATE_NAMES[st["state"]],
-                                             st["time_in_state_ms"] // 1000),
-             "SSID        : %s" % st["ssid"],
-             "IP          : %s" % (info["ip"] or "none")]
+                                             st["time_in_state_ms"] // 1000)]
+    if several:
+        # The network in use or tried next, and its place in the list (from 1)
+        lines.append("SSID        : %s (%d of %d)" % (st["ssid"], st["network"] + 1,
+                                                       st["network_count"]))
+    else:
+        lines.append("SSID        : %s" % st["ssid"])
+    lines.append("IP          : %s" % (info["ip"] or "none"))
     if info["rssi"] is not None:
         lines.append("RSSI        : %d dBm" % info["rssi"])
     if info["channel"] is not None:
         lines.append("Channel     : %d" % info["channel"])
     if st["has_failure"]:
-        lines.append("Last failure: %s (code %d), %d s ago" % (
-            REASON_NAMES[st["last_reason"]], st["last_raw"], st["failure_age_ms"] // 1000))
+        if several and st["failure_ssid"]:
+            # With several networks, the one that failed: not always the one tried next
+            lines.append("Last failure: %s (code %d) on %s, %d s ago" % (
+                REASON_NAMES[st["last_reason"]], st["last_raw"], st["failure_ssid"],
+                st["failure_age_ms"] // 1000))
+        else:
+            lines.append("Last failure: %s (code %d), %d s ago" % (
+                REASON_NAMES[st["last_reason"]], st["last_raw"], st["failure_age_ms"] // 1000))
         hint = reason_hint(st["last_reason"])
         if hint is not None:
             lines.append("Hint        : " + hint)

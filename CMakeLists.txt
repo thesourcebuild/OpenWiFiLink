@@ -1,0 +1,180 @@
+# OpenWiFiLink's build from the repository root. CMakePresets.json names each build.
+
+# ESP-IDF's early expansion include()s a component folder's CMakeLists.txt in script mode
+# (cmake -P, tools/cmake/scripts/component_get_requirements.cmake). With this repository under
+# an ESP-IDF project's components/ or EXTRA_COMPONENT_DIRS, return at once: the folder stays
+# an ignored, empty component, as it was before this file existed. OpenWiFiLink's ESP-IDF
+# component is ports/esp_idf/owlink.
+if(CMAKE_SCRIPT_MODE_FILE)
+  return()
+endif()
+
+# The range sets CMP0092 (no default /W3 in MSVC's flags, so the targets' /W4 stands alone)
+# and CMP0126 to NEW.
+cmake_minimum_required(VERSION 3.14...3.30)
+
+file(READ "${CMAKE_CURRENT_LIST_DIR}/version" OWLINK_VERSION)
+string(STRIP "${OWLINK_VERSION}" OWLINK_VERSION)
+
+# ---------------------------------------------------------------------------------------
+#  The platform. OpenWiFiLink's own project builds for one of three:
+#   - ESP-IDF, when ESP_PLATFORM is set (idf.py and the ESP-IDF VS Code extension set it):
+#     the ESP-IDF example OWLINK_EXAMPLE, as its folder (examples/esp-idf/<example>) builds
+#     it. An ESP-IDF project is one application, so it is one example per build.
+#   - The Pico SDK, when PICO_BOARD is set (pico_w, pico2_w): the Pico example
+#     OWLINK_PICO_EXAMPLE (examples/pico/<example>).
+#   - Otherwise the host: the owlink library and the tests, under ctest.
+#  A project that adds OpenWiFiLink with add_subdirectory() gets the library, whatever it
+#  builds for.
+# ---------------------------------------------------------------------------------------
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  if(ESP_PLATFORM)
+    cmake_minimum_required(VERSION 3.22)
+    # No default: a build of another kind (desktop, Pico) that ESP-IDF's tools run stops here
+    # instead of turning into an ESP-IDF build of some example.
+    set(OWLINK_ESP_IDF_EXAMPLES basic)
+    set(OWLINK_EXAMPLE "" CACHE STRING "The ESP-IDF example to build")
+    set_property(CACHE OWLINK_EXAMPLE PROPERTY STRINGS ${OWLINK_ESP_IDF_EXAMPLES})
+    if(NOT OWLINK_EXAMPLE IN_LIST OWLINK_ESP_IDF_EXAMPLES)
+      message(FATAL_ERROR "OWLINK_EXAMPLE is \"${OWLINK_EXAMPLE}\": an ESP-IDF build of "
+                          "OpenWiFiLink's folder is one of its ESP-IDF examples, chosen by its "
+                          "preset (idf.py --preset esp-idf; in the ESP-IDF extension, ESP-IDF: "
+                          "Select Project Configuration). ${CMAKE_BINARY_DIR} is now an ESP-IDF "
+                          "build directory: if it is meant for another platform, delete it.")
+    endif()
+    if(NOT DEFINED ENV{IDF_PATH})
+      message(FATAL_ERROR "IDF_PATH is not set: build the ESP-IDF examples in ESP-IDF's "
+                          "environment (idf.py, the ESP-IDF extension, or a shell that ran "
+                          "ESP-IDF's export script)")
+    endif()
+    include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+    # OpenWiFiLink's component, and the example's main component
+    set(EXTRA_COMPONENT_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/ports/esp_idf/owlink
+                             ${CMAKE_CURRENT_SOURCE_DIR}/examples/esp-idf/${OWLINK_EXAMPLE}/main)
+    # "Trim" the build: main, and what it needs.
+    idf_build_set_property(MINIMAL_BUILD ON)
+    project(owlink_${OWLINK_EXAMPLE})
+    return()
+  elseif(PICO_BOARD)
+    # basic: bare metal, lwIP in the background. freertos: under FreeRTOS (the presets
+    # pico-w-freertos and pico2-w-freertos; the kernel is the submodule lib/FreeRTOS-Kernel).
+    set(OWLINK_PICO_EXAMPLES basic freertos)
+    set(OWLINK_PICO_EXAMPLE basic CACHE STRING "The Pico example to build")
+    set_property(CACHE OWLINK_PICO_EXAMPLE PROPERTY STRINGS ${OWLINK_PICO_EXAMPLES})
+    if(NOT OWLINK_PICO_EXAMPLE IN_LIST OWLINK_PICO_EXAMPLES)
+      message(FATAL_ERROR "OWLINK_PICO_EXAMPLE is \"${OWLINK_PICO_EXAMPLE}\": one of "
+                          "${OWLINK_PICO_EXAMPLES} (examples/pico/<example>)")
+    endif()
+    # The Pico SDK of PICO_SDK_PATH (the environment's or -D), or else the SDK, toolchain and
+    # picotool the Pico VS Code extension installs. Chosen at the first configure and kept,
+    # since the SDK caches PICO_SDK_PATH itself.
+    if(NOT DEFINED CACHE{OWLINK_PICO_VSCODE_SDK})
+      if(PICO_SDK_PATH OR DEFINED ENV{PICO_SDK_PATH})
+        set(OWLINK_PICO_VSCODE_SDK_DEFAULT OFF)
+      else()
+        set(OWLINK_PICO_VSCODE_SDK_DEFAULT ON)
+      endif()
+      set(OWLINK_PICO_VSCODE_SDK ${OWLINK_PICO_VSCODE_SDK_DEFAULT} CACHE BOOL
+          "Build with the Pico SDK, toolchain and picotool of the Raspberry Pi Pico VS Code extension")
+    endif()
+    if(OWLINK_PICO_VSCODE_SDK)
+      include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/pico_vscode.cmake)
+    endif()
+    # Pull in the Raspberry Pi Pico SDK (must be before project)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/examples/pico/basic/pico_sdk_import.cmake)
+    project(OpenWiFiLink VERSION ${OWLINK_VERSION} LANGUAGES C CXX ASM)
+    add_subdirectory(examples/pico/${OWLINK_PICO_EXAMPLE})
+    return()
+  endif()
+endif()
+
+project(OpenWiFiLink VERSION ${OWLINK_VERSION} LANGUAGES C)
+
+# Tests only when OpenWiFiLink is the project being built: a project that adds it with
+# add_subdirectory() gets the library and nothing else.
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+  set(OWLINK_TOP_LEVEL ON)
+else()
+  set(OWLINK_TOP_LEVEL OFF)
+endif()
+
+option(OWLINK_BUILD_TESTS "Build OpenWiFiLink's tests" ${OWLINK_TOP_LEVEL})
+option(OWLINK_SANITIZE
+       "Build everything with AddressSanitizer and UndefinedBehaviorSanitizer (GCC, Clang)" OFF)
+
+# Sanitizers (CMakePresets.json: sanitize): every target, the library included. A finding
+# stops the program, so the test that met it fails.
+if(OWLINK_SANITIZE)
+  if(NOT CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    message(FATAL_ERROR "OWLINK_SANITIZE needs GCC or Clang: the sanitize preset, on Linux, "
+                        "macOS or WSL")
+  endif()
+  add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=all
+                      -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
+# ---------------------------------------------------------------------------------------
+#  The library: the state machine, the driver-reading rules and the status lines. The ports
+#  are built by their platforms (ports/pico_w, ports/esp_idf/owlink, Arduino's src/).
+# ---------------------------------------------------------------------------------------
+add_library(owlink STATIC
+  src/owlink.c
+  src/owlink_map.c
+  src/owlink_status.c)
+add_library(OpenWiFiLink::owlink ALIAS owlink)
+target_include_directories(owlink PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+set_target_properties(owlink PROPERTIES
+  C_STANDARD 99
+  C_STANDARD_REQUIRED ON
+  C_EXTENSIONS OFF)
+# The full warning set, as errors, only in OpenWiFiLink's own build: a project that adds it
+# keeps its own flags.
+if(OWLINK_TOP_LEVEL)
+  if(MSVC)
+    target_compile_options(owlink PRIVATE /W4 /WX)
+  else()
+    target_compile_options(owlink PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wconversion
+                                          -Wundef -Wstrict-prototypes -Wmissing-prototypes
+                                          -Werror)
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------------------
+#  Tests (CMakePresets.json: desktop, sanitize; ctest --preset desktop). The C suite, and the
+#  MicroPython twin's suite under CPython and, when it is on the PATH, MicroPython's unix port.
+#  The Python tests run in tests/ of the source tree: test_owlink.py finds micropython/ from
+#  there. -B keeps CPython from writing micropython/__pycache__.
+# ---------------------------------------------------------------------------------------
+if(OWLINK_BUILD_TESTS)
+  enable_testing()
+
+  add_executable(test_owlink tests/test_owlink.c)
+  target_link_libraries(test_owlink PRIVATE owlink)
+  set_target_properties(test_owlink PROPERTIES
+    C_STANDARD 99
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF)
+  if(MSVC)
+    target_compile_options(test_owlink PRIVATE /W4 /WX)
+  else()
+    target_compile_options(test_owlink PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  add_test(NAME test_owlink COMMAND test_owlink)
+
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME test_owlink_py
+             COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_owlink.py
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  else()
+    message(STATUS "OpenWiFiLink: no Python 3 found, so ctest skips the MicroPython twin's tests")
+  endif()
+
+  find_program(OWLINK_MICROPYTHON micropython)
+  if(OWLINK_MICROPYTHON)
+    add_test(NAME test_owlink_micropython
+             COMMAND ${OWLINK_MICROPYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_owlink.py
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  endif()
+endif()

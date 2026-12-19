@@ -1,3 +1,7 @@
+# examples/pico/basic: OpenWiFiLink on the Pico W / Pico 2 W, bare metal (lwIP in the
+# background). The folder is a project of its own, which the Raspberry Pi Pico VS Code extension
+# opens; the root presets pico-w and pico2-w build it too (CMakePresets.json).
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 # == DO NOT EDIT THE FOLLOWING LINES for the Raspberry Pi Pico VS Code Extension to work ==
 if(WIN32)
     set(USERHOME $ENV{USERPROFILE})
@@ -15,8 +19,6 @@ endif()
 
 cmake_minimum_required(VERSION 3.13)
 
-set(CMAKE_C_STANDARD 11)
-set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # A board with WiFi: pico_w (Pico W) or pico2_w (Pico 2 W).
@@ -26,6 +28,10 @@ set(PICO_BOARD pico_w CACHE STRING "Board type")
 include(pico_sdk_import.cmake)
 
 project(owlink_basic C CXX ASM)
+endif()
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_CXX_STANDARD 17)
 
 pico_sdk_init()
 

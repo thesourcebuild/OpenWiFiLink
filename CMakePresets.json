@@ -1,0 +1,116 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "esp-idf",
+      "displayName": "ESP-IDF: basic",
+      "description": "examples/esp-idf/basic, in ESP-IDF's environment: idf.py --preset esp-idf, or the ESP-IDF extension's project configuration",
+      "generator": "Ninja",
+      "binaryDir": "build/esp-idf",
+      "cacheVariables": {
+        "ESP_PLATFORM": "1",
+        "OWLINK_EXAMPLE": "basic",
+        "SDKCONFIG": "./build/esp-idf/sdkconfig"
+      },
+      "vendor": {
+        "espressif/vscode-esp-idf": {
+          "settings": [
+            { "type": "compileArgs", "value": ["-DPYTHON_DEPS_CHECKED=1", "--preset", "${presetName}"] }
+          ]
+        }
+      }
+    },
+    {
+      "name": "pico-w",
+      "displayName": "Pico W",
+      "description": "examples/pico/basic for the Pico W (bare metal, lwIP in the background), with the Pico SDK of PICO_SDK_PATH (its toolchain: PICO_TOOLCHAIN_PATH or the PATH), or else the SDK and toolchain the Raspberry Pi Pico VS Code extension installs",
+      "generator": "Ninja",
+      "binaryDir": "build/pico-w",
+      "cacheVariables": {
+        "PICO_BOARD": "pico_w",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "pico2-w",
+      "displayName": "Pico 2 W",
+      "description": "examples/pico/basic for the Pico 2 W (bare metal, lwIP in the background), with the Pico SDK of PICO_SDK_PATH (its toolchain: PICO_TOOLCHAIN_PATH or the PATH), or else the SDK and toolchain the Raspberry Pi Pico VS Code extension installs",
+      "generator": "Ninja",
+      "binaryDir": "build/pico2-w",
+      "cacheVariables": {
+        "PICO_BOARD": "pico2_w",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "pico-w-freertos",
+      "displayName": "Pico W, FreeRTOS",
+      "description": "examples/pico/freertos for the Pico W, under FreeRTOS: the kernel of the submodule lib/FreeRTOS-Kernel (git submodule update --init lib/FreeRTOS-Kernel), or of FREERTOS_KERNEL_PATH (-D or the environment)",
+      "generator": "Ninja",
+      "binaryDir": "build/pico-w-freertos",
+      "cacheVariables": {
+        "PICO_BOARD": "pico_w",
+        "OWLINK_PICO_EXAMPLE": "freertos",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "pico2-w-freertos",
+      "displayName": "Pico 2 W, FreeRTOS",
+      "description": "examples/pico/freertos for the Pico 2 W, under FreeRTOS: the kernel of the submodule lib/FreeRTOS-Kernel (git submodule update --init lib/FreeRTOS-Kernel), or of FREERTOS_KERNEL_PATH (-D or the environment)",
+      "generator": "Ninja",
+      "binaryDir": "build/pico2-w-freertos",
+      "cacheVariables": {
+        "PICO_BOARD": "pico2_w",
+        "OWLINK_PICO_EXAMPLE": "freertos",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "desktop",
+      "displayName": "Desktop",
+      "description": "The owlink library and the tests (C, and the MicroPython twin under Python), with the host's compiler",
+      "binaryDir": "build/desktop-${hostSystemName}",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "sanitize",
+      "displayName": "Sanitizers",
+      "description": "As desktop, with AddressSanitizer and UndefinedBehaviorSanitizer in every target (GCC or Clang: Linux, macOS, WSL)",
+      "binaryDir": "build/sanitize",
+      "cacheVariables": {
+        "OWLINK_SANITIZE": "ON",
+        "CMAKE_BUILD_TYPE": "Debug"
+      },
+      "condition": { "type": "notEquals", "lhs": "${hostSystemName}", "rhs": "Windows" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "esp-idf", "configurePreset": "esp-idf" },
+    { "name": "pico-w", "configurePreset": "pico-w" },
+    { "name": "pico2-w", "configurePreset": "pico2-w" },
+    { "name": "pico-w-freertos", "configurePreset": "pico-w-freertos" },
+    { "name": "pico2-w-freertos", "configurePreset": "pico2-w-freertos" },
+    { "name": "desktop", "configurePreset": "desktop", "configuration": "Debug" },
+    { "name": "sanitize", "configurePreset": "sanitize" }
+  ],
+  "testPresets": [
+    {
+      "name": "desktop",
+      "configurePreset": "desktop",
+      "configuration": "Debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "sanitize",
+      "configurePreset": "sanitize",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

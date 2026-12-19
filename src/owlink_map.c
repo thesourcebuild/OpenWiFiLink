@@ -7,6 +7,7 @@
  */
 
 #include <stddef.h>
+#include <string.h>
 #include "owlink_map.h"
 
 static void map_set(owlink_link_status_t *out, owlink_link_t link,
@@ -15,6 +16,20 @@ static void map_set(owlink_link_status_t *out, owlink_link_t link,
   out->link = link;
   out->reason = reason;
   out->raw = raw;
+}
+
+/* Copy at most OWLINK_SSID_MAX_LEN bytes of @p ssid into @p out; returns how many. */
+static size_t map_copy_ssid(char *out, const char *ssid)
+{
+  size_t n = 0U;
+
+  while ((n < OWLINK_SSID_MAX_LEN) && (ssid[n] != '\0'))
+  {
+    out[n] = ssid[n];
+    n++;
+  }
+
+  return n;
 }
 
 /*---------------------------------------------------------------------------------------
@@ -63,6 +78,17 @@ void owlink_esp_record_init(owlink_esp_record_t *rec)
   rec->associated = false;
   rec->failure_kept = false;
   rec->reason = 0U;
+  rec->ssid_len = 0U;
+  rec->leaving = false;
+}
+
+/* An event about the port's latest join: one that names that SSID, or that has no usable
+ * SSID (none, or longer than an SSID can be), so a real failure is never dropped for it. */
+static bool esp_is_about_join(const owlink_esp_record_t *rec, const uint8_t *ssid,
+                              size_t ssid_len)
+{
+  return (ssid == NULL) || (ssid_len == 0U) || (ssid_len > OWLINK_SSID_MAX_LEN) ||
+         ((ssid_len == (size_t)rec->ssid_len) && (memcmp(ssid, rec->ssid, ssid_len) == 0));
 }
 
 void owlink_esp_on_start(owlink_esp_record_t *rec)
@@ -71,25 +97,31 @@ void owlink_esp_on_start(owlink_esp_record_t *rec)
   rec->associated = false;
   rec->failure_kept = false;
   rec->reason = 0U;
+  rec->leaving = false;
 }
 
 void owlink_esp_on_stop(owlink_esp_record_t *rec)
 {
   rec->started = false;
   rec->associated = false;
+  rec->leaving = false;
 }
 
-void owlink_esp_on_connected(owlink_esp_record_t *rec)
+void owlink_esp_on_connected(owlink_esp_record_t *rec, const uint8_t *ssid,
+                             size_t ssid_len)
 {
-  if (rec->started)
+  if (rec->started && esp_is_about_join(rec, ssid, ssid_len))
   {
     rec->associated = true;
   }
 }
 
-void owlink_esp_on_disconnected(owlink_esp_record_t *rec, uint32_t reason)
+void owlink_esp_on_disconnected(owlink_esp_record_t *rec, const uint8_t *ssid,
+                                size_t ssid_len, uint32_t reason)
 {
-  if (rec->started)
+  /* Any DISCONNECTED ends a pending leave(): the association it left is gone. */
+  rec->leaving = false;
+  if (rec->started && esp_is_about_join(rec, ssid, ssid_len))
   {
     rec->associated = false;
     if (reason != OWLINK_ESP_REASON_ASSOC_LEAVE)
@@ -106,12 +138,35 @@ void owlink_esp_mark_off(owlink_esp_record_t *rec)
   rec->associated = false;
   rec->failure_kept = false;
   rec->reason = 0U;
+  rec->leaving = false;
 }
 
-void owlink_esp_clear_failure(owlink_esp_record_t *rec)
+void owlink_esp_on_join(owlink_esp_record_t *rec, const char *ssid)
 {
+  char copy[OWLINK_SSID_MAX_LEN];
+  size_t n = map_copy_ssid(copy, ssid);
+
+  rec->associated = false;
   rec->failure_kept = false;
   rec->reason = 0U;
+  rec->leaving = false; /* the join supersedes a leave still pending */
+  (void)memcpy(rec->ssid, copy, n);
+  rec->ssid_len = (uint8_t)n;
+}
+
+void owlink_esp_on_leave(owlink_esp_record_t *rec)
+{
+  /* Leaving an association: the driver will post its DISCONNECTED (reason 8). */
+  rec->leaving = rec->started && rec->associated;
+  rec->associated = false;
+  rec->failure_kept = false;
+  rec->reason = 0U;
+  rec->ssid_len = 0U;
+}
+
+bool owlink_esp_leave_pending(const owlink_esp_record_t *rec)
+{
+  return rec->leaving;
 }
 
 void owlink_esp_link(const owlink_esp_record_t *rec, bool has_address,
@@ -120,6 +175,11 @@ void owlink_esp_link(const owlink_esp_record_t *rec, bool has_address,
   if (!rec->started)
   {
     map_set(out, OWLINK_LINK_OFF, OWLINK_REASON_NONE, 0);
+  }
+  else if (rec->leaving)
+  {
+    /* Our leave()'s DISCONNECTED hasn't come: the manager holds the next join. */
+    map_set(out, OWLINK_LINK_LEAVING, OWLINK_REASON_NONE, 0);
   }
   else if (rec->failure_kept)
   {
@@ -140,52 +200,106 @@ void owlink_esp_link(const owlink_esp_record_t *rec, bool has_address,
  * cyw43 (Pico SDK and arduino-pico ports)
  *-------------------------------------------------------------------------------------*/
 
-void owlink_cyw43_arm(owlink_cyw43_join_t *join)
+void owlink_cyw43_arm(owlink_cyw43_join_t *join, const char *ssid)
 {
+  size_t n = map_copy_ssid(join->join_ssid, ssid);
+
+  join->join_ssid[n] = '\0';
   join->armed = true;
+  join->leaving = false; /* the join supersedes a leave still pending */
+  join->distrust = (strcmp(join->join_ssid, join->bound_ssid) != 0);
+  if (join->distrust)
+  {
+    /* Another network is tried: whatever lease lwIP holds from here on, the previous one's
+     * or this one's, is not known to be the previous network's any more. */
+    join->bound_ssid[0] = '\0';
+  }
 }
 
 void owlink_cyw43_disarm(owlink_cyw43_join_t *join)
 {
   join->armed = false;
+  join->leaving = false;
 }
 
-void owlink_cyw43_link(owlink_cyw43_join_t *join, int32_t code,
-                       owlink_link_status_t *out)
+void owlink_cyw43_leave(owlink_cyw43_join_t *join, bool associated)
 {
-  switch (code)
+  join->armed = false;
+  join->leaving = associated;
+}
+
+bool owlink_cyw43_distrusts(const owlink_cyw43_join_t *join)
+{
+  return join->distrust;
+}
+
+bool owlink_cyw43_counts_up(const owlink_cyw43_join_t *join, int32_t code,
+                            bool dhcp_running, bool dhcp_bound)
+{
+  return !join->leaving && (code == OWLINK_CYW43_LINK_UP) &&
+         !(join->distrust && dhcp_running && !dhcp_bound);
+}
+
+void owlink_cyw43_link(owlink_cyw43_join_t *join, int32_t code, bool dhcp_running,
+                       bool dhcp_bound, owlink_link_status_t *out)
+{
+  if (join->leaving && (code == OWLINK_CYW43_LINK_DOWN))
   {
-  case OWLINK_CYW43_LINK_UP:
-    join->armed = false;
-    map_set(out, OWLINK_LINK_UP, OWLINK_REASON_NONE, code);
-    break;
-  case OWLINK_CYW43_LINK_NOIP:
-    map_set(out, OWLINK_LINK_NO_IP, OWLINK_REASON_NONE, code);
-    break;
-  case OWLINK_CYW43_LINK_JOIN:
-    map_set(out, OWLINK_LINK_JOINING, OWLINK_REASON_NONE, code);
-    break;
-  case OWLINK_CYW43_LINK_BADAUTH:
-    map_set(out, OWLINK_LINK_FAILED, OWLINK_REASON_AUTH_FAILED, code);
-    break;
-  case OWLINK_CYW43_LINK_NONET:
-    map_set(out, OWLINK_LINK_FAILED, OWLINK_REASON_AP_NOT_FOUND, code);
-    break;
-  case OWLINK_CYW43_LINK_FAIL:
-    map_set(out, OWLINK_LINK_FAILED, OWLINK_REASON_ASSOC_FAILED, code);
-    break;
-  default:
-    /* DOWN, and codes outside -3..3. During the port's own join, the attempt ended
-     * without leaving a code. */
-    if (join->armed)
+    join->leaving = false; /* the disassociation is handled */
+  }
+
+  if (join->leaving)
+  {
+    /* The left association's state: its disassociation event hasn't been handled yet. */
+    map_set(out, OWLINK_LINK_LEAVING, OWLINK_REASON_NONE, code);
+  }
+  else
+  {
+    switch (code)
     {
-      map_set(out, OWLINK_LINK_FAILED, OWLINK_REASON_CONNECT_FAILED, code);
+    case OWLINK_CYW43_LINK_UP:
+      if (owlink_cyw43_counts_up(join, code, dhcp_running, dhcp_bound))
+      {
+        /* The address counts: it is now this SSID's. */
+        join->armed = false;
+        join->distrust = false;
+        (void)memcpy(join->bound_ssid, join->join_ssid, sizeof(join->bound_ssid));
+        map_set(out, OWLINK_LINK_UP, OWLINK_REASON_NONE, code);
+      }
+      else
+      {
+        /* Another network's address until DHCP binds it here: NO_IP, still armed. */
+        map_set(out, OWLINK_LINK_NO_IP, OWLINK_REASON_NONE, code);
+      }
+      break;
+    case OWLINK_CYW43_LINK_NOIP:
+      map_set(out, OWLINK_LINK_NO_IP, OWLINK_REASON_NONE, code);
+      break;
+    case OWLINK_CYW43_LINK_JOIN:
+      map_set(out, OWLINK_LINK_JOINING, OWLINK_REASON_NONE, code);
+      break;
+    case OWLINK_CYW43_LINK_BADAUTH:
+      map_set(out, OWLINK_LINK_FAILED, OWLINK_REASON_AUTH_FAILED, code);
+      break;
+    case OWLINK_CYW43_LINK_NONET:
+      map_set(out, OWLINK_LINK_FAILED, OWLINK_REASON_AP_NOT_FOUND, code);
+      break;
+    case OWLINK_CYW43_LINK_FAIL:
+      map_set(out, OWLINK_LINK_FAILED, OWLINK_REASON_ASSOC_FAILED, code);
+      break;
+    default:
+      /* DOWN, and codes outside -3..3. During the port's own join, the attempt ended
+       * without leaving a code. */
+      if (join->armed)
+      {
+        map_set(out, OWLINK_LINK_FAILED, OWLINK_REASON_CONNECT_FAILED, code);
+      }
+      else
+      {
+        map_set(out, OWLINK_LINK_DOWN, OWLINK_REASON_NONE, code);
+      }
+      break;
     }
-    else
-    {
-      map_set(out, OWLINK_LINK_DOWN, OWLINK_REASON_NONE, code);
-    }
-    break;
   }
 }
 

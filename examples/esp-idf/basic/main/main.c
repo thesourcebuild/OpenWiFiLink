@@ -18,6 +18,7 @@
 #include "freertos/task.h"
 #include "esp_event.h"
 #include "esp_netif.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "nvs_flash.h"
 /* Your network, in a file git ignores: copy wifi_credentials.example.h to wifi_credentials.h. */
@@ -34,7 +35,7 @@
 /* How often the status lines are printed. */
 #define STATUS_PERIOD_MS 30000U
 
-/* The manager's task. Its stack holds the event callback's printf(). */
+/* The manager's task. Its stack holds the event callback's and the status lines' printf(). */
 #ifndef WIFI_TASK_STACK_BYTES
 #define WIFI_TASK_STACK_BYTES 4096
 #endif
@@ -60,7 +61,7 @@ static void wifi_event(void *user, const owlink_event_t *event)
   {
     printf(" code=%ld retry_ms=%lu", (long)event->raw, (unsigned long)event->retry_ms);
   }
-  printf("\n");
+  printf(" ssid=%s\n", event->ssid); /* the network the event concerns; never NULL */
 
   if (event->id == OWLINK_EVENT_CONNECTED)
   {
@@ -70,25 +71,40 @@ static void wifi_event(void *user, const owlink_event_t *event)
   }
 }
 
-/* The manager's own task: sleep the time owlink_poll() asks for, at least one tick
- * (pdMS_TO_TICKS() of a few ms can be 0, which would spin). */
-static void wifi_task(void *arg)
-{
-  TickType_t ticks;
-
-  (void)arg;
-  for (;;)
-  {
-    ticks = pdMS_TO_TICKS(owlink_poll(&s_wifi));
-    vTaskDelay((ticks == 0U) ? 1U : ticks);
-  }
-}
-
 /* One status line to the console. */
 static void print_line(void *ctx, const char *line)
 {
   (void)ctx;
   printf("%s\n", line);
+}
+
+/* The manager's own task. It blocks on its task notification until the time owlink_poll()
+ * returns (at least one tick: pdMS_TO_TICKS() of a few ms can be 0, which would spin), or
+ * until the port wakes it on a Wi-Fi or IP event; then owlink_wake() makes the next poll run
+ * at once, so the manager reacts to the event without waiting for its poll period. The
+ * status lines are due every STATUS_PERIOD_MS on esp_timer's clock, checked on each pass:
+ * no task sleeps for them. */
+static void wifi_task(void *arg)
+{
+  TickType_t ticks;
+  int64_t status_due_us = esp_timer_get_time() + ((int64_t)STATUS_PERIOD_MS * 1000);
+
+  (void)arg;
+  owlink_esp_idf_notify_task(xTaskGetCurrentTaskHandle());
+  for (;;)
+  {
+    ticks = pdMS_TO_TICKS(owlink_poll(&s_wifi));
+    if (esp_timer_get_time() >= status_due_us)
+    {
+      owlink_status_lines(&s_wifi, print_line, NULL);
+      printf("\n");
+      status_due_us += (int64_t)STATUS_PERIOD_MS * 1000;
+    }
+    if (ulTaskNotifyTake(pdTRUE, (ticks == 0U) ? 1U : ticks) != 0U)
+    {
+      owlink_wake(&s_wifi);
+    }
+  }
 }
 
 void app_main(void)
@@ -138,13 +154,5 @@ void app_main(void)
       printf("WiFi task could not start\n");
     }
   }
-
-  /* The status lines read the manager under its lock, so this task can print them while the
-   * manager's task runs it. */
-  while (wifi_running)
-  {
-    vTaskDelay(pdMS_TO_TICKS(STATUS_PERIOD_MS));
-    owlink_status_lines(&s_wifi, print_line, NULL);
-    printf("\n");
-  }
+  /* app_main returns: the manager's task runs on (it prints the status lines too). */
 }

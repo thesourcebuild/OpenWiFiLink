@@ -74,10 +74,18 @@ typedef struct
   owlink_reason_t reason;
   int32_t raw;
   uint32_t retry_ms;
-  uint32_t at; /* the fake clock when it came */
+  uint32_t connection;
+  char ssid[OWLINK_SSID_MAX_LEN + 1U]; /* a copy: the event's ssid is valid during the call */
+  uint32_t at;                          /* the fake clock when it came */
 } event_t;
 
 #define MAX_EVENTS 512
+#define MAX_JOINS  64
+
+/* The credentials each join() got, in order (test credentials only). */
+static char s_join_ssid[MAX_JOINS][OWLINK_SSID_MAX_LEN + 1U];
+static char s_join_password[MAX_JOINS][OWLINK_PASSWORD_MAX_LEN + 1U];
+static bool s_join_open[MAX_JOINS]; /* the password was NULL */
 
 static owlink_t s_mgr;
 static uint32_t s_clock;
@@ -97,6 +105,17 @@ static size_t s_log_len;
 static event_t s_events[MAX_EVENTS];
 static int s_event_count;
 static bool s_stop_in_cb;
+static bool s_unset_cb_in_disconnected;
+static const char *s_set_network_in_leave;        /* leave() requests this network */
+static const char *s_set_network_in_join;         /* join() requests this network */
+static bool s_report_ok_in_link; /* link_status() reports traffic OK (once) */
+static const char *s_set_network_in_disconnected; /* the DISCONNECTED callback does */
+static bool s_reuse_buffer_in_disconnected; /* the DISCONNECTED callback reuses s_reuse_buf */
+static bool s_reuse_saw_copy;               /* ... and the event's SSID was still "BufNetA" */
+static char s_reuse_buf[OWLINK_SSID_MAX_LEN + 1U];
+static bool s_report_in_link;      /* link_status() reports no traffic (the next number) */
+static bool s_report_in_connected; /* the CONNECTED callback reports no traffic */
+static int s_reports_recorded;     /* how many of those injected reports were recorded */
 
 static void log_add(const char *text)
 {
@@ -122,12 +141,34 @@ static void port_call(void)
 static bool fp_join(void *ctx, const char *ssid, const char *password)
 {
   (void)ctx;
-  (void)ssid;
-  (void)password;
   port_call();
+  if (s_calls_join < MAX_JOINS)
+  {
+    (void)snprintf(s_join_ssid[s_calls_join], sizeof(s_join_ssid[0]), "%s", ssid);
+    (void)snprintf(s_join_password[s_calls_join], sizeof(s_join_password[0]), "%s",
+                   (password != NULL) ? password : "");
+    s_join_open[s_calls_join] = (password == NULL);
+  }
   s_calls_join++;
   log_add("join;");
+  if (s_set_network_in_join != NULL)
+  {
+    ASSERT_TRUE(owlink_set_network(&s_mgr, s_set_network_in_join, NULL));
+    s_set_network_in_join = NULL;
+  }
   return s_join_ok;
+}
+
+/* Join @p k (from 0) got @p ssid and @p password (NULL: an open network). */
+static void check_join(int k, const char *ssid, const char *password)
+{
+  ASSERT_TRUE((k >= 0) && (k < s_calls_join) && (k < MAX_JOINS));
+  if ((k >= 0) && (k < s_calls_join) && (k < MAX_JOINS))
+  {
+    ASSERT_TRUE(strcmp(s_join_ssid[k], ssid) == 0);
+    ASSERT_EQ(s_join_open[k], password == NULL);
+    ASSERT_TRUE(strcmp(s_join_password[k], (password != NULL) ? password : "") == 0);
+  }
 }
 
 static void fp_leave(void *ctx)
@@ -136,6 +177,11 @@ static void fp_leave(void *ctx)
   port_call();
   s_calls_leave++;
   log_add("leave;");
+  if (s_set_network_in_leave != NULL)
+  {
+    ASSERT_TRUE(owlink_set_network(&s_mgr, s_set_network_in_leave, NULL));
+    s_set_network_in_leave = NULL;
+  }
 }
 
 static void fp_link_status(void *ctx, owlink_link_status_t *out)
@@ -144,6 +190,18 @@ static void fp_link_status(void *ctx, owlink_link_status_t *out)
   port_call();
   s_calls_link++;
   *out = s_link;
+  if (s_report_in_link && owlink_report_no_traffic(&s_mgr, s_mgr.connection + 1U))
+  {
+    s_reports_recorded++;
+  }
+  if (s_report_ok_in_link)
+  {
+    s_report_ok_in_link = false;
+    if (owlink_report_traffic_ok(&s_mgr, s_mgr.connection))
+    {
+      s_reports_recorded++;
+    }
+  }
 }
 
 static void fp_radio_restart(void *ctx)
@@ -204,6 +262,15 @@ static void fp_info(void *ctx, owlink_info_t *out)
   out->rssi_dbm = -54;
 }
 
+/* The status from inside a callback (status() comes later in this file). */
+static owlink_status_t status_now(void)
+{
+  owlink_status_t st;
+
+  owlink_get_status(&s_mgr, &st);
+  return st;
+}
+
 static void on_event(void *user, const owlink_event_t *event)
 {
   char line[64];
@@ -219,6 +286,10 @@ static void on_event(void *user, const owlink_event_t *event)
     s_events[s_event_count].reason = event->reason;
     s_events[s_event_count].raw = event->raw;
     s_events[s_event_count].retry_ms = event->retry_ms;
+    s_events[s_event_count].connection = event->connection;
+    ASSERT_TRUE(event->ssid != NULL);
+    (void)snprintf(s_events[s_event_count].ssid, sizeof(s_events[0].ssid), "%s",
+                   (event->ssid != NULL) ? event->ssid : "(null)");
     s_events[s_event_count].at = s_clock;
     s_event_count++;
   }
@@ -227,6 +298,31 @@ static void on_event(void *user, const owlink_event_t *event)
   if (s_stop_in_cb && (event->id == OWLINK_EVENT_CONNECTED))
   {
     owlink_stop(&s_mgr);
+  }
+  if (s_unset_cb_in_disconnected && (event->id == OWLINK_EVENT_DISCONNECTED))
+  {
+    owlink_set_event_cb(&s_mgr, NULL, NULL);
+  }
+  if (s_report_in_connected && (event->id == OWLINK_EVENT_CONNECTED) &&
+      owlink_report_no_traffic(&s_mgr, event->connection))
+  {
+    s_reports_recorded++;
+  }
+  if ((s_set_network_in_disconnected != NULL) && (event->id == OWLINK_EVENT_DISCONNECTED))
+  {
+    ASSERT_TRUE(owlink_set_network(&s_mgr, s_set_network_in_disconnected, NULL));
+    s_set_network_in_disconnected = NULL;
+  }
+  if (s_reuse_buffer_in_disconnected && (event->id == OWLINK_EVENT_DISCONNECTED))
+  {
+    /* The status allows it: the manager no longer uses the old string. */
+    if (!status_now().network_change_pending)
+    {
+      (void)memset(s_reuse_buf, 'X', OWLINK_SSID_MAX_LEN);
+      s_reuse_buf[OWLINK_SSID_MAX_LEN] = '\0';
+      s_reuse_saw_copy = (strcmp(event->ssid, "BufNetA") == 0);
+    }
+    s_reuse_buffer_in_disconnected = false;
   }
 }
 
@@ -275,6 +371,16 @@ static void reset_at(const owlink_config_t *cfg, uint32_t clock)
   s_log[0] = '\0';
   s_event_count = 0;
   s_stop_in_cb = false;
+  s_unset_cb_in_disconnected = false;
+  s_report_in_link = false;
+  s_report_in_connected = false;
+  s_reports_recorded = 0;
+  s_set_network_in_leave = NULL;
+  s_set_network_in_join = NULL;
+  s_report_ok_in_link = false;
+  s_set_network_in_disconnected = NULL;
+  s_reuse_buffer_in_disconnected = false;
+  s_reuse_saw_copy = false;
   ASSERT_TRUE(owlink_init(&s_mgr, &port, cfg, "TestNet", "secret-pass"));
   owlink_set_event_cb(&s_mgr, on_event, NULL);
 }
@@ -282,6 +388,17 @@ static void reset_at(const owlink_config_t *cfg, uint32_t clock)
 static void reset(const owlink_config_t *cfg)
 {
   reset_at(cfg, 1000U);
+}
+
+/* A fresh manager with a list of networks (the fake state as reset() leaves it). */
+static void reset_networks(const owlink_config_t *cfg, const owlink_network_t *networks,
+                           uint8_t count)
+{
+  owlink_port_t port = fake_port();
+
+  reset(cfg);
+  ASSERT_TRUE(owlink_init_networks(&s_mgr, &port, cfg, networks, count));
+  owlink_set_event_cb(&s_mgr, on_event, NULL);
 }
 
 /* Run the manager for @p ms of fake time, polling whenever it is due. */
@@ -809,6 +926,23 @@ static void test_S18_poll_rate(void)
   ASSERT_EQ(s_calls_now, now_calls + 1);
   ASSERT_EQ(wait, 40); /* the remaining time */
 
+  /* owlink_wake(): the next poll runs at once (the link read), and only that one; the link
+   * DOWN is seen 5 ms after the last poll instead of at its due time. */
+  s_clock += 5U;
+  owlink_wake(&s_mgr);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  wait = owlink_poll(&s_mgr);
+  ASSERT_EQ(s_calls_link, link_calls + 1);
+  ASSERT_EQ(state(), OWLINK_STATE_BACKOFF);
+  ASSERT_EQ(wait, 50);
+  link_calls = s_calls_link;
+  s_clock += 1U;
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(s_calls_link, link_calls); /* the wake was taken */
+  owlink_wake(NULL);                   /* ignored */
+  reset(NULL);
+  connect_now();
+
   /* In BACKOFF with 30 ms left, the wait is 30. */
   set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
   advance(60U);
@@ -892,7 +1026,8 @@ static void test_S24_events(void)
 {
   static const char *const names[OWLINK_EVENT_COUNT] = {
       "STARTED", "JOINING",         "CONNECTED",     "LINK_INTERRUPTED",
-      "FAILED",  "RADIO_RESTARTED", "INTERFACE_OFF", "STOPPED", "DISCONNECTED"};
+      "FAILED",  "RADIO_RESTARTED", "INTERFACE_OFF", "STOPPED", "DISCONNECTED",
+      "NETWORK_CHANGED"};
   owlink_config_t cfg;
   int id;
 
@@ -933,6 +1068,11 @@ static void test_S24_events(void)
   advance(5000U);
   check_event(first_event(OWLINK_EVENT_INTERFACE_OFF), OWLINK_EVENT_INTERFACE_OFF,
               OWLINK_REASON_NONE, 0, 0U);
+
+  /* A change of networks while running. */
+  ASSERT_TRUE(owlink_set_network(&s_mgr, "NetB", NULL));
+  advance(60U);
+  check_event(last_event(), OWLINK_EVENT_NETWORK_CHANGED, OWLINK_REASON_NONE, 0, 0U);
 
   owlink_stop(&s_mgr);
   advance(60U);
@@ -1003,6 +1143,21 @@ static void test_S25_disconnected(void)
   ASSERT_EQ(disconnects, 5);
   ASSERT_EQ(status().counters.disconnects, 5);
   ASSERT_EQ(s_lock_errors, 0);
+
+  /* A callback that unsets itself during DISCONNECTED still gets the rest of that
+   * transition's events (FAILED), and nothing after. */
+  reset(NULL);
+  connect_now();
+  s_unset_cb_in_disconnected = true;
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(s_event_count, 5);
+  check_event(&s_events[3], OWLINK_EVENT_DISCONNECTED, OWLINK_REASON_LINK_LOST, 0, 0U);
+  check_event(&s_events[4], OWLINK_EVENT_FAILED, OWLINK_REASON_LINK_LOST, 0, 500U);
+  advance(2000U);
+  ASSERT_EQ(state(), OWLINK_STATE_JOINING);
+  ASSERT_EQ(s_event_count, 5);
+  ASSERT_EQ(s_lock_errors, 0);
 }
 
 static void test_S26_stop_starts_over(void)
@@ -1035,6 +1190,658 @@ static void test_S26_stop_starts_over(void)
   ASSERT_EQ(s_lock_errors, 0);
 }
 
+/* Report no traffic on the current connection, see FAILED NO_TRAFFIC with the first backoff,
+ * then run until CONNECTED again (the link stays UP: a join, or a radio restart and a join). */
+static void no_traffic_cycle(void)
+{
+  ASSERT_TRUE(owlink_report_no_traffic(&s_mgr, status().connection));
+  advance(60U);
+  check_event(last_event(), OWLINK_EVENT_FAILED, OWLINK_REASON_NO_TRAFFIC, 0, 500U);
+  advance(700U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+}
+
+static void test_S27_no_traffic_report(void)
+{
+  uint32_t conn;
+
+  /* A report for the current connection: leave(), DISCONNECTED then FAILED NO_TRAFFIC. */
+  reset(NULL);
+  connect_now();
+  conn = status().connection;
+  ASSERT_EQ(conn, 1);
+  ASSERT_EQ(first_event(OWLINK_EVENT_CONNECTED)->connection, conn);
+  ASSERT_TRUE(owlink_report_no_traffic(&s_mgr, conn));
+  advance(60U);
+  ASSERT_TRUE(strstr(s_log, "cb:CONNECTED;leave;cb:DISCONNECTED;cb:FAILED;") != NULL);
+  check_event(&s_events[3], OWLINK_EVENT_DISCONNECTED, OWLINK_REASON_NO_TRAFFIC, 0, 0U);
+  check_event(&s_events[4], OWLINK_EVENT_FAILED, OWLINK_REASON_NO_TRAFFIC, 0, 500U);
+  ASSERT_EQ(s_calls_leave, 1);
+  ASSERT_EQ(status().counters.disconnects, 1);
+  ASSERT_EQ(status().counters.failures, 1);
+  ASSERT_EQ(status().counters.failures_by_reason[OWLINK_REASON_NO_TRAFFIC], 1);
+  ASSERT_TRUE(strcmp(owlink_reason_name(OWLINK_REASON_NO_TRAFFIC), "NO_TRAFFIC") == 0);
+  ASSERT_TRUE(strcmp(owlink_reason_name(OWLINK_REASON_COUNT), "?") == 0);
+
+  /* The status shows 0 outside CONNECTED; the numbers keep counting across stop() and a
+   * change of networks, so an old number never comes back. */
+  reset(NULL);
+  join_now();
+  ASSERT_EQ(status().connection, 0);
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(status().connection, 1);
+  set_link(OWLINK_LINK_NO_IP, OWLINK_REASON_NONE, 2);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_RECOVERING);
+  ASSERT_EQ(status().connection, 0);
+  ASSERT_FALSE(owlink_report_no_traffic(&s_mgr, 1U));
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_BACKOFF);
+  ASSERT_EQ(status().connection, 0);
+  owlink_stop(&s_mgr);
+  advance(60U);
+  connect_now(); /* only entries to CONNECTED take a number: the 2nd */
+  ASSERT_EQ(status().connection, 2);
+  ASSERT_TRUE(owlink_set_network(&s_mgr, "NetB", NULL));
+  advance(60U);
+  advance(200U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(status().connection, 3);
+  ASSERT_FALSE(owlink_report_no_traffic(&s_mgr, 2U));
+
+  /* Not connected: false, whatever the number. */
+  reset(NULL);
+  join_now();
+  ASSERT_FALSE(owlink_report_no_traffic(&s_mgr, 0U));
+  ASSERT_FALSE(owlink_report_no_traffic(&s_mgr, 1U));
+  ASSERT_FALSE(owlink_report_traffic_ok(&s_mgr, 1U));
+  ASSERT_FALSE(owlink_report_no_traffic(NULL, 1U));
+
+  /* The JOINING -> CONNECTED race: a report made during the link read that ends JOINING
+   * comes before the commit and is false; one from the CONNECTED callback, with the new
+   * number, is recorded and carried out at the next due poll. */
+  reset(NULL);
+  join_now();
+  s_report_in_link = true;
+  s_report_in_connected = true;
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  advance(60U); /* one due poll: JOINING reads UP, CONNECTED */
+  s_report_in_link = false;
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(s_reports_recorded, 1);
+  advance(60U);
+  check_event(last_event(), OWLINK_EVENT_FAILED, OWLINK_REASON_NO_TRAFFIC, 0, 500U);
+  ASSERT_EQ(status().counters.failures, 1);
+
+  /* An old number after RECOVERING -> CONNECTED (the driver's own rejoin): false. */
+  reset(NULL);
+  connect_now();
+  conn = status().connection;
+  set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 1);
+  advance(60U);
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(status().connection, conn + 1U);
+  ASSERT_FALSE(owlink_report_no_traffic(&s_mgr, conn));
+  ASSERT_TRUE(owlink_report_no_traffic(&s_mgr, conn + 1U));
+
+  /* A report, and the link DOWN at the same poll: the driver's row wins (LINK_LOST). */
+  reset(NULL);
+  connect_now();
+  ASSERT_TRUE(owlink_report_no_traffic(&s_mgr, status().connection));
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  check_event(last_event(), OWLINK_EVENT_FAILED, OWLINK_REASON_LINK_LOST, 0, 500U);
+  ASSERT_EQ(status().counters.failures_by_reason[OWLINK_REASON_NO_TRAFFIC], 0);
+
+  /* A report then OK before the poll: the last one wins, no failure. */
+  reset(NULL);
+  connect_now();
+  conn = status().connection;
+  ASSERT_TRUE(owlink_report_no_traffic(&s_mgr, conn));
+  ASSERT_TRUE(owlink_report_traffic_ok(&s_mgr, conn));
+  advance(1000U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(status().counters.failures, 0);
+
+  /* The number wraps from 0xFFFFFFFF to 1, skipping 0. */
+  reset(NULL);
+  connect_now();
+  s_mgr.connection = UINT32_MAX;
+  set_link(OWLINK_LINK_NO_IP, OWLINK_REASON_NONE, 2);
+  advance(60U);
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(status().connection, 1);
+  ASSERT_EQ(last_event()->connection, 1);
+  ASSERT_EQ(s_lock_errors, 0);
+}
+
+static void test_S28_escalation_by_no_traffic(void)
+{
+  int i;
+
+  /* Each rejoin connects at once: every backoff is the first one, and the 5th NO_TRAFFIC's
+   * backoff ends in a radio restart (the reconnects in between don't reset the count). */
+  reset(NULL);
+  connect_now();
+  for (i = 0; i < 4; i++)
+  {
+    no_traffic_cycle();
+  }
+  ASSERT_EQ(s_calls_restart, 0);
+  ASSERT_EQ(s_mgr.restartable_failures, 4);
+  no_traffic_cycle();
+  ASSERT_EQ(s_calls_restart, 1);
+  ASSERT_TRUE(strstr(s_log, "restart;cb:RADIO_RESTARTED;") != NULL);
+
+  /* An OK after the 2nd reconnect resets the count: 5 more are needed. */
+  reset(NULL);
+  connect_now();
+  no_traffic_cycle();
+  no_traffic_cycle();
+  ASSERT_TRUE(owlink_report_traffic_ok(&s_mgr, status().connection));
+  advance(60U);
+  ASSERT_EQ(s_mgr.restartable_failures, 0);
+  ASSERT_FALSE(s_mgr.traffic_unproven);
+  for (i = 0; i < 4; i++)
+  {
+    no_traffic_cycle();
+  }
+  ASSERT_EQ(s_calls_restart, 0);
+  no_traffic_cycle();
+  ASSERT_EQ(s_calls_restart, 1);
+
+  /* An OK with nothing unproven changes nothing. */
+  reset(NULL);
+  connect_now();
+  ASSERT_TRUE(owlink_report_traffic_ok(&s_mgr, status().connection));
+  advance(1000U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(s_event_count, 3);
+  ASSERT_EQ(s_mgr.restartable_failures, 0);
+
+  /* An OK, then IP_LOST at the same poll: the OK is applied before the link is read. */
+  reset(NULL);
+  connect_now();
+  no_traffic_cycle();
+  ASSERT_EQ(s_mgr.restartable_failures, 1);
+  ASSERT_TRUE(owlink_report_traffic_ok(&s_mgr, status().connection));
+  set_link(OWLINK_LINK_NO_IP, OWLINK_REASON_NONE, 2);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_RECOVERING);
+  ASSERT_EQ(s_mgr.restartable_failures, 0);
+  ASSERT_FALSE(s_mgr.traffic_unproven);
+
+  /* An OK made during the very read that reports NO_IP: recorded, and applied at that poll. */
+  reset(NULL);
+  connect_now();
+  no_traffic_cycle();
+  s_report_ok_in_link = true;
+  set_link(OWLINK_LINK_NO_IP, OWLINK_REASON_NONE, 2);
+  advance(60U);
+  ASSERT_EQ(s_reports_recorded, 1);
+  ASSERT_EQ(state(), OWLINK_STATE_RECOVERING);
+  ASSERT_EQ(s_mgr.restartable_failures, 0);
+  ASSERT_FALSE(s_mgr.traffic_unproven);
+
+  /* RECOVERING -> CONNECTED keeps traffic_unproven and the count. */
+  reset(NULL);
+  connect_now();
+  no_traffic_cycle();
+  set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 1);
+  advance(60U);
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(s_mgr.restartable_failures, 1);
+  ASSERT_TRUE(s_mgr.traffic_unproven);
+  ASSERT_EQ(s_lock_errors, 0);
+}
+
+/* Three networks (test credentials only); NetC is open. */
+static const owlink_network_t s_three[3] = {
+    {"NetA", "pass-a"}, {"NetB", "pass-b"}, {"NetC", NULL}};
+
+static bool ssid_is(const char *ssid, const char *want)
+{
+  return strcmp(ssid, want) == 0;
+}
+
+/* Three networks: NetA's join fails, NetB connects (the link UP). */
+static void connect_to_netb(void)
+{
+  reset_networks(NULL, s_three, 3U);
+  join_now();
+  set_link(OWLINK_LINK_FAILED, OWLINK_REASON_AUTH_FAILED, 202);
+  advance(60U);
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  advance(700U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_TRUE(ssid_is(status().ssid, "NetB"));
+  ASSERT_TRUE(ssid_is(last_event()->ssid, "NetB"));
+}
+
+static void test_S29_several_networks(void)
+{
+  static const char *const order[4] = {"NetA", "NetB", "NetC", "NetA"};
+  static const owlink_network_t two[2] = {{"NetA", "pass-a"}, {"NetB", "pass-b"}};
+  owlink_config_t cfg;
+  int i;
+  int joins;
+
+  /* Join failures move round robin, A, B, C, A, each join with its own pair; FAILED names
+   * the network that failed, and the status the one tried next. */
+  reset_networks(NULL, s_three, 3U);
+  ASSERT_TRUE(ssid_is(status().ssid, "NetA"));
+  ASSERT_EQ(status().network, 0);
+  ASSERT_EQ(status().network_count, 3);
+  ASSERT_TRUE(ssid_is(status().failure_ssid, ""));
+  join_now();
+  ASSERT_TRUE(ssid_is(first_event(OWLINK_EVENT_STARTED)->ssid, "NetA"));
+  ASSERT_TRUE(ssid_is(first_event(OWLINK_EVENT_JOINING)->ssid, "NetA"));
+  for (i = 0; i < 3; i++)
+  {
+    set_link(OWLINK_LINK_FAILED, OWLINK_REASON_AUTH_FAILED, 202);
+    advance(60U);
+    ASSERT_EQ(last_event()->id, OWLINK_EVENT_FAILED);
+    ASSERT_TRUE(ssid_is(last_event()->ssid, order[i]));
+    ASSERT_TRUE(ssid_is(status().failure_ssid, order[i]));
+    ASSERT_TRUE(ssid_is(status().ssid, order[i + 1]));
+    ASSERT_EQ(status().network, (i + 1) % 3);
+    set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+    advance(2100U);
+    ASSERT_TRUE(ssid_is(last_event()->ssid, order[i + 1]));
+  }
+  ASSERT_EQ(s_calls_join, 4);
+  check_join(0, "NetA", "pass-a");
+  check_join(1, "NetB", "pass-b");
+  check_join(2, "NetC", NULL);
+  check_join(3, "NetA", "pass-a");
+
+  /* Connected to NetB: a drop retries NetB first. */
+  connect_to_netb();
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  check_event(last_event(), OWLINK_EVENT_FAILED, OWLINK_REASON_LINK_LOST, 0, 500U);
+  ASSERT_TRUE(ssid_is(last_event()->ssid, "NetB"));
+  ASSERT_TRUE(ssid_is(s_events[s_event_count - 2].ssid, "NetB")); /* the DISCONNECTED */
+  advance(600U);
+  check_join(s_calls_join - 1, "NetB", "pass-b");
+
+  /* Connected to NetB: a RECOVERY_TIMEOUT retries NetB first. */
+  connect_to_netb();
+  set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 1);
+  advance(20100U);
+  ASSERT_EQ(status().counters.failures_by_reason[OWLINK_REASON_RECOVERY_TIMEOUT], 1);
+  advance(600U);
+  check_join(s_calls_join - 1, "NetB", "pass-b");
+
+  /* Connected to NetB: NO_TRAFFIC moves on to NetC. */
+  connect_to_netb();
+  ASSERT_TRUE(owlink_report_no_traffic(&s_mgr, status().connection));
+  advance(60U);
+  check_event(last_event(), OWLINK_EVENT_FAILED, OWLINK_REASON_NO_TRAFFIC, 0, 500U);
+  ASSERT_TRUE(ssid_is(last_event()->ssid, "NetB"));
+  advance(600U);
+  check_join(s_calls_join - 1, "NetC", NULL);
+
+  /* stop() names the network it left; start() begins again with NetA. */
+  owlink_stop(&s_mgr);
+  advance(60U);
+  ASSERT_EQ(last_event()->id, OWLINK_EVENT_STOPPED);
+  ASSERT_TRUE(ssid_is(last_event()->ssid, "NetC"));
+  ASSERT_TRUE(ssid_is(status().ssid, "NetA"));
+  joins = s_calls_join;
+  owlink_start(&s_mgr);
+  advance(100U);
+  ASSERT_EQ(s_calls_join, joins + 1);
+  check_join(joins, "NetA", "pass-a");
+
+  /* The escalation counts across networks: 5 JOIN_TIMEOUTs on A, B, C, A, B, then the
+   * restart. */
+  owlink_config_defaults(&cfg);
+  cfg.join_timeout_ms = 1000U;
+  reset_networks(&cfg, s_three, 3U);
+  join_now();
+  set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 1);
+  run_failures(5U);
+  ASSERT_EQ(s_calls_restart, 0);
+  run_restarts(1);
+  ASSERT_EQ(s_calls_restart, 1);
+  check_join(0, "NetA", "pass-a");
+  check_join(1, "NetB", "pass-b");
+  check_join(2, "NetC", NULL);
+  check_join(3, "NetA", "pass-a");
+  check_join(4, "NetB", "pass-b");
+
+  /* A network that always connects but never carries traffic doesn't hold the manager:
+   * NetA connects at once, NO_TRAFFIC, and the next join is NetB. */
+  reset_networks(NULL, two, 2U);
+  connect_now();
+  ASSERT_TRUE(ssid_is(status().ssid, "NetA"));
+  no_traffic_cycle();
+  ASSERT_TRUE(ssid_is(status().ssid, "NetB"));
+  check_join(s_calls_join - 1, "NetB", "pass-b");
+  ASSERT_EQ(s_lock_errors, 0);
+}
+
+/* How many events @p id came. */
+static int count_events(owlink_event_id_t id)
+{
+  int n = 0;
+  int i;
+
+  for (i = 0; i < s_event_count; i++)
+  {
+    if (s_events[i].id == id)
+    {
+      n++;
+    }
+  }
+  return n;
+}
+
+static void test_S30_network_change(void)
+{
+  static const owlink_network_t two[2] = {{"NetA", "pass-a"}, {"NetB", "pass-b"}};
+  owlink_port_t port = fake_port();
+  int joins;
+  int n;
+
+  /* Connected to TestNet, then set_network(NetB): DISCONNECTED (NONE, TestNet),
+   * NETWORK_CHANGED (NetB), one leave(), a join with NetB's pair; the counters kept. */
+  reset(NULL);
+  connect_now();
+  ASSERT_TRUE(owlink_set_network(&s_mgr, "NetB", "pass-b"));
+  ASSERT_TRUE(status().network_change_pending);
+  ASSERT_TRUE(ssid_is(status().ssid, "TestNet")); /* not yet carried out */
+  advance(60U);
+  ASSERT_TRUE(strstr(s_log, "cb:CONNECTED;leave;cb:DISCONNECTED;cb:NETWORK_CHANGED;") != NULL);
+  check_event(&s_events[3], OWLINK_EVENT_DISCONNECTED, OWLINK_REASON_NONE, 0, 0U);
+  ASSERT_TRUE(ssid_is(s_events[3].ssid, "TestNet"));
+  check_event(&s_events[4], OWLINK_EVENT_NETWORK_CHANGED, OWLINK_REASON_NONE, 0, 0U);
+  ASSERT_TRUE(ssid_is(s_events[4].ssid, "NetB"));
+  ASSERT_EQ(state(), OWLINK_STATE_STARTING);
+  ASSERT_EQ(s_calls_leave, 1);
+  ASSERT_FALSE(status().network_change_pending);
+  ASSERT_TRUE(ssid_is(status().ssid, "NetB"));
+  advance(200U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  check_join(s_calls_join - 1, "NetB", "pass-b");
+  ASSERT_EQ(status().counters.disconnects, 1);
+  ASSERT_EQ(status().counters.join_attempts, 2);
+  ASSERT_EQ(status().counters.join_successes, 2);
+
+  /* In IDLE without a start: changed at the next due poll, with no event. */
+  reset(NULL);
+  ASSERT_TRUE(owlink_set_network(&s_mgr, "NetB", "pass-b"));
+  advance(60U);
+  ASSERT_EQ(s_event_count, 0);
+  ASSERT_FALSE(status().network_change_pending);
+  ASSERT_TRUE(ssid_is(status().ssid, "NetB"));
+  join_now();
+  check_join(0, "NetB", "pass-b");
+
+  /* start() and a change, both in IDLE: STARTED and JOINING name NetB. */
+  reset(NULL);
+  ASSERT_TRUE(owlink_set_network(&s_mgr, "NetB", "pass-b"));
+  join_now();
+  ASSERT_TRUE(ssid_is(first_event(OWLINK_EVENT_STARTED)->ssid, "NetB"));
+  ASSERT_TRUE(ssid_is(first_event(OWLINK_EVENT_JOINING)->ssid, "NetB"));
+  ASSERT_EQ(count_events(OWLINK_EVENT_NETWORK_CHANGED), 0);
+  check_join(0, "NetB", "pass-b");
+
+  /* stop() and a change: STOPPED names TestNet, and the next start joins NetB. */
+  reset(NULL);
+  connect_now();
+  owlink_stop(&s_mgr);
+  ASSERT_TRUE(owlink_set_network(&s_mgr, "NetB", "pass-b"));
+  advance(60U);
+  ASSERT_EQ(last_event()->id, OWLINK_EVENT_STOPPED);
+  ASSERT_TRUE(ssid_is(last_event()->ssid, "TestNet"));
+  ASSERT_EQ(count_events(OWLINK_EVENT_NETWORK_CHANGED), 0);
+  ASSERT_TRUE(ssid_is(status().ssid, "NetB"));
+  joins = s_calls_join;
+  join_now();
+  check_join(joins, "NetB", "pass-b");
+
+  /* NetB then NetC before the poll: the last request wins. */
+  reset(NULL);
+  connect_now();
+  ASSERT_TRUE(owlink_set_network(&s_mgr, "NetB", "pass-b"));
+  ASSERT_TRUE(owlink_set_network(&s_mgr, "NetC", NULL));
+  advance(60U);
+  ASSERT_TRUE(ssid_is(last_event()->ssid, "NetC"));
+  advance(100U);
+  check_join(s_calls_join - 1, "NetC", NULL);
+
+  /* NetC requested from inside this poll's leave(): carried out now. */
+  reset(NULL);
+  connect_now();
+  ASSERT_TRUE(owlink_set_network(&s_mgr, "NetB", "pass-b"));
+  s_set_network_in_leave = "NetC";
+  advance(60U);
+  ASSERT_TRUE(ssid_is(last_event()->ssid, "NetC"));
+  ASSERT_FALSE(status().network_change_pending);
+  ASSERT_EQ(count_events(OWLINK_EVENT_NETWORK_CHANGED), 1);
+
+  /* NetB requested from inside join() (an ordinary port call, in the STARTING step): it
+   * doesn't touch that transition, and waits for the next due poll. */
+  reset(NULL);
+  s_set_network_in_join = "NetB";
+  join_now();
+  ASSERT_TRUE(strstr(s_log, "join;cb:JOINING;leave;cb:NETWORK_CHANGED;") != NULL);
+  ASSERT_TRUE(ssid_is(first_event(OWLINK_EVENT_JOINING)->ssid, "TestNet"));
+  check_join(0, "TestNet", "secret-pass");
+  ASSERT_EQ(count_events(OWLINK_EVENT_NETWORK_CHANGED), 1); /* at the next due poll */
+  ASSERT_TRUE(ssid_is(last_event()->ssid, "NetB"));
+
+  /* The same SSID with a new password: a change like any other; the join gets the new pair. */
+  reset(NULL);
+  connect_now();
+  ASSERT_TRUE(owlink_set_network(&s_mgr, "TestNet", "new-pass"));
+  advance(60U);
+  ASSERT_EQ(last_event()->id, OWLINK_EVENT_NETWORK_CHANGED);
+  advance(200U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  check_join(s_calls_join - 1, "TestNet", "new-pass");
+
+  /* NetD requested from the DISCONNECTED callback: after the commit, so a second
+   * NETWORK_CHANGED at the next due poll. */
+  reset(NULL);
+  connect_now();
+  ASSERT_TRUE(owlink_set_network(&s_mgr, "NetB", "pass-b"));
+  s_set_network_in_disconnected = "NetD";
+  advance(60U);
+  ASSERT_TRUE(ssid_is(last_event()->ssid, "NetB"));
+  ASSERT_TRUE(status().network_change_pending);
+  advance(60U);
+  ASSERT_EQ(count_events(OWLINK_EVENT_NETWORK_CHANGED), 2);
+  ASSERT_TRUE(ssid_is(last_event()->ssid, "NetD"));
+  ASSERT_EQ(status().counters.disconnects, 1);
+
+  /* An invalid request after a valid one: false, and the valid one is carried out. */
+  reset(NULL);
+  connect_now();
+  ASSERT_TRUE(owlink_set_network(&s_mgr, "NetB", "pass-b"));
+  ASSERT_FALSE(owlink_set_network(&s_mgr, "", NULL));
+  ASSERT_FALSE(owlink_set_network(&s_mgr, "0123456789abcdef0123456789abcdefX", NULL));
+  ASSERT_FALSE(owlink_set_networks(&s_mgr, NULL, 1U));
+  ASSERT_FALSE(owlink_set_networks(&s_mgr, two, 0U));
+  ASSERT_FALSE(owlink_set_networks(&s_mgr, two, 258U));
+  ASSERT_FALSE(owlink_set_network(NULL, "NetB", NULL));
+  advance(60U);
+  ASSERT_TRUE(ssid_is(last_event()->ssid, "NetB"));
+
+  /* One network to a list, and a list to one network. */
+  reset(NULL);
+  connect_now();
+  ASSERT_TRUE(owlink_set_networks(&s_mgr, s_three, 3U));
+  advance(60U);
+  ASSERT_TRUE(ssid_is(last_event()->ssid, "NetA"));
+  ASSERT_EQ(status().network_count, 3);
+  ASSERT_TRUE(owlink_set_network(&s_mgr, "Solo", NULL));
+  advance(60U);
+  ASSERT_TRUE(ssid_is(last_event()->ssid, "Solo"));
+  ASSERT_EQ(status().network_count, 1);
+  advance(100U);
+  check_join(s_calls_join - 1, "Solo", NULL);
+
+  /* A change in BACKOFF with a radio restart due: no restart (the escalation starts over). */
+  {
+    owlink_config_t cfg;
+
+    owlink_config_defaults(&cfg);
+    cfg.join_timeout_ms = 1000U;
+    reset(&cfg);
+    join_now();
+    set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 1);
+    run_failures(5U);
+    ASSERT_EQ(state(), OWLINK_STATE_BACKOFF);
+    ASSERT_TRUE(owlink_set_network(&s_mgr, "NetB", "pass-b"));
+    advance(60U);
+    ASSERT_EQ(last_event()->id, OWLINK_EVENT_NETWORK_CHANGED);
+    ASSERT_EQ(s_mgr.restartable_failures, 0);
+    /* The count starts over: no restart through 5 new failures, one after the 5th
+     * backoff. */
+    run_failures(5U);
+    ASSERT_EQ(s_calls_restart, 0);
+    run_restarts(1);
+    ASSERT_EQ(s_calls_restart, 1);
+  }
+
+  /* The old string reused as soon as the status allows it (in the DISCONNECTED callback):
+   * the event still names it, from the manager's copy. */
+  reset(NULL);
+  (void)snprintf(s_reuse_buf, sizeof(s_reuse_buf), "%s", "BufNetA");
+  ASSERT_TRUE(owlink_init(&s_mgr, &port, NULL, s_reuse_buf, NULL));
+  owlink_set_event_cb(&s_mgr, on_event, NULL);
+  connect_now();
+  ASSERT_TRUE(owlink_set_network(&s_mgr, "NetB", "pass-b"));
+  s_reuse_buffer_in_disconnected = true;
+  advance(60U);
+  ASSERT_TRUE(s_reuse_saw_copy);
+  n = s_event_count;
+  ASSERT_TRUE(ssid_is(s_events[n - 2].ssid, "BufNetA"));
+  ASSERT_TRUE(ssid_is(status().ssid, "NetB"));
+  ASSERT_EQ(s_lock_errors, 0);
+}
+
+/* Poll whenever due for @p ms of fake time while the port reads LEAVING: no join, and every
+ * poll returns a wait above 0 (no spin). */
+static void hold_while_leaving(uint32_t ms)
+{
+  uint32_t left = ms;
+  uint32_t wait;
+  int joins = s_calls_join;
+
+  while (left > 0U)
+  {
+    wait = owlink_poll(&s_mgr);
+    ASSERT_TRUE(wait > 0U);
+    ASSERT_TRUE(wait <= s_mgr.cfg.poll_period_ms);
+    if (wait > left)
+    {
+      wait = left;
+    }
+    s_clock += wait;
+    left -= wait;
+  }
+  ASSERT_EQ(s_calls_join, joins);
+}
+
+static void test_S31_join_waits_for_leaving(void)
+{
+  owlink_config_t cfg;
+  int joins;
+
+  /* A change of networks while connected: leave(), NETWORK_CHANGED, STARTING. The port
+   * reads LEAVING (its disassociation not handled yet): no join for 250 ms, then DOWN, and
+   * the join comes at the next due poll. */
+  reset(NULL);
+  connect_now();
+  ASSERT_TRUE(owlink_set_network(&s_mgr, "NetB", NULL));
+  set_link(OWLINK_LINK_LEAVING, OWLINK_REASON_NONE, 3);
+  advance(60U);
+  ASSERT_EQ(last_event()->id, OWLINK_EVENT_NETWORK_CHANGED);
+  joins = s_calls_join;
+  hold_while_leaving(250U);
+  ASSERT_EQ(state(), OWLINK_STATE_STARTING);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(50U);
+  ASSERT_EQ(s_calls_join, joins + 1);
+  ASSERT_EQ(state(), OWLINK_STATE_JOINING);
+
+  /* LEAVING that never ends: the join comes once leave_timeout_ms (300) has passed in
+   * STARTING, not before. */
+  reset(NULL);
+  connect_now();
+  ASSERT_TRUE(owlink_set_network(&s_mgr, "NetB", NULL));
+  set_link(OWLINK_LINK_LEAVING, OWLINK_REASON_NONE, 3);
+  advance(60U);
+  joins = s_calls_join;
+  hold_while_leaving(290U);
+  advance(60U);
+  ASSERT_EQ(s_calls_join, joins + 1);
+  ASSERT_EQ(state(), OWLINK_STATE_JOINING);
+
+  /* BACKOFF with no delay (jitter 100 %, rand32() 0) after a failure that left the
+   * association: the join waits for LEAVING too, polling at a wait above 0. */
+  owlink_config_defaults(&cfg);
+  cfg.jitter_pct = 100U;
+  reset(&cfg);
+  connect_now();
+  set_link(OWLINK_LINK_FAILED, OWLINK_REASON_AUTH_FAILED, 202);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_BACKOFF);
+  check_event(last_event(), OWLINK_EVENT_FAILED, OWLINK_REASON_AUTH_FAILED, 202, 0U);
+  set_link(OWLINK_LINK_LEAVING, OWLINK_REASON_NONE, 3);
+  hold_while_leaving(200U);
+  ASSERT_EQ(state(), OWLINK_STATE_BACKOFF);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(50U);
+  ASSERT_EQ(state(), OWLINK_STATE_JOINING);
+
+  /* leave_timeout_ms 0: no wait at all. */
+  owlink_config_defaults(&cfg);
+  cfg.leave_timeout_ms = 0U;
+  reset(&cfg);
+  connect_now();
+  ASSERT_TRUE(owlink_set_network(&s_mgr, "NetB", NULL));
+  set_link(OWLINK_LINK_LEAVING, OWLINK_REASON_NONE, 3);
+  advance(60U);
+  joins = s_calls_join;
+  advance(60U);
+  ASSERT_EQ(s_calls_join, joins + 1);
+
+  /* LEAVING where no join is due is DOWN: JOINING keeps joining, CONNECTED and RECOVERING
+   * lose the link. */
+  reset(NULL);
+  join_now();
+  set_link(OWLINK_LINK_LEAVING, OWLINK_REASON_NONE, 3);
+  advance(1000U);
+  ASSERT_EQ(state(), OWLINK_STATE_JOINING);
+  ASSERT_EQ(status().counters.failures, 0);
+  reset(NULL);
+  connect_now();
+  set_link(OWLINK_LINK_LEAVING, OWLINK_REASON_NONE, 3);
+  advance(60U);
+  check_event(last_event(), OWLINK_EVENT_FAILED, OWLINK_REASON_LINK_LOST, 3, 500U);
+  reset(NULL);
+  connect_now();
+  set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 1);
+  advance(60U);
+  set_link(OWLINK_LINK_LEAVING, OWLINK_REASON_NONE, 3);
+  advance(60U);
+  check_event(last_event(), OWLINK_EVENT_FAILED, OWLINK_REASON_LINK_LOST, 3, 500U);
+  ASSERT_EQ(s_lock_errors, 0);
+}
+
 static bool init_with(const owlink_config_t *cfg)
 {
   owlink_port_t port = fake_port();
@@ -1059,6 +1866,7 @@ static void test_S20_init_and_config(void)
   ASSERT_EQ(cfg.backoff_max_ms, 30000);
   ASSERT_EQ(cfg.jitter_pct, 50);
   ASSERT_EQ(cfg.restart_after_failures, 5);
+  ASSERT_EQ(cfg.leave_timeout_ms, 300);
 
   ASSERT_TRUE(owlink_init(&m, &port, NULL, "TestNet", NULL));
   ASSERT_EQ(m.cfg.poll_period_ms, cfg.poll_period_ms);
@@ -1069,6 +1877,7 @@ static void test_S20_init_and_config(void)
   ASSERT_EQ(m.cfg.backoff_max_ms, cfg.backoff_max_ms);
   ASSERT_EQ(m.cfg.jitter_pct, cfg.jitter_pct);
   ASSERT_EQ(m.cfg.restart_after_failures, cfg.restart_after_failures);
+  ASSERT_EQ(m.cfg.leave_timeout_ms, cfg.leave_timeout_ms);
   ASSERT_TRUE(init_with(&cfg));
 
   bad = cfg;
@@ -1095,6 +1904,9 @@ static void test_S20_init_and_config(void)
   bad = cfg;
   bad.restart_after_failures = 0U;
   ASSERT_TRUE(init_with(&bad));
+  bad = cfg;
+  bad.leave_timeout_ms = 0U; /* no wait */
+  ASSERT_TRUE(init_with(&bad));
 
   ASSERT_FALSE(owlink_init(&m, NULL, NULL, "TestNet", NULL));
   ASSERT_FALSE(owlink_init(&m, &port, NULL, NULL, NULL));
@@ -1111,6 +1923,42 @@ static void test_S20_init_and_config(void)
   port = fake_port();
   port.info = NULL;
   ASSERT_FALSE(owlink_init(&m, &port, NULL, "TestNet", NULL));
+
+  /* Credentials: an SSID of 1 to 32 bytes, a password of at most 64 (or none). */
+  port = fake_port();
+  ASSERT_FALSE(owlink_init(&m, &port, NULL, "", NULL));
+  ASSERT_TRUE(owlink_init(&m, &port, NULL, "S", NULL));
+  ASSERT_TRUE(owlink_init(&m, &port, NULL, "0123456789abcdef0123456789abcdef", NULL));
+  ASSERT_FALSE(owlink_init(&m, &port, NULL, "0123456789abcdef0123456789abcdefX", NULL));
+  ASSERT_TRUE(owlink_init(&m, &port, NULL, "TestNet",
+                          "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+  ASSERT_FALSE(owlink_init(&m, &port, NULL, "TestNet",
+                           "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefX"));
+  ASSERT_TRUE(owlink_init(&m, &port, NULL, "TestNet", ""));
+
+  /* owlink_init_networks(): a list of 1 to 255 valid networks. */
+  {
+    static const owlink_network_t null_ssid[2] = {{"NetA", NULL}, {NULL, NULL}};
+    static const owlink_network_t long_ssid[1] = {{"0123456789abcdef0123456789abcdefX", NULL}};
+    static const owlink_network_t long_password[1] = {
+        {"NetA", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefX"}};
+
+    ASSERT_TRUE(owlink_init_networks(&m, &port, NULL, s_three, 3U));
+    ASSERT_EQ(m.network_count, 3);
+    ASSERT_TRUE(owlink_init_networks(&m, &port, NULL, s_three, 1U));
+    ASSERT_FALSE(owlink_init_networks(&m, &port, NULL, NULL, 1U));
+    ASSERT_FALSE(owlink_init_networks(&m, &port, NULL, s_three, 0U));
+    ASSERT_FALSE(owlink_init_networks(&m, &port, NULL, s_three, 256U)); /* not 256 % 256 */
+    ASSERT_FALSE(owlink_init_networks(&m, &port, NULL, s_three, 257U)); /* not 1 */
+    ASSERT_FALSE(owlink_init_networks(&m, &port, NULL, null_ssid, 2U));
+    ASSERT_FALSE(owlink_init_networks(&m, &port, NULL, long_ssid, 1U));
+    ASSERT_FALSE(owlink_init_networks(&m, &port, NULL, long_password, 1U));
+    ASSERT_FALSE(owlink_init_networks(NULL, &port, NULL, s_three, 3U));
+    ASSERT_FALSE(owlink_init_networks(&m, NULL, NULL, s_three, 3U));
+    bad = cfg;
+    bad.poll_period_ms = 0U;
+    ASSERT_FALSE(owlink_init_networks(&m, &port, &bad, s_three, 3U));
+  }
 }
 
 static void test_S21_lock_and_callback_order(void)
@@ -1177,6 +2025,9 @@ static owlink_link_status_t esp_read(const owlink_esp_record_t *rec, bool addres
   return out;
 }
 
+/* An ESP-IDF event's SSID: the bytes and the length, as wifi_event_sta_*_t carries them. */
+#define ESP_SSID(s) ((const uint8_t *)(s)), (sizeof(s) - 1U)
+
 static void test_M02_esp_record(void)
 {
   owlink_esp_record_t rec;
@@ -1185,20 +2036,25 @@ static void test_M02_esp_record(void)
   ASSERT_EQ(esp_read(&rec, false).link, OWLINK_LINK_OFF);
   owlink_esp_on_start(&rec);
   ASSERT_EQ(esp_read(&rec, false).link, OWLINK_LINK_DOWN);
-  owlink_esp_on_connected(&rec);
+  owlink_esp_on_join(&rec, "NetA");
+  ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_DOWN);
+  owlink_esp_on_connected(&rec, ESP_SSID("NetA"));
   ASSERT_EQ(esp_read(&rec, false).link, OWLINK_LINK_NO_IP);
   ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_UP);
-  owlink_esp_on_disconnected(&rec, 200U);
+  owlink_esp_on_disconnected(&rec, ESP_SSID("NetA"), 200U);
   ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_FAILED);
   ASSERT_EQ(esp_read(&rec, true).reason, OWLINK_REASON_LINK_LOST);
-  owlink_esp_on_disconnected(&rec, 8U);
+  owlink_esp_on_disconnected(&rec, ESP_SSID("NetA"), 8U);
   ASSERT_EQ(esp_read(&rec, true).reason, OWLINK_REASON_LINK_LOST);
-  owlink_esp_clear_failure(&rec);
+  owlink_esp_on_leave(&rec);
   ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_DOWN);
+  owlink_esp_on_join(&rec, "NetA");
+  owlink_esp_on_connected(&rec, ESP_SSID("NetA"));
+  ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_UP);
   owlink_esp_mark_off(&rec);
   ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_OFF);
-  owlink_esp_on_disconnected(&rec, 202U);
-  owlink_esp_on_connected(&rec);
+  owlink_esp_on_disconnected(&rec, ESP_SSID("NetA"), 202U);
+  owlink_esp_on_connected(&rec, ESP_SSID("NetA"));
   ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_OFF);
   owlink_esp_on_start(&rec);
   ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_DOWN);
@@ -1210,23 +2066,210 @@ static void test_M03_arduino_esp32_one_time_retry(void)
 {
   owlink_esp_record_t rec;
 
+  /* The core's own retry after the first failure: its 8 never replaces the kept failure;
+   * our leave() forgets the retry's association and our join() waits for its own
+   * CONNECTED. */
   owlink_esp_record_init(&rec);
   owlink_esp_on_start(&rec);
-  owlink_esp_on_disconnected(&rec, 202U);
-  owlink_esp_on_disconnected(&rec, 8U); /* the core's own disconnect() */
-  owlink_esp_on_connected(&rec);       /* and its own connect() */
+  owlink_esp_on_join(&rec, "NetA");
+  owlink_esp_on_disconnected(&rec, ESP_SSID("NetA"), 202U);
+  owlink_esp_on_disconnected(&rec, ESP_SSID("NetA"), 8U); /* the core's own disconnect() */
+  owlink_esp_on_connected(&rec, ESP_SSID("NetA"));       /* and its own connect() */
   ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_FAILED);
   ASSERT_EQ(esp_read(&rec, true).reason, OWLINK_REASON_AUTH_FAILED);
-  owlink_esp_clear_failure(&rec); /* our join() */
+  owlink_esp_on_leave(&rec); /* our leave() of the retry's association */
+  ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_LEAVING);
+  owlink_esp_on_join(&rec, "NetA"); /* our join() */
+  ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_DOWN);
+  owlink_esp_on_connected(&rec, ESP_SSID("NetA"));
   ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_UP);
+}
+
+static void test_M07_esp_events_of_another_network(void)
+{
+  owlink_esp_record_t rec;
+
+  /* Joined NetB after NetA: NetA's late events change nothing; an event without an SSID is
+   * taken; NetB's CONNECTED counts. */
+  owlink_esp_record_init(&rec);
+  owlink_esp_on_start(&rec);
+  owlink_esp_on_join(&rec, "NetA");
+  owlink_esp_on_connected(&rec, ESP_SSID("NetA"));
+  ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_UP);
+  owlink_esp_on_leave(&rec);
+  owlink_esp_on_connected(&rec, ESP_SSID("NetA")); /* after leave(): no join, ignored */
+  ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_LEAVING);
+  owlink_esp_on_join(&rec, "NetB"); /* ends the pending leave */
+  ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_DOWN);
+  owlink_esp_on_connected(&rec, ESP_SSID("NetA"));
+  ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_DOWN);
+  owlink_esp_on_disconnected(&rec, ESP_SSID("NetA"), 202U);
+  ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_DOWN);
+  owlink_esp_on_disconnected(&rec, ESP_SSID("NetBB"), 201U); /* a longer SSID */
+  owlink_esp_on_disconnected(&rec, ESP_SSID("Net"), 201U);   /* a shorter one */
+  ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_DOWN);
+  owlink_esp_on_disconnected(&rec, NULL, 0U, 201U);
+  ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_FAILED);
+  ASSERT_EQ(esp_read(&rec, true).reason, OWLINK_REASON_AP_NOT_FOUND);
+  /* No usable SSID: NULL with a length, or longer than an SSID can be: taken too. */
+  owlink_esp_on_join(&rec, "NetB");
+  owlink_esp_on_disconnected(&rec, NULL, 4U, 202U);
+  ASSERT_EQ(esp_read(&rec, true).reason, OWLINK_REASON_AUTH_FAILED);
+  owlink_esp_on_join(&rec, "NetB");
+  owlink_esp_on_disconnected(&rec, ESP_SSID("0123456789abcdef0123456789abcdefX"), 203U);
+  ASSERT_EQ(esp_read(&rec, true).reason, OWLINK_REASON_ASSOC_FAILED);
+  owlink_esp_on_join(&rec, "NetB");
+  owlink_esp_on_connected(&rec, ESP_SSID("NetB"));
+  ASSERT_EQ(esp_read(&rec, false).link, OWLINK_LINK_NO_IP);
+  ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_UP);
+  /* A 32-byte SSID is kept whole. */
+  owlink_esp_on_join(&rec, "0123456789abcdef0123456789abcdef");
+  owlink_esp_on_connected(&rec, ESP_SSID("0123456789abcdef0123456789abcdef"));
+  ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_UP);
+}
+
+static void test_M09_esp_leave_pending(void)
+{
+  owlink_esp_record_t rec;
+
+  /* A leave() of an association is pending, and the link reads LEAVING, until any
+   * DISCONNECTED comes (also one naming another SSID, or none) or the next join supersedes
+   * it; one that wasn't associated, OFF or STOP leaves nothing pending. */
+  owlink_esp_record_init(&rec);
+  owlink_esp_on_start(&rec);
+  ASSERT_FALSE(owlink_esp_leave_pending(&rec));
+  owlink_esp_on_join(&rec, "NetA");
+  owlink_esp_on_leave(&rec); /* joining, not associated: no DISCONNECTED owed */
+  ASSERT_FALSE(owlink_esp_leave_pending(&rec));
+  owlink_esp_on_join(&rec, "NetA");
+  owlink_esp_on_connected(&rec, ESP_SSID("NetA"));
+  owlink_esp_on_leave(&rec);
+  ASSERT_TRUE(owlink_esp_leave_pending(&rec));
+  ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_LEAVING);
+  ASSERT_EQ(esp_read(&rec, false).link, OWLINK_LINK_LEAVING);
+  owlink_esp_on_disconnected(&rec, ESP_SSID("NetA"), 8U); /* its DISCONNECTED: done */
+  ASSERT_FALSE(owlink_esp_leave_pending(&rec));
+  ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_DOWN);
+  owlink_esp_on_join(&rec, "NetA");
+  owlink_esp_on_connected(&rec, ESP_SSID("NetA"));
+  owlink_esp_on_leave(&rec);
+  owlink_esp_on_disconnected(&rec, NULL, 0U, 8U); /* any DISCONNECTED ends it */
+  ASSERT_FALSE(owlink_esp_leave_pending(&rec));
+  owlink_esp_on_join(&rec, "NetA");
+  owlink_esp_on_connected(&rec, ESP_SSID("NetA"));
+  owlink_esp_on_leave(&rec);
+  ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_LEAVING);
+  owlink_esp_on_join(&rec, "NetB"); /* the manager's wait ran out: the join supersedes it */
+  ASSERT_FALSE(owlink_esp_leave_pending(&rec));
+  ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_DOWN);
+  owlink_esp_on_disconnected(&rec, ESP_SSID("NetA"), 8U); /* NetA's late one: ignored */
+  ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_DOWN);
+  owlink_esp_on_connected(&rec, ESP_SSID("NetB"));
+  owlink_esp_on_leave(&rec);
+  owlink_esp_mark_off(&rec);
+  ASSERT_FALSE(owlink_esp_leave_pending(&rec));
+  owlink_esp_on_start(&rec);
+  owlink_esp_on_join(&rec, "NetB");
+  owlink_esp_on_connected(&rec, ESP_SSID("NetB"));
+  owlink_esp_on_leave(&rec);
+  owlink_esp_on_stop(&rec);
+  ASSERT_FALSE(owlink_esp_leave_pending(&rec));
 }
 
 static owlink_link_status_t cyw43_read(owlink_cyw43_join_t *join, int32_t code)
 {
   owlink_link_status_t out;
 
-  owlink_cyw43_link(join, code, &out);
+  owlink_cyw43_link(join, code, false, false, &out);
   return out;
+}
+
+static owlink_link_status_t cyw43_read_dhcp(owlink_cyw43_join_t *join, int32_t code,
+                                            bool dhcp_running, bool dhcp_bound)
+{
+  owlink_link_status_t out;
+
+  owlink_cyw43_link(join, code, dhcp_running, dhcp_bound, &out);
+  return out;
+}
+
+static void test_M08_cyw43_address_of_another_network(void)
+{
+  owlink_cyw43_join_t join = {false};
+
+  /* The first join: DHCP binds the address on NetA, and it counts. */
+  owlink_cyw43_arm(&join, "NetA");
+  ASSERT_TRUE(owlink_cyw43_distrusts(&join));
+  ASSERT_EQ(cyw43_read_dhcp(&join, 2, true, false).link, OWLINK_LINK_NO_IP);
+  ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, true).link, OWLINK_LINK_UP);
+  ASSERT_FALSE(owlink_cyw43_distrusts(&join));
+
+  /* NetB: NetA's address (code 3, DHCP running but not bound here) is NO_IP and leaves the
+   * tracker armed, so a drop before the bind is FAILED CONNECT_FAILED. */
+  owlink_cyw43_disarm(&join);
+  owlink_cyw43_arm(&join, "NetB");
+  ASSERT_TRUE(owlink_cyw43_distrusts(&join));
+  ASSERT_FALSE(owlink_cyw43_counts_up(&join, 3, true, false));
+  ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, false).link, OWLINK_LINK_NO_IP);
+  ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, false).raw, 3);
+  ASSERT_TRUE(owlink_cyw43_distrusts(&join)); /* counts_up and the NO_IP changed nothing */
+  ASSERT_EQ(cyw43_read_dhcp(&join, 0, true, false).link, OWLINK_LINK_FAILED);
+  ASSERT_EQ(cyw43_read_dhcp(&join, 0, true, false).reason, OWLINK_REASON_CONNECT_FAILED);
+
+  /* NetB again: UP once bound, and NetB is then the address's network. */
+  owlink_cyw43_arm(&join, "NetB");
+  ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, false).link, OWLINK_LINK_NO_IP);
+  ASSERT_TRUE(owlink_cyw43_counts_up(&join, 3, true, true));
+  ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, true).link, OWLINK_LINK_UP);
+  ASSERT_TRUE(strcmp(join.bound_ssid, "NetB") == 0);
+
+  /* The same SSID again: code 3 counts at once, even while DHCP renews. */
+  owlink_cyw43_disarm(&join);
+  owlink_cyw43_arm(&join, "NetB");
+  ASSERT_FALSE(owlink_cyw43_distrusts(&join));
+  ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, false).link, OWLINK_LINK_UP);
+
+  /* A, then B (its join never seen UP), then A again: no network owns the address any
+   * more, so A's join is checked too (lwIP may hold B's lease). */
+  owlink_cyw43_disarm(&join);
+  owlink_cyw43_arm(&join, "NetA");
+  ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, true).link, OWLINK_LINK_UP);
+  ASSERT_TRUE(strcmp(join.bound_ssid, "NetA") == 0);
+  owlink_cyw43_disarm(&join);
+  owlink_cyw43_arm(&join, "NetB");
+  ASSERT_TRUE(strcmp(join.bound_ssid, "") == 0);
+  owlink_cyw43_disarm(&join); /* a change back to NetA before NetB was seen UP */
+  owlink_cyw43_arm(&join, "NetA");
+  ASSERT_TRUE(owlink_cyw43_distrusts(&join));
+  ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, false).link, OWLINK_LINK_NO_IP);
+  ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, true).link, OWLINK_LINK_UP);
+  ASSERT_TRUE(strcmp(join.bound_ssid, "NetA") == 0);
+
+  /* leave() of an association: LEAVING (any code but DOWN, 3 doesn't count) until the
+   * code falls to DOWN, which ends it; a leave() that wasn't associated, or the next arm(),
+   * or a restart's disarm(), leave nothing pending. */
+  owlink_cyw43_leave(&join, true);
+  ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, true).link, OWLINK_LINK_LEAVING);
+  ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, true).raw, 3);
+  ASSERT_FALSE(owlink_cyw43_counts_up(&join, 3, false, false));
+  ASSERT_EQ(cyw43_read_dhcp(&join, 1, true, true).link, OWLINK_LINK_LEAVING);
+  ASSERT_EQ(cyw43_read_dhcp(&join, 0, true, true).link, OWLINK_LINK_DOWN);
+  ASSERT_EQ(cyw43_read_dhcp(&join, 0, true, true).link, OWLINK_LINK_DOWN); /* not armed */
+  owlink_cyw43_leave(&join, false);
+  ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, true).link, OWLINK_LINK_UP);
+  owlink_cyw43_leave(&join, true);
+  owlink_cyw43_arm(&join, "NetB"); /* the join supersedes it */
+  ASSERT_EQ(cyw43_read_dhcp(&join, 1, true, false).link, OWLINK_LINK_JOINING);
+  owlink_cyw43_leave(&join, true);
+  owlink_cyw43_disarm(&join);
+  ASSERT_EQ(cyw43_read_dhcp(&join, 0, true, false).link, OWLINK_LINK_DOWN);
+
+  /* DHCP off (a static address): code 3 counts at once, even after an SSID change. */
+  owlink_cyw43_arm(&join, "NetC");
+  ASSERT_TRUE(owlink_cyw43_distrusts(&join));
+  ASSERT_TRUE(owlink_cyw43_counts_up(&join, 3, false, false));
+  ASSERT_EQ(cyw43_read_dhcp(&join, 3, false, false).link, OWLINK_LINK_UP);
+  ASSERT_FALSE(owlink_cyw43_counts_up(&join, 2, false, false));
 }
 
 static void test_M04_cyw43_codes(void)
@@ -1252,14 +2295,14 @@ static void test_M05_cyw43_join_tracker(void)
 {
   owlink_cyw43_join_t join = {false};
 
-  owlink_cyw43_arm(&join);
+  owlink_cyw43_arm(&join, "TestNet");
   ASSERT_EQ(cyw43_read(&join, 1).link, OWLINK_LINK_JOINING);
   ASSERT_EQ(cyw43_read(&join, 0).link, OWLINK_LINK_FAILED);
   ASSERT_EQ(cyw43_read(&join, 0).reason, OWLINK_REASON_CONNECT_FAILED);
   ASSERT_EQ(cyw43_read(&join, 0).raw, 0);
   owlink_cyw43_disarm(&join);
   ASSERT_EQ(cyw43_read(&join, 0).link, OWLINK_LINK_DOWN);
-  owlink_cyw43_arm(&join);
+  owlink_cyw43_arm(&join, "TestNet");
   ASSERT_EQ(cyw43_read(&join, 3).link, OWLINK_LINK_UP);
   ASSERT_EQ(cyw43_read(&join, 0).link, OWLINK_LINK_DOWN);
 }
@@ -1401,6 +2444,54 @@ static void test_C04_status_null_arguments(void)
   ASSERT_EQ(s_lines, 0);
 }
 
+static void test_C05_status_several_networks(void)
+{
+  static const owlink_network_t nets[2] = {
+      {"0123456789abcdef0123456789abcdef", NULL}, {"NetB", NULL}};
+
+  /* Several networks: the one tried next with its place (from 1), and the network of the
+   * failure, on a line long enough for a 32-byte SSID and the longest reason and code. */
+  reset_networks(NULL, nets, 2U);
+  join_now();
+  set_link(OWLINK_LINK_FAILED, OWLINK_REASON_RECOVERY_TIMEOUT, INT32_MIN);
+  advance(60U);
+  status_lines(&s_mgr, collect_line);
+  ASSERT_OUT("SSID        : NetB (2 of 2)\n");
+  ASSERT_OUT("Last failure: RECOVERY_TIMEOUT (code -2147483648) on "
+             "0123456789abcdef0123456789abcdef, 0 s ago\n");
+
+  /* One network: the lines as before; NO_TRAFFIC has a hint. */
+  reset(NULL);
+  connect_now();
+  ASSERT_TRUE(owlink_report_no_traffic(&s_mgr, status().connection));
+  advance(60U);
+  status_lines(&s_mgr, collect_line);
+  ASSERT_OUT("SSID        : TestNet\n");
+  ASSERT_OUT("Last failure: NO_TRAFFIC (code 0), 0 s ago\n");
+  ASSERT_OUT("Hint        : check the router, or the address the application checks\n");
+  ASSERT_NOT_OUT(" of ");
+  ASSERT_NOT_OUT(" on ");
+
+  /* After a change of networks the failure's network is unknown: no " on ". */
+  {
+    static const owlink_network_t two[2] = {{"NetA", "pass-a"}, {"NetB", "pass-b"}};
+
+    reset_networks(NULL, s_three, 3U);
+    join_now();
+    set_link(OWLINK_LINK_FAILED, OWLINK_REASON_AUTH_FAILED, 202);
+    advance(60U);
+    ASSERT_TRUE(ssid_is(status().failure_ssid, "NetA"));
+    ASSERT_TRUE(owlink_set_networks(&s_mgr, two, 2U));
+    advance(60U);
+    ASSERT_TRUE(ssid_is(status().failure_ssid, ""));
+    ASSERT_TRUE(status().has_failure);
+    status_lines(&s_mgr, collect_line);
+    ASSERT_OUT("Last failure: AUTH_FAILED (code 202), 0 s ago\n");
+    ASSERT_NOT_OUT(" on ");
+  }
+  ASSERT_EQ(s_lock_errors, 0);
+}
+
 /*=======================================================================================
  * Main
  *=======================================================================================*/
@@ -1434,16 +2525,25 @@ int main(void)
   RUN(test_S24_events);
   RUN(test_S25_disconnected);
   RUN(test_S26_stop_starts_over);
+  RUN(test_S27_no_traffic_report);
+  RUN(test_S28_escalation_by_no_traffic);
+  RUN(test_S29_several_networks);
+  RUN(test_S30_network_change);
+  RUN(test_S31_join_waits_for_leaving);
   RUN(test_M01_esp_reasons);
   RUN(test_M02_esp_record);
   RUN(test_M03_arduino_esp32_one_time_retry);
   RUN(test_M04_cyw43_codes);
   RUN(test_M05_cyw43_join_tracker);
   RUN(test_M06_uno_r4_status);
+  RUN(test_M07_esp_events_of_another_network);
+  RUN(test_M08_cyw43_address_of_another_network);
+  RUN(test_M09_esp_leave_pending);
   RUN(test_C01_status_connected);
   RUN(test_C02_status_backoff);
   RUN(test_C03_status_failure_without_hint);
   RUN(test_C04_status_null_arguments);
+  RUN(test_C05_status_several_networks);
   printf("%d tests, %d asserts, %d failures\n", s_tests_run, s_asserts, s_tests_fail);
   return (s_tests_fail == 0) ? 0 : 1;
 }

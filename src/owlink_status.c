@@ -9,9 +9,9 @@
 #include <stdio.h>
 #include "owlink_status.h"
 
-/* Room for the longest line, the counters at their maximum (about 80 characters), and its
- * terminator. */
-#define STATUS_LINE_SIZE 96U
+/* Room for the longest line and its terminator: the last failure with a 16-character reason,
+ * a code of -2147483648, a 32-byte SSID and an age of 4294967295 s is 103 characters. */
+#define STATUS_LINE_SIZE 128U
 
 const char *owlink_reason_hint(owlink_reason_t reason)
 {
@@ -30,6 +30,9 @@ const char *owlink_reason_hint(owlink_reason_t reason)
     break;
   case OWLINK_REASON_JOIN_TIMEOUT:
     hint = "check the password, the access point and the signal";
+    break;
+  case OWLINK_REASON_NO_TRAFFIC:
+    hint = "check the router, or the address the application checks";
     break;
   default:
     /* Nothing the user can check. */
@@ -56,7 +59,16 @@ void owlink_status_lines(const owlink_t *m, owlink_line_fn emit,
                    owlink_state_name(st.state),
                    (unsigned long)(st.time_in_state_ms / 1000U));
     emit(ctx, line);
-    (void)snprintf(line, sizeof(line), "SSID        : %s", (st.ssid != NULL) ? st.ssid : "");
+    if (st.network_count > 1U)
+    {
+      /* The network in use or tried next, and its place in the list (from 1). */
+      (void)snprintf(line, sizeof(line), "SSID        : %s (%u of %u)", st.ssid,
+                     (unsigned int)st.network + 1U, (unsigned int)st.network_count);
+    }
+    else
+    {
+      (void)snprintf(line, sizeof(line), "SSID        : %s", st.ssid);
+    }
     emit(ctx, line);
     if (info.has_ip)
     {
@@ -82,9 +94,19 @@ void owlink_status_lines(const owlink_t *m, owlink_line_fn emit,
 
     if (st.has_failure)
     {
-      (void)snprintf(line, sizeof(line), "Last failure: %s (code %ld), %lu s ago",
-                     owlink_reason_name(st.last_reason), (long)st.last_raw,
-                     (unsigned long)(st.failure_age_ms / 1000U));
+      if ((st.network_count > 1U) && (st.failure_ssid[0] != '\0'))
+      {
+        /* With several networks, the one that failed: not always the one tried next. */
+        (void)snprintf(line, sizeof(line), "Last failure: %s (code %ld) on %s, %lu s ago",
+                       owlink_reason_name(st.last_reason), (long)st.last_raw, st.failure_ssid,
+                       (unsigned long)(st.failure_age_ms / 1000U));
+      }
+      else
+      {
+        (void)snprintf(line, sizeof(line), "Last failure: %s (code %ld), %lu s ago",
+                       owlink_reason_name(st.last_reason), (long)st.last_raw,
+                       (unsigned long)(st.failure_age_ms / 1000U));
+      }
       emit(ctx, line);
       hint = owlink_reason_hint(st.last_reason);
       if (hint != NULL)

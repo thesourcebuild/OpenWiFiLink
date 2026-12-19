@@ -1,11 +1,15 @@
 # Your network: copy wifi_credentials.example.h to wifi_credentials.h (never committed)
 wifi_credentials.h
+wifi_credentials.py
 
 # Build output (Pico SDK, ESP-IDF, host tests)
 build/
 *.o
 *.exe
 tests/test_owlink
+
+# CMake: one machine's presets (CMakePresets.json is shared)
+CMakeUserPresets.json
 
 # ESP-IDF: generated from sdkconfig.defaults and the target on each machine
 sdkconfig
@@ -15,3 +19,6 @@ managed_components/
 # Editors and Python
 .vscode/
 __pycache__/
+
+QnA.docx
+~$QnA.docx

@@ -25,6 +25,33 @@ static_assert(CYW43_LINK_BADAUTH == OWLINK_CYW43_LINK_BADAUTH, "cyw43 link codes
 /* Armed by join(): a fall back to DOWN before UP means the attempt ended. */
 static owlink_cyw43_join_t s_join;
 
+/* The password of the latest join, owned by the port: arduino-pico 6.5.0 copies the SSID into
+ * a String (WiFiClass.cpp) but hands its CYW43 shim the caller's password pointer, which the
+ * shim keeps (CYW43shim.h). The manager's strings may change after join() returns (a change
+ * of networks), so the shim gets this copy. */
+static char s_password[OWLINK_PASSWORD_MAX_LEN + 1U];
+
+/* @p password copied into s_password (at most OWLINK_PASSWORD_MAX_LEN bytes, as validated),
+ * or NULL for NULL: the core picks an open network by a NULL password. */
+static const char *rp2040_keep_password(const char *password)
+{
+  const char *kept = NULL;
+  size_t n = 0U;
+
+  if (password != NULL)
+  {
+    while ((n < OWLINK_PASSWORD_MAX_LEN) && (password[n] != '\0'))
+    {
+      s_password[n] = password[n];
+      n++;
+    }
+    s_password[n] = '\0';
+    kept = s_password;
+  }
+
+  return kept;
+}
+
 static int32_t rp2040_link_code(void)
 {
   return (int32_t)cyw43_wifi_link_status(&cyw43_state, CYW43_ITF_STA);
@@ -49,7 +76,7 @@ static bool rp2040_join(void *ctx, const char *ssid, const char *password)
   bool started;
 
   (void)ctx;
-  started = (WiFi.beginNoBlock(ssid, password) != WL_IDLE_STATUS);
+  started = (WiFi.beginNoBlock(ssid, rp2040_keep_password(password)) != WL_IDLE_STATUS);
   if (!started && (password == NULL))
   {
     after = rp2040_link_code();
@@ -58,7 +85,7 @@ static bool rp2040_join(void *ctx, const char *ssid, const char *password)
   }
   if (started)
   {
-    owlink_cyw43_arm(&s_join);
+    owlink_cyw43_arm(&s_join, ssid);
   }
   else
   {
@@ -68,10 +95,13 @@ static bool rp2040_join(void *ctx, const char *ssid, const char *password)
   return started;
 }
 
+/* Leaving an association (the chip's link code JOIN): its disassociation event resets the
+ * driver's join state, so the tracker reads LEAVING until the code falls to DOWN, and the
+ * manager holds the next join meanwhile, on its own clock. No waiting here. */
 static void rp2040_leave(void *ctx)
 {
   (void)ctx;
-  owlink_cyw43_disarm(&s_join);
+  owlink_cyw43_leave(&s_join, rp2040_link_code() == (int32_t)CYW43_LINK_JOIN);
   (void)WiFi.disconnect();
 }
 
@@ -89,7 +119,10 @@ static void rp2040_link_status(void *ctx, owlink_link_status_t *out)
     code = (WiFi.localIP() != IPAddress(0U, 0U, 0U, 0U)) ? (int32_t)CYW43_LINK_UP
                                                           : (int32_t)CYW43_LINK_JOIN;
   }
-  owlink_cyw43_link(&s_join, code, out);
+  /* No DHCP check: beginNoBlock() always ends and begins the interface again, and
+   * LwipIntfDev::begin() zeroes the address before it starts DHCP (LwipIntfDev.h), so a
+   * previous network's address never shows. */
+  owlink_cyw43_link(&s_join, code, false, false, out);
 }
 
 /* Power-cycle the chip: powerOff() leaves and powers it off; powerOn(false) powers it up

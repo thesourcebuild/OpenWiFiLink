@@ -51,7 +51,7 @@ static void wifi_event(void *user, const owlink_event_t *event)
   {
     printf(" code=%ld retry_ms=%lu", (long)event->raw, (unsigned long)event->retry_ms);
   }
-  printf("\n");
+  printf(" ssid=%s\n", event->ssid); /* the network the event concerns; never NULL */
 
   if (event->id == OWLINK_EVENT_CONNECTED)
   {

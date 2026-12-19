@@ -49,18 +49,29 @@ class FakeLink:
         self.leaves = 0
         self.restarts = 0
         self.reads = 0
+        self.on_read = None  # called after each read, as a port call the test can hook
+        self.on_leave = None  # called in each leave()
+        self.on_join = None   # called in each join()
+        self.joined = []     # the (ssid, password) of each join, in order
 
     def join(self, ssid, password):
         self.joins += 1
+        self.joined.append((ssid, password))
         self.log.append("join")
+        if self.on_join is not None:
+            self.on_join()
         return self.join_ok
 
     def leave(self):
         self.leaves += 1
         self.log.append("leave")
+        if self.on_leave is not None:
+            self.on_leave()
 
     def read(self):
         self.reads += 1
+        if self.on_read is not None:
+            self.on_read()
         return self.reading
 
     def radio_restart(self):
@@ -74,16 +85,50 @@ class FakeLink:
 class Rig:
     """A manager on the fake clock and link, recording its transitions."""
 
-    def __init__(self, start=1000, link=None, **config):
+    def __init__(self, start=1000, link=None, networks=None, **config):
         self.log = []
         self.clock = Clock(start)
         self.link = link if link is not None else FakeLink(self.log)
         self.rand = 0
         self.events = []  # the Events, each with .tick: the fake clock when it came
         self.stop_in_cb = False
-        self.mgr = w.OWLink(self.link, "TestNet", "secret-pass", now_ms=self.clock.now,
-                            ticks_diff=fake_ticks_diff, rand32=self._rand32, **config)
+        self.unset_cb_in_disconnected = False
+        self.set_network_in_leave = None          # leave() requests this network
+        self.set_network_in_disconnected = None   # the DISCONNECTED callback does
+        self.report_in_link = False       # link.read() reports no traffic (the next number)
+        self.report_ok_in_link = False    # link.read() reports traffic OK (once)
+        self.set_network_in_join = None   # link.join() requests this network
+        self.report_in_connected = False  # the CONNECTED callback reports no traffic
+        self.reports_recorded = 0         # how many of those injected reports were recorded
+        if networks is None:
+            self.mgr = w.OWLink(self.link, "TestNet", "secret-pass", now_ms=self.clock.now,
+                                ticks_diff=fake_ticks_diff, rand32=self._rand32, **config)
+        else:
+            self.mgr = w.OWLink(self.link, now_ms=self.clock.now, ticks_diff=fake_ticks_diff,
+                                rand32=self._rand32, networks=networks, **config)
         self.mgr.set_event_cb(self._on_event)
+        if isinstance(self.link, FakeLink):
+            self.link.on_read = self._on_read
+            self.link.on_leave = self._on_leave
+            self.link.on_join = self._on_join
+
+    def _on_leave(self):
+        if self.set_network_in_leave is not None:
+            assert self.mgr.set_network(self.set_network_in_leave)
+            self.set_network_in_leave = None
+
+    def _on_read(self):
+        if self.report_in_link and self.mgr.report_no_traffic(self.mgr._connection + 1):
+            self.reports_recorded += 1
+        if self.report_ok_in_link:
+            self.report_ok_in_link = False
+            if self.mgr.report_traffic_ok(self.mgr._connection):
+                self.reports_recorded += 1
+
+    def _on_join(self):
+        if self.set_network_in_join is not None:
+            assert self.mgr.set_network(self.set_network_in_join)
+            self.set_network_in_join = None
 
     def _rand32(self):
         return self.rand
@@ -94,6 +139,14 @@ class Rig:
         self.log.append("cb:" + w.EVENT_NAMES[event.id])
         if self.stop_in_cb and event.id == w.EVENT_CONNECTED:
             self.mgr.stop()
+        if self.unset_cb_in_disconnected and event.id == w.EVENT_DISCONNECTED:
+            self.mgr.set_event_cb(None)
+        if (self.report_in_connected and event.id == w.EVENT_CONNECTED and
+                self.mgr.report_no_traffic(event.connection)):
+            self.reports_recorded += 1
+        if self.set_network_in_disconnected is not None and event.id == w.EVENT_DISCONNECTED:
+            assert self.mgr.set_network(self.set_network_in_disconnected)
+            self.set_network_in_disconnected = None
 
     def set_link(self, link, reason=w.NONE, raw=0):
         self.link.reading = (link, reason, raw)
@@ -500,6 +553,20 @@ def test_S18_poll_rate():
     assert r.clock.calls == now_calls + 1
     assert wait == 40  # the remaining time
 
+    # wake(): the next poll runs at once (the link read), and only that one
+    r.clock.add(5)
+    r.mgr.wake()
+    r.set_link(w.LINK_DOWN)
+    assert r.mgr.poll() == 50
+    assert r.link.reads == reads + 1
+    assert r.state() == w.BACKOFF
+    reads = r.link.reads
+    r.clock.add(1)
+    r.mgr.poll()
+    assert r.link.reads == reads  # the wake was taken
+    r = Rig()
+    r.connect_now()
+
     # In BACKOFF with 30 ms left, the wait is 30
     r.set_link(w.LINK_DOWN)
     r.advance(60)
@@ -519,19 +586,29 @@ def test_S19_clock_wrap():
     assert r.first_event(w.EVENT_FAILED).tick < 30000  # after the wrap
 
 
-def rejects(**config):
+def make(ssid="TestNet", password=None, **config):
+    """A manager on the fake clock (CPython has no time.ticks_ms())."""
+    return w.OWLink(FakeLink([]), ssid, password, now_ms=Clock(1000).now,
+                    ticks_diff=fake_ticks_diff, **config)
+
+
+def rejects(ssid="TestNet", password=None, **config):
     try:
-        w.OWLink(FakeLink([]), "TestNet", **config)
+        make(ssid, password, **config)
     except ValueError:
         return True
     return False
 
 
 def test_S20_init_and_config():
-    m = w.OWLink(FakeLink([]), "TestNet")
+    m = make()
     assert (m.poll_period_ms, m.start_timeout_ms, m.join_timeout_ms, m.recovery_timeout_ms,
             m.backoff_base_ms, m.backoff_max_ms, m.jitter_pct,
-            m.restart_after_failures) == (50, 5000, 20000, 20000, 1000, 30000, 50, 5)
+            m.restart_after_failures, m.leave_timeout_ms) == \
+        (50, 5000, 20000, 20000, 1000, 30000, 50, 5, 300)
+    assert not rejects(leave_timeout_ms=0)        # no wait
+    assert rejects(leave_timeout_ms=-1)
+    assert rejects(leave_timeout_ms=(1 << 28) + 1)
     for name in ("poll_period_ms", "start_timeout_ms", "join_timeout_ms",
                  "recovery_timeout_ms", "backoff_base_ms"):
         assert rejects(**{name: 0}), name
@@ -563,6 +640,54 @@ def test_S20_init_and_config():
             assert False, "accepted: %r, %r" % (link, ssid)
         except ValueError:
             pass
+
+    # Credentials: a str SSID of 1 to 32 UTF-8 bytes, a str password of at most 64 (or None)
+    assert rejects("")
+    assert not rejects("S")
+    assert not rejects("a" * 32)
+    assert rejects("a" * 33)
+    assert not rejects("é" * 16)        # 32 bytes in UTF-8
+    assert rejects("é" * 16 + "a")      # 33 bytes
+    assert not rejects(password="p" * 64)
+    assert rejects(password="p" * 65)
+    assert not rejects(password="")
+    assert rejects(b"TestNet")
+    assert rejects(5)
+    assert rejects(password=b"secret-pass")
+    assert rejects("Test\x00Net")                # a NUL: C strings can't hold it
+    assert rejects(password="secret\x00pass")
+
+    # networks: a list of 1 to 255 valid (ssid, password) pairs, instead of ssid and password
+    def rejects_networks(networks, ssid=None, password=None):
+        try:
+            w.OWLink(FakeLink([]), ssid, password, now_ms=Clock(1000).now,
+                     ticks_diff=fake_ticks_diff, networks=networks)
+        except ValueError:
+            return True
+        return False
+
+    assert not rejects_networks([("NetA", "pass-a"), ("NetB", None)])
+    assert not rejects_networks((("NetA", None),))
+    assert not rejects_networks([("N%d" % i, None) for i in range(255)])
+    assert rejects_networks([("N%d" % i, None) for i in range(256)])
+    assert rejects_networks([])
+    assert rejects_networks(5)
+    assert rejects_networks(["ab"])                 # a string is not a pair
+    assert rejects_networks([("NetA",)])
+    assert rejects_networks([("NetA", None, "x")])
+    assert rejects_networks([(None, None)])
+    assert rejects_networks([("a" * 33, None)])
+    assert rejects_networks([("NetA", "p" * 65)])
+    assert rejects_networks([("NetA", None)], ssid="TestNet")
+    assert rejects_networks([("NetA", None)], password="secret-pass")
+    # Frozen: changing the caller's list or its entries later changes nothing
+    nets = [["NetA", "pass-a"], ["NetB", "pass-b"]]
+    m = w.OWLink(FakeLink([]), now_ms=Clock(1000).now, ticks_diff=fake_ticks_diff,
+                 networks=nets)
+    nets[0][0] = "Changed"
+    nets.append(["NetC", None])
+    assert m.ssid == "NetA"
+    assert m.status()["network_count"] == 2
 
 
 def test_S21_lock_and_callback_order():
@@ -646,6 +771,11 @@ def test_S24_events():
     r.advance(5000)
     check_event(r.first_event(w.EVENT_INTERFACE_OFF), w.EVENT_INTERFACE_OFF)
 
+    # A change of networks while running
+    assert r.mgr.set_network("NetB")
+    r.advance(60)
+    check_event(r.last_event(), w.EVENT_NETWORK_CHANGED)
+
     r.mgr.stop()
     r.advance(60)
     check_event(r.last_event(), w.EVENT_STOPPED)
@@ -653,7 +783,8 @@ def test_S24_events():
     for event_id in range(len(w.EVENT_NAMES)):
         assert r.first_event(event_id) is not None, w.EVENT_NAMES[event_id]
     assert w.EVENT_NAMES == ("STARTED", "JOINING", "CONNECTED", "LINK_INTERRUPTED", "FAILED",
-                             "RADIO_RESTARTED", "INTERFACE_OFF", "STOPPED", "DISCONNECTED")
+                             "RADIO_RESTARTED", "INTERFACE_OFF", "STOPPED", "DISCONNECTED",
+                             "NETWORK_CHANGED")
 
 
 def test_S25_disconnected():
@@ -695,6 +826,20 @@ def test_S25_disconnected():
     assert len([e for e in r.events if e.id == w.EVENT_DISCONNECTED]) == 5
     assert r.counter("disconnects") == 5
 
+    # A callback that unsets itself during DISCONNECTED still gets the rest of that
+    # transition's events (FAILED), and nothing after
+    r = Rig()
+    r.connect_now()
+    r.unset_cb_in_disconnected = True
+    r.set_link(w.LINK_DOWN)
+    r.advance(60)
+    assert len(r.events) == 5
+    check_event(r.events[3], w.EVENT_DISCONNECTED, w.LINK_LOST)
+    check_event(r.events[4], w.EVENT_FAILED, w.LINK_LOST, 0, 500)
+    r.advance(2000)
+    assert r.state() == w.JOINING
+    assert len(r.events) == 5
+
 
 def test_S26_stop_starts_over():
     # 5 JOIN_TIMEOUTs (a restart due, the backoff grown), stop() during the 5th backoff, then
@@ -719,7 +864,565 @@ def test_S26_stop_starts_over():
     assert r.link.restarts == 0
 
 
-# ---- Port rules (the C rows M02, M03 and M06 have no MicroPython counterpart) ----
+def no_traffic_cycle(r):
+    """Report no traffic on the current connection, see FAILED NO_TRAFFIC with the first
+    backoff, then run until CONNECTED again (the link stays UP)."""
+    assert r.mgr.report_no_traffic(r.status()["connection"])
+    r.advance(60)
+    check_event(r.last_event(), w.EVENT_FAILED, w.NO_TRAFFIC, 0, 500)
+    r.advance(700)
+    assert r.state() == w.CONNECTED
+
+
+def test_S27_no_traffic_report():
+    # A report for the current connection: leave(), DISCONNECTED then FAILED NO_TRAFFIC
+    r = Rig()
+    r.connect_now()
+    conn = r.status()["connection"]
+    assert conn == 1
+    assert r.first_event(w.EVENT_CONNECTED).connection == conn
+    assert r.mgr.report_no_traffic(conn)
+    r.advance(60)
+    assert r.logged("cb:CONNECTED", "leave", "cb:DISCONNECTED", "cb:FAILED")
+    check_event(r.events[3], w.EVENT_DISCONNECTED, w.NO_TRAFFIC)
+    check_event(r.events[4], w.EVENT_FAILED, w.NO_TRAFFIC, 0, 500)
+    assert r.link.leaves == 1
+    assert r.counter("disconnects") == 1
+    assert r.counter("failures") == 1
+    assert r.counter("failures_by_reason")[w.NO_TRAFFIC] == 1
+    assert w.REASON_NAMES[w.NO_TRAFFIC] == "NO_TRAFFIC"
+
+    # The status shows 0 outside CONNECTED; the numbers keep counting across stop() and a
+    # change of networks, so an old number never comes back
+    r = Rig()
+    r.join_now()
+    assert r.status()["connection"] == 0
+    r.set_link(w.LINK_UP)
+    r.advance(60)
+    assert r.status()["connection"] == 1
+    r.set_link(w.LINK_NO_IP, w.NONE, 2)
+    r.advance(60)
+    assert r.state() == w.RECOVERING
+    assert r.status()["connection"] == 0
+    assert not r.mgr.report_no_traffic(1)
+    r.set_link(w.LINK_DOWN)
+    r.advance(60)
+    assert r.state() == w.BACKOFF
+    assert r.status()["connection"] == 0
+    r.mgr.stop()
+    r.advance(60)
+    r.connect_now()  # only entries to CONNECTED take a number: the 2nd
+    assert r.status()["connection"] == 2
+    assert r.mgr.set_network("NetB")
+    r.advance(60)
+    r.advance(200)
+    assert r.state() == w.CONNECTED
+    assert r.status()["connection"] == 3
+    assert not r.mgr.report_no_traffic(2)
+
+    # Not connected: false, whatever the number
+    r = Rig()
+    r.join_now()
+    assert not r.mgr.report_no_traffic(0)
+    assert not r.mgr.report_no_traffic(1)
+    assert not r.mgr.report_traffic_ok(1)
+
+    # The JOINING -> CONNECTED race: a report made during the link read that ends JOINING
+    # comes before the commit and is false; one from the CONNECTED callback, with the new
+    # number, is recorded and carried out at the next due poll
+    r = Rig()
+    r.join_now()
+    r.report_in_link = True
+    r.report_in_connected = True
+    r.set_link(w.LINK_UP)
+    r.advance(60)  # one due poll: JOINING reads UP, CONNECTED
+    r.report_in_link = False
+    assert r.state() == w.CONNECTED
+    assert r.reports_recorded == 1
+    r.advance(60)
+    check_event(r.last_event(), w.EVENT_FAILED, w.NO_TRAFFIC, 0, 500)
+    assert r.counter("failures") == 1
+
+    # An old number after RECOVERING -> CONNECTED (the driver's own rejoin): false
+    r = Rig()
+    r.connect_now()
+    conn = r.status()["connection"]
+    r.set_link(w.LINK_JOINING, w.NONE, 1)
+    r.advance(60)
+    r.set_link(w.LINK_UP)
+    r.advance(60)
+    assert r.state() == w.CONNECTED
+    assert r.status()["connection"] == conn + 1
+    assert not r.mgr.report_no_traffic(conn)
+    assert r.mgr.report_no_traffic(conn + 1)
+
+    # A report, and the link DOWN at the same poll: the driver's row wins (LINK_LOST)
+    r = Rig()
+    r.connect_now()
+    assert r.mgr.report_no_traffic(r.status()["connection"])
+    r.set_link(w.LINK_DOWN)
+    r.advance(60)
+    check_event(r.last_event(), w.EVENT_FAILED, w.LINK_LOST, 0, 500)
+    assert r.counter("failures_by_reason")[w.NO_TRAFFIC] == 0
+
+    # A report then OK before the poll: the last one wins, no failure
+    r = Rig()
+    r.connect_now()
+    conn = r.status()["connection"]
+    assert r.mgr.report_no_traffic(conn)
+    assert r.mgr.report_traffic_ok(conn)
+    r.advance(1000)
+    assert r.state() == w.CONNECTED
+    assert r.counter("failures") == 0
+
+    # The number wraps from 0xFFFFFFFF to 1, skipping 0 (the C core's uint32_t)
+    r = Rig()
+    r.connect_now()
+    r.mgr._connection = 0xFFFFFFFF
+    r.set_link(w.LINK_NO_IP, w.NONE, 2)
+    r.advance(60)
+    r.set_link(w.LINK_UP)
+    r.advance(60)
+    assert r.state() == w.CONNECTED
+    assert r.status()["connection"] == 1
+    assert r.last_event().connection == 1
+
+
+def test_S28_escalation_by_no_traffic():
+    # Each rejoin connects at once: every backoff is the first one, and the 5th NO_TRAFFIC's
+    # backoff ends in a radio restart (the reconnects in between don't reset the count)
+    r = Rig()
+    r.connect_now()
+    for _ in range(4):
+        no_traffic_cycle(r)
+    assert r.link.restarts == 0
+    assert r.mgr._restartable == 4
+    no_traffic_cycle(r)
+    assert r.link.restarts == 1
+    assert r.logged("restart", "cb:RADIO_RESTARTED")
+
+    # An OK after the 2nd reconnect resets the count: 5 more are needed
+    r = Rig()
+    r.connect_now()
+    no_traffic_cycle(r)
+    no_traffic_cycle(r)
+    assert r.mgr.report_traffic_ok(r.status()["connection"])
+    r.advance(60)
+    assert r.mgr._restartable == 0
+    assert not r.mgr._traffic_unproven
+    for _ in range(4):
+        no_traffic_cycle(r)
+    assert r.link.restarts == 0
+    no_traffic_cycle(r)
+    assert r.link.restarts == 1
+
+    # An OK with nothing unproven changes nothing
+    r = Rig()
+    r.connect_now()
+    assert r.mgr.report_traffic_ok(r.status()["connection"])
+    r.advance(1000)
+    assert r.state() == w.CONNECTED
+    assert len(r.events) == 3
+    assert r.mgr._restartable == 0
+
+    # An OK, then IP_LOST at the same poll: the OK is applied before the link is read
+    r = Rig()
+    r.connect_now()
+    no_traffic_cycle(r)
+    assert r.mgr._restartable == 1
+    assert r.mgr.report_traffic_ok(r.status()["connection"])
+    r.set_link(w.LINK_NO_IP, w.NONE, 2)
+    r.advance(60)
+    assert r.state() == w.RECOVERING
+    assert r.mgr._restartable == 0
+    assert not r.mgr._traffic_unproven
+
+    # An OK made during the very read that reports NO_IP: recorded, and applied at that poll
+    r = Rig()
+    r.connect_now()
+    no_traffic_cycle(r)
+    r.report_ok_in_link = True
+    r.set_link(w.LINK_NO_IP, w.NONE, 2)
+    r.advance(60)
+    assert r.reports_recorded == 1
+    assert r.state() == w.RECOVERING
+    assert r.mgr._restartable == 0
+    assert not r.mgr._traffic_unproven
+
+    # RECOVERING -> CONNECTED keeps traffic_unproven and the count
+    r = Rig()
+    r.connect_now()
+    no_traffic_cycle(r)
+    r.set_link(w.LINK_JOINING, w.NONE, 1)
+    r.advance(60)
+    r.set_link(w.LINK_UP)
+    r.advance(60)
+    assert r.state() == w.CONNECTED
+    assert r.mgr._restartable == 1
+    assert r.mgr._traffic_unproven
+
+
+THREE = [("NetA", "pass-a"), ("NetB", "pass-b"), ("NetC", None)]  # test credentials only
+
+
+def connect_to_netb():
+    """Three networks: NetA's join fails, NetB connects (the link UP)."""
+    r = Rig(networks=THREE)
+    r.join_now()
+    r.set_link(w.LINK_FAILED, w.AUTH_FAILED, 202)
+    r.advance(60)
+    r.set_link(w.LINK_UP)
+    r.advance(700)
+    assert r.state() == w.CONNECTED
+    assert r.status()["ssid"] == "NetB"
+    assert r.last_event().ssid == "NetB"
+    return r
+
+
+def test_S29_several_networks():
+    # Join failures move round robin, A, B, C, A, each join with its own pair; FAILED names
+    # the network that failed, and the status the one tried next
+    order = ("NetA", "NetB", "NetC", "NetA")
+    r = Rig(networks=THREE)
+    st = r.status()
+    assert (st["ssid"], st["network"], st["network_count"], st["failure_ssid"]) == \
+        ("NetA", 0, 3, "")
+    r.join_now()
+    assert r.first_event(w.EVENT_STARTED).ssid == "NetA"
+    assert r.first_event(w.EVENT_JOINING).ssid == "NetA"
+    for i in range(3):
+        r.set_link(w.LINK_FAILED, w.AUTH_FAILED, 202)
+        r.advance(60)
+        assert r.last_event().id == w.EVENT_FAILED
+        assert r.last_event().ssid == order[i]
+        assert r.status()["failure_ssid"] == order[i]
+        assert r.status()["ssid"] == order[i + 1]
+        assert r.status()["network"] == (i + 1) % 3
+        r.set_link(w.LINK_DOWN)
+        r.advance(2100)
+        assert r.last_event().ssid == order[i + 1]
+    assert r.link.joined == [("NetA", "pass-a"), ("NetB", "pass-b"), ("NetC", None),
+                             ("NetA", "pass-a")]
+
+    # Connected to NetB: a drop retries NetB first
+    r = connect_to_netb()
+    r.set_link(w.LINK_DOWN)
+    r.advance(60)
+    check_event(r.last_event(), w.EVENT_FAILED, w.LINK_LOST, 0, 500)
+    assert r.last_event().ssid == "NetB"
+    assert r.events[-2].ssid == "NetB"  # the DISCONNECTED
+    r.advance(600)
+    assert r.link.joined[-1] == ("NetB", "pass-b")
+
+    # Connected to NetB: a RECOVERY_TIMEOUT retries NetB first
+    r = connect_to_netb()
+    r.set_link(w.LINK_JOINING, w.NONE, 1)
+    r.advance(20100)
+    assert r.counter("failures_by_reason")[w.RECOVERY_TIMEOUT] == 1
+    r.advance(600)
+    assert r.link.joined[-1] == ("NetB", "pass-b")
+
+    # Connected to NetB: NO_TRAFFIC moves on to NetC
+    r = connect_to_netb()
+    assert r.mgr.report_no_traffic(r.status()["connection"])
+    r.advance(60)
+    check_event(r.last_event(), w.EVENT_FAILED, w.NO_TRAFFIC, 0, 500)
+    assert r.last_event().ssid == "NetB"
+    r.advance(600)
+    assert r.link.joined[-1] == ("NetC", None)
+
+    # stop() names the network it left; start() begins again with NetA
+    r.mgr.stop()
+    r.advance(60)
+    assert r.last_event().id == w.EVENT_STOPPED
+    assert r.last_event().ssid == "NetC"
+    assert r.status()["ssid"] == "NetA"
+    joins = len(r.link.joined)
+    r.mgr.start()
+    r.advance(100)
+    assert len(r.link.joined) == joins + 1
+    assert r.link.joined[-1] == ("NetA", "pass-a")
+
+    # The escalation counts across networks: 5 JOIN_TIMEOUTs on A, B, C, A, B, then the
+    # restart
+    r = Rig(networks=THREE, join_timeout_ms=1000)
+    r.join_now()
+    r.set_link(w.LINK_JOINING, w.NONE, 1)
+    r.run_failures(5)
+    assert r.link.restarts == 0
+    r.run_restarts(1)
+    assert r.link.restarts == 1
+    assert [s for s, _ in r.link.joined[:5]] == ["NetA", "NetB", "NetC", "NetA", "NetB"]
+
+    # A network that always connects but never carries traffic doesn't hold the manager
+    r = Rig(networks=THREE[:2])
+    r.connect_now()
+    assert r.status()["ssid"] == "NetA"
+    no_traffic_cycle(r)
+    assert r.status()["ssid"] == "NetB"
+    assert r.link.joined[-1] == ("NetB", "pass-b")
+
+    # The SSID is read-only: the networks change only through the API
+    try:
+        r.mgr.ssid = "Other"
+        assert False, "ssid assigned"
+    except AttributeError:
+        pass
+
+
+def count_events(r, event_id):
+    return len([e for e in r.events if e.id == event_id])
+
+
+def test_S30_network_change():
+    # Connected to TestNet, then set_network(NetB): DISCONNECTED (NONE, TestNet),
+    # NETWORK_CHANGED (NetB), one leave(), a join with NetB's pair; the counters kept
+    r = Rig()
+    r.connect_now()
+    assert r.mgr.set_network("NetB", "pass-b")
+    assert r.status()["network_change_pending"]
+    assert r.status()["ssid"] == "TestNet"  # not yet carried out
+    r.advance(60)
+    assert r.logged("cb:CONNECTED", "leave", "cb:DISCONNECTED", "cb:NETWORK_CHANGED")
+    check_event(r.events[3], w.EVENT_DISCONNECTED)
+    assert r.events[3].ssid == "TestNet"
+    check_event(r.events[4], w.EVENT_NETWORK_CHANGED)
+    assert r.events[4].ssid == "NetB"
+    assert r.state() == w.STARTING
+    assert r.link.leaves == 1
+    assert not r.status()["network_change_pending"]
+    assert r.status()["ssid"] == "NetB"
+    r.advance(200)
+    assert r.state() == w.CONNECTED
+    assert r.link.joined[-1] == ("NetB", "pass-b")
+    assert (r.counter("disconnects"), r.counter("join_attempts"),
+            r.counter("join_successes")) == (1, 2, 2)
+
+    # In IDLE without a start: changed at the next due poll, with no event
+    r = Rig()
+    assert r.mgr.set_network("NetB", "pass-b")
+    r.advance(60)
+    assert r.events == []
+    assert not r.status()["network_change_pending"]
+    assert r.status()["ssid"] == "NetB"
+    r.join_now()
+    assert r.link.joined[0] == ("NetB", "pass-b")
+
+    # start() and a change, both in IDLE: STARTED and JOINING name NetB
+    r = Rig()
+    assert r.mgr.set_network("NetB", "pass-b")
+    r.join_now()
+    assert r.first_event(w.EVENT_STARTED).ssid == "NetB"
+    assert r.first_event(w.EVENT_JOINING).ssid == "NetB"
+    assert count_events(r, w.EVENT_NETWORK_CHANGED) == 0
+    assert r.link.joined[0] == ("NetB", "pass-b")
+
+    # stop() and a change: STOPPED names TestNet, and the next start joins NetB
+    r = Rig()
+    r.connect_now()
+    r.mgr.stop()
+    assert r.mgr.set_network("NetB", "pass-b")
+    r.advance(60)
+    assert r.last_event().id == w.EVENT_STOPPED
+    assert r.last_event().ssid == "TestNet"
+    assert count_events(r, w.EVENT_NETWORK_CHANGED) == 0
+    assert r.status()["ssid"] == "NetB"
+    r.join_now()
+    assert r.link.joined[-1] == ("NetB", "pass-b")
+
+    # NetB then NetC before the poll: the last request wins
+    r = Rig()
+    r.connect_now()
+    assert r.mgr.set_network("NetB", "pass-b")
+    assert r.mgr.set_network("NetC")
+    r.advance(60)
+    assert r.last_event().ssid == "NetC"
+    r.advance(100)
+    assert r.link.joined[-1] == ("NetC", None)
+
+    # NetC requested from inside this poll's leave(): carried out now
+    r = Rig()
+    r.connect_now()
+    assert r.mgr.set_network("NetB", "pass-b")
+    r.set_network_in_leave = "NetC"
+    r.advance(60)
+    assert r.last_event().ssid == "NetC"
+    assert not r.status()["network_change_pending"]
+    assert count_events(r, w.EVENT_NETWORK_CHANGED) == 1
+
+    # NetB requested from inside join() (an ordinary port call, in the STARTING step): it
+    # doesn't touch that transition, and waits for the next due poll
+    r = Rig()
+    r.set_network_in_join = "NetB"
+    r.join_now()
+    assert r.logged("join", "cb:JOINING", "leave", "cb:NETWORK_CHANGED")
+    assert r.first_event(w.EVENT_JOINING).ssid == "TestNet"
+    assert r.link.joined[0] == ("TestNet", "secret-pass")
+    assert count_events(r, w.EVENT_NETWORK_CHANGED) == 1
+    assert r.last_event().ssid == "NetB"
+
+    # The same SSID with a new password: a change like any other; the join gets the new pair
+    r = Rig()
+    r.connect_now()
+    assert r.mgr.set_network("TestNet", "new-pass")
+    r.advance(60)
+    assert r.last_event().id == w.EVENT_NETWORK_CHANGED
+    r.advance(200)
+    assert r.state() == w.CONNECTED
+    assert r.link.joined[-1] == ("TestNet", "new-pass")
+
+    # NetD requested from the DISCONNECTED callback: after the commit, so a second
+    # NETWORK_CHANGED at the next due poll
+    r = Rig()
+    r.connect_now()
+    assert r.mgr.set_network("NetB", "pass-b")
+    r.set_network_in_disconnected = "NetD"
+    r.advance(60)
+    assert r.last_event().ssid == "NetB"
+    assert r.status()["network_change_pending"]
+    r.advance(60)
+    assert count_events(r, w.EVENT_NETWORK_CHANGED) == 2
+    assert r.last_event().ssid == "NetD"
+    assert r.counter("disconnects") == 1
+
+    # An invalid request after a valid one: ValueError, and the valid one is carried out
+    r = Rig()
+    r.connect_now()
+    assert r.mgr.set_network("NetB", "pass-b")
+    for bad in (lambda: r.mgr.set_network(""), lambda: r.mgr.set_network("a" * 33),
+                lambda: r.mgr.set_networks([]), lambda: r.mgr.set_networks(["ab"])):
+        try:
+            bad()
+            assert False, "an invalid network accepted"
+        except ValueError:
+            pass
+    r.advance(60)
+    assert r.last_event().ssid == "NetB"
+
+    # One network to a list, and a list to one network; the list is copied
+    r = Rig()
+    r.connect_now()
+    nets = [["NetA", "pass-a"], ["NetB", "pass-b"], ["NetC", None]]
+    assert r.mgr.set_networks(nets)
+    nets[0][0] = "Changed"
+    nets.append(["NetD", None])
+    r.advance(60)
+    assert r.last_event().ssid == "NetA"
+    assert r.status()["network_count"] == 3
+    assert r.mgr.set_network("Solo")
+    r.advance(60)
+    assert r.last_event().ssid == "Solo"
+    assert r.status()["network_count"] == 1
+    r.advance(100)
+    assert r.link.joined[-1] == ("Solo", None)
+
+    # A change in BACKOFF with a radio restart due: no restart (the escalation starts over)
+    r = Rig(join_timeout_ms=1000)
+    r.join_now()
+    r.set_link(w.LINK_JOINING, w.NONE, 1)
+    r.run_failures(5)
+    assert r.state() == w.BACKOFF
+    assert r.mgr.set_network("NetB", "pass-b")
+    r.advance(60)
+    assert r.last_event().id == w.EVENT_NETWORK_CHANGED
+    assert r.mgr._restartable == 0
+    r.run_failures(5)
+    assert r.link.restarts == 0
+    r.run_restarts(1)
+    assert r.link.restarts == 1
+
+
+def hold_while_leaving(r, ms):
+    """Poll whenever due for ms of fake time while the link reads LINK_LEAVING: no join, and
+    every poll returns a wait above 0 (no spin)."""
+    joins = r.link.joins
+    left = ms
+    while left > 0:
+        wait = r.mgr.poll()
+        assert 0 < wait <= r.mgr.poll_period_ms, wait
+        step = min(wait, left)
+        r.clock.add(step)
+        left -= step
+    assert r.link.joins == joins
+
+
+def test_S31_join_waits_for_leaving():
+    # A change of networks while connected: leave(), NETWORK_CHANGED, STARTING. The link
+    # reads LEAVING: no join for 250 ms, then DOWN, and the join at the next due poll
+    r = Rig()
+    r.connect_now()
+    assert r.mgr.set_network("NetB")
+    r.set_link(w.LINK_LEAVING, w.NONE, 3)
+    r.advance(60)
+    assert r.last_event().id == w.EVENT_NETWORK_CHANGED
+    joins = r.link.joins
+    hold_while_leaving(r, 250)
+    assert r.state() == w.STARTING
+    r.set_link(w.LINK_DOWN)
+    r.advance(50)
+    assert r.link.joins == joins + 1
+    assert r.state() == w.JOINING
+
+    # LEAVING that never ends: the join once leave_timeout_ms (300) has passed in STARTING
+    r = Rig()
+    r.connect_now()
+    assert r.mgr.set_network("NetB")
+    r.set_link(w.LINK_LEAVING, w.NONE, 3)
+    r.advance(60)
+    joins = r.link.joins
+    hold_while_leaving(r, 290)
+    r.advance(60)
+    assert r.link.joins == joins + 1
+    assert r.state() == w.JOINING
+
+    # BACKOFF with no delay (jitter 100 %, rand32() 0) after a failure that left the
+    # association: the join waits for LEAVING too, polling at a wait above 0
+    r = Rig(jitter_pct=100)
+    r.connect_now()
+    r.set_link(w.LINK_FAILED, w.AUTH_FAILED, 202)
+    r.advance(60)
+    assert r.state() == w.BACKOFF
+    check_event(r.last_event(), w.EVENT_FAILED, w.AUTH_FAILED, 202, 0)
+    r.set_link(w.LINK_LEAVING, w.NONE, 3)
+    hold_while_leaving(r, 200)
+    assert r.state() == w.BACKOFF
+    r.set_link(w.LINK_DOWN)
+    r.advance(50)
+    assert r.state() == w.JOINING
+
+    # leave_timeout_ms 0: no wait at all
+    r = Rig(leave_timeout_ms=0)
+    r.connect_now()
+    assert r.mgr.set_network("NetB")
+    r.set_link(w.LINK_LEAVING, w.NONE, 3)
+    r.advance(60)
+    joins = r.link.joins
+    r.advance(60)
+    assert r.link.joins == joins + 1
+
+    # LEAVING where no join is due is DOWN: JOINING keeps joining, CONNECTED and RECOVERING
+    # lose the link
+    r = Rig()
+    r.join_now()
+    r.set_link(w.LINK_LEAVING, w.NONE, 3)
+    r.advance(1000)
+    assert r.state() == w.JOINING
+    assert r.counter("failures") == 0
+    r = Rig()
+    r.connect_now()
+    r.set_link(w.LINK_LEAVING, w.NONE, 3)
+    r.advance(60)
+    check_event(r.last_event(), w.EVENT_FAILED, w.LINK_LOST, 3, 500)
+    r = Rig()
+    r.connect_now()
+    r.set_link(w.LINK_JOINING, w.NONE, 1)
+    r.advance(60)
+    r.set_link(w.LINK_LEAVING, w.NONE, 3)
+    r.advance(60)
+    check_event(r.last_event(), w.EVENT_FAILED, w.LINK_LOST, 3, 500)
+
+
+# ---- Port rules (the C rows M02, M03, M06, M07, M08 and M09 have no MicroPython counterpart) ----
 
 def test_M01_esp_reasons():
     assert w.map_esp_reason(8) == (w.LINK_DOWN, w.NONE)
@@ -973,6 +1676,318 @@ def test_P07_link_choice():
             pass
 
 
+class ScriptedWifi:
+    """A manager stand-in whose poll() returns a scripted wait, 0 included."""
+
+    def __init__(self, waits):
+        self.waits = waits
+        self.polls = 0
+
+    def poll(self):
+        wait = self.waits[self.polls % len(self.waits)]
+        self.polls += 1
+        return wait
+
+
+def test_P08_asyncio_run():
+    # A plain test (main() calls each test as a function): it drives the coroutines with
+    # asyncio.run() and catches CancelledError itself (a BaseException on CPython). It needs
+    # asyncio: the unix port's standard build has it (README, Tests)
+    try:
+        import asyncio
+    except ImportError:
+        import uasyncio as asyncio
+    wifi = ScriptedWifi([50, 0, 20, 0, 7])
+    slept = []
+
+    async def fake_sleep(ms):
+        slept.append(ms)
+        await asyncio.sleep(0)
+
+    async def run_then_cancel():
+        task = asyncio.create_task(w.run(wifi, fake_sleep))
+        while len(slept) < 10:
+            await asyncio.sleep(0)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            polls = wifi.polls
+            for _ in range(5):
+                await asyncio.sleep(0)
+            return polls == wifi.polls  # no poll after the cancel
+        return False
+
+    # run() sleeps exactly what poll() returns, 0 included; cancelling ends it
+    assert asyncio.run(run_then_cancel())
+    assert slept[:10] == [50, 0, 20, 0, 7, 50, 0, 20, 0, 7]
+    assert wifi.polls == len(slept)
+
+    # The default sleep: sleep_ms where asyncio has it (MicroPython), else sleep in seconds
+    class WithSleepMs:
+        def sleep_ms(self, ms):
+            return ("ms", ms)
+
+    class WithSleep:
+        def sleep(self, seconds):
+            return ("s", seconds)
+
+    assert w._default_sleep(WithSleepMs())(5) == ("ms", 5)
+    assert w._default_sleep(WithSleep())(250) == ("s", 0.25)
+
+    # On MicroPython, the real default sleep (asyncio.sleep_ms) for a few passes
+    if sys.implementation.name == "micropython":
+        wifi = ScriptedWifi([1, 0, 2])
+
+        async def run_default():
+            task = asyncio.create_task(w.run(wifi))
+            await asyncio.sleep_ms(30)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        asyncio.run(run_default())
+        assert wifi.polls >= 3
+
+
+class FakeRp2WlanDhcp(FakeRp2Wlan):
+    """rp2's WLAN on MicroPython 1.24 or later: ipconfig('dhcp4') (DHCP running) and
+    ipconfig('has_dhcp4') (the address bound). connect_sets_join False keeps the old code,
+    as when the old link is still up when connect() returns; disconnect_clears False keeps
+    it after disconnect(), until the disassociation event (the test sets the code)."""
+
+    def __init__(self):
+        FakeRp2Wlan.__init__(self)
+        self.dhcp_running = True
+        self.dhcp_bound = False
+        self.connect_sets_join = True
+        self.disconnect_clears = True
+
+    def connect(self, ssid, key):
+        self.calls.append("connect")
+        if self.connect_sets_join:
+            self.code = 1
+
+    def disconnect(self):
+        self.calls.append("disconnect")
+        if self.disconnect_clears:
+            self.code = 0
+
+    def ipconfig(self, name):
+        return {"dhcp4": self.dhcp_running, "has_dhcp4": self.dhcp_bound}[name]
+
+
+def bound_on_neta(wlan):
+    """A Cyw43Link whose address counted on NetA, connected (status 3)."""
+    link = w.Cyw43Link(wlan)
+    assert link.join("NetA", "pass-a")
+    wlan.code = 3
+    wlan.dhcp_bound = True
+    assert link.read()[0] == w.LINK_UP
+    return link
+
+
+def test_P09_rp2_address_of_another_network():
+    # leave() of the association, its disassociation not handled yet: LINK_LEAVING (raw: the
+    # code) and no address, until the code falls to 0; then DOWN. Nothing waits in the link
+    wlan = FakeRp2WlanDhcp()
+    link = bound_on_neta(wlan)
+    wlan.disconnect_clears = False
+    link.leave()
+    assert wlan.code == 3  # the event hasn't come yet
+    assert link.read() == (w.LINK_LEAVING, w.NONE, 3)
+    assert link.info()["ip"] is None
+    wlan.code = 0  # the disassociation is handled
+    assert link.read()[0] == w.LINK_DOWN
+    assert link.join("NetB", "pass-b")
+    wlan.code = 3
+    wlan.dhcp_bound = False  # the lease re-requested on NetB
+    assert link.read() == (w.LINK_NO_IP, w.NONE, 3)
+    assert link.info()["ip"] is None
+    wlan.code = 0
+    assert link.read()[:2] == (w.LINK_FAILED, w.CONNECT_FAILED)  # still armed
+    wlan.code = 3
+    wlan.dhcp_bound = True
+    assert link.read()[0] == w.LINK_UP
+    assert link.info()["ip"] == "192.168.1.23"
+
+    # The disassociation never comes, and the manager joins after its leave_timeout_ms: the
+    # join ends LEAVING; the old link (3, never seen gone) is JOINING, not this join's; then
+    # 1, NO_IP until bound, UP
+    wlan = FakeRp2WlanDhcp()
+    link = bound_on_neta(wlan)
+    wlan.disconnect_clears = False
+    wlan.connect_sets_join = False
+    link.leave()
+    assert link.read()[0] == w.LINK_LEAVING
+    assert link.join("NetB", "pass-b")
+    assert link.read() == (w.LINK_JOINING, w.NONE, 3)
+    assert link.info()["ip"] is None
+    wlan.code = 1
+    assert link.read()[0] == w.LINK_JOINING
+    wlan.code = 3
+    wlan.dhcp_bound = False
+    assert link.read()[0] == w.LINK_NO_IP
+    wlan.dhcp_bound = True
+    assert link.read()[0] == w.LINK_UP
+
+    # No association to leave (the link already down): never LEAVING
+    wlan = FakeRp2WlanDhcp()
+    link = bound_on_neta(wlan)
+    wlan.code = 0  # the drop already happened
+    link.leave()
+    assert link.read()[0] == w.LINK_DOWN
+
+    # The same SSID: 3 counts at once, even while DHCP renews
+    wlan = FakeRp2WlanDhcp()
+    link = bound_on_neta(wlan)
+    link.leave()
+    wlan.dhcp_bound = False
+    assert link.join("NetA", "pass-a")
+    wlan.code = 3
+    assert link.read()[0] == w.LINK_UP
+
+    # NetA, then NetB never seen UP, then NetA again: the address is nobody's, so NetA's
+    # join is checked too (lwIP may hold NetB's lease)
+    wlan = FakeRp2WlanDhcp()
+    link = bound_on_neta(wlan)
+    link.leave()
+    assert link.join("NetB", "pass-b")
+    link.leave()  # a change back to NetA before NetB was seen UP
+    assert link.join("NetA", "pass-a")
+    wlan.code = 3
+    wlan.dhcp_bound = False
+    assert link.read()[0] == w.LINK_NO_IP
+    wlan.dhcp_bound = True
+    assert link.read()[0] == w.LINK_UP
+
+    # The first join: no address yet (2), then 3 once bound
+    wlan = FakeRp2WlanDhcp()
+    link = w.Cyw43Link(wlan)
+    assert link.join("NetA", "pass-a")
+    wlan.code = 2
+    assert link.read()[0] == w.LINK_NO_IP
+    wlan.code = 3
+    wlan.dhcp_bound = True
+    assert link.read()[0] == w.LINK_UP
+
+    # No ipconfig() (MicroPython before 1.24): after the old link is seen gone, 3 counts
+    wlan = FakeRp2Wlan()
+    link = w.Cyw43Link(wlan)
+    assert link.join("NetA", "pass-a")
+    wlan.code = 3
+    assert link.read()[0] == w.LINK_UP
+    wlan.connect = lambda ssid, key: wlan.calls.append("connect")  # the old link still up
+    wlan.disconnect = lambda: wlan.calls.append("disconnect")
+    link.leave()
+    assert link.join("NetB", "pass-b")
+    assert link.read()[0] == w.LINK_JOINING
+    wlan.code = 1
+    assert link.read()[0] == w.LINK_JOINING
+    wlan.code = 3
+    assert link.read()[0] == w.LINK_UP
+
+    # Through the manager: NetA's link stays up through leave() and the switch to NetB.
+    # The manager holds the join while LEAVING (each poll returns a wait above 0), joins
+    # after leave_timeout_ms; the old link stuck at 3 is then JOINING until the join
+    # timeout: JOIN_TIMEOUT (restartable), and a retry
+    wlan = FakeRp2WlanDhcp()
+    r = Rig(link=w.Cyw43Link(wlan), networks=[("NetA", "pass-a"), ("NetB", "pass-b")],
+            join_timeout_ms=1000)
+    r.mgr.start()
+    r.advance(100)
+    wlan.code = 3
+    wlan.dhcp_bound = True
+    r.advance(100)
+    assert r.state() == w.CONNECTED
+    wlan.connect_sets_join = False
+    wlan.disconnect_clears = False
+    assert r.mgr.report_no_traffic(r.status()["connection"])
+    joins = wlan.calls.count("connect")
+    r.advance(60)
+    assert r.state() == w.BACKOFF  # the backoff (500), then LEAVING held for 300
+    r.advance(700)
+    assert wlan.calls.count("connect") == joins
+    r.advance(200)
+    assert wlan.calls.count("connect") == joins + 1
+    assert r.state() == w.JOINING
+    r.advance(1000)
+    assert r.counter("failures_by_reason")[w.JOIN_TIMEOUT] == 1
+
+
+def test_P10_esp32_got_ip_after_leave():
+    # leave() with GOT_IP still showing: LINK_LEAVING and no address until the disconnect
+    # event (8) shows; then DOWN; NetB's GOT_IP counts. Nothing waits in the link
+    wlan = FakeEsp32Wlan()
+    link = w.Esp32Link(wlan)
+    assert link.join("NetA", "pass-a")
+    wlan.code = 1010
+    wlan.associated = True
+    wlan.address = "192.168.1.23"
+    assert link.read()[0] == w.LINK_UP
+    link.leave()  # the disconnect event hasn't come yet: status still GOT_IP
+    assert link.read() == (w.LINK_LEAVING, w.NONE, 1010)
+    assert link.info()["ip"] is None
+    wlan.code = 8
+    wlan.associated = False
+    assert link.read()[0] == w.LINK_DOWN
+    assert link.join("NetB", "pass-b")
+    assert link.read()[0] == w.LINK_JOINING  # 8, from before this connect(): no news
+    wlan.code = 1010
+    wlan.associated = True
+    assert link.read()[0] == w.LINK_UP
+    assert link.info()["ip"] == "192.168.1.23"
+
+    # The event never comes and the manager joins after its leave_timeout_ms: the join ends
+    # LEAVING, GOT_IP stays JOINING until the status shows something else
+    wlan = FakeEsp32Wlan()
+    link = w.Esp32Link(wlan)
+    assert link.join("NetA", "pass-a")
+    wlan.code = 1010
+    wlan.associated = True
+    wlan.address = "192.168.1.23"
+    assert link.read()[0] == w.LINK_UP
+    link.leave()
+    assert link.read()[0] == w.LINK_LEAVING
+    assert link.join("NetB", "pass-b")
+    assert link.read()[0] == w.LINK_JOINING
+    wlan.code = 8
+    wlan.associated = False
+    assert link.read()[0] == w.LINK_DOWN
+    wlan.code = 1010
+    wlan.associated = True
+    assert link.read()[0] == w.LINK_UP
+
+    # The event already came (8) when leave() is read: DOWN at once; NetB's GOT_IP counts
+    wlan = FakeEsp32Wlan()
+    link = w.Esp32Link(wlan)
+    link.leave()
+    wlan.code = 8
+    assert link.read()[0] == w.LINK_DOWN
+    assert link.join("NetB", "pass-b")
+    wlan.code = 1010
+    wlan.associated = True
+    wlan.address = "192.168.1.23"
+    assert link.read()[0] == w.LINK_UP
+
+    # Through the manager: a driver that never drops (GOT_IP stays after leave()) is held as
+    # LEAVING for leave_timeout_ms, then joined, then ends in JOIN_TIMEOUT, which escalates
+    wlan = FakeEsp32Wlan()
+    r = Rig(link=w.Esp32Link(wlan), join_timeout_ms=1000)
+    r.mgr.start()
+    r.advance(100)
+    wlan.code = 1010
+    wlan.associated = True
+    wlan.address = "192.168.1.23"
+    r.advance(100)
+    assert r.state() == w.CONNECTED
+    assert r.mgr.report_no_traffic(r.status()["connection"])
+    r.advance(3500)
+    assert r.counter("failures_by_reason")[w.JOIN_TIMEOUT] == 1
+
+
 # ---- status lines ----
 
 def test_C01_status_connected():
@@ -1014,6 +2029,46 @@ def test_C03_status_failure_without_hint():
     assert "Hint" not in out
     assert w.reason_hint(w.LINK_LOST) is None
     assert w.reason_hint(w.JOIN_TIMEOUT) is not None
+
+
+def test_C05_status_several_networks():
+    # Several networks: the one tried next with its place (from 1), and the network of the
+    # failure, with a 32-byte SSID and the longest reason and code
+    long_ssid = "0123456789abcdef0123456789abcdef"
+    r = Rig(networks=[(long_ssid, None), ("NetB", None)])
+    r.join_now()
+    r.set_link(w.LINK_FAILED, w.RECOVERY_TIMEOUT, -2147483648)
+    r.advance(60)
+    out = "\n".join(w.status_lines(r.mgr)) + "\n"
+    assert "SSID        : NetB (2 of 2)\n" in out
+    assert ("Last failure: RECOVERY_TIMEOUT (code -2147483648) on %s, 0 s ago\n" % long_ssid
+            in out)
+
+    # One network: the lines as before; NO_TRAFFIC has a hint
+    r = Rig()
+    r.connect_now()
+    assert r.mgr.report_no_traffic(r.status()["connection"])
+    r.advance(60)
+    out = "\n".join(w.status_lines(r.mgr)) + "\n"
+    for needle in ("SSID        : TestNet\n", "Last failure: NO_TRAFFIC (code 0), 0 s ago\n",
+                   "Hint        : check the router, or the address the application checks\n"):
+        assert needle in out, needle
+    assert " of " not in out
+    assert " on " not in out
+
+    # After a change of networks the failure's network is unknown: no " on "
+    r = Rig(networks=THREE)
+    r.join_now()
+    r.set_link(w.LINK_FAILED, w.AUTH_FAILED, 202)
+    r.advance(60)
+    assert r.status()["failure_ssid"] == "NetA"
+    assert r.mgr.set_networks(THREE[:2])
+    r.advance(60)
+    assert r.status()["failure_ssid"] == ""
+    assert r.status()["has_failure"]
+    out = "\n".join(w.status_lines(r.mgr)) + "\n"
+    assert "Last failure: AUTH_FAILED (code 202), 0 s ago\n" in out
+    assert " on " not in out
 
 
 def main():

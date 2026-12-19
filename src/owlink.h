@@ -1,7 +1,9 @@
 /**
  * @file owlink.h
  * @brief Portable Wi-Fi connectivity manager: one state machine that owns the station's
- *        connection (joins, backoff with jitter, recovery and radio-restart escalation).
+ *        connection (joins, backoff with jitter, recovery and radio-restart escalation),
+ *        with a list of networks, network changes at runtime and the application's
+ *        traffic check.
  *
  * The core is plain C99 with static memory and runs from a bare-metal superloop or an RTOS
  * task: the caller calls owlink_poll() and waits the time it returns. A port
@@ -16,11 +18,23 @@
 #define OWLINK_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/** The longest SSID, in bytes (IEEE 802.11): owlink_init() rejects a longer one. */
+#define OWLINK_SSID_MAX_LEN 32U
+
+/** The longest password, in bytes (a WPA2 key as 64 hex digits): owlink_init() rejects a
+ *  longer one. */
+#define OWLINK_PASSWORD_MAX_LEN 64U
+
+/** The most networks a list can hold: owlink_init_networks() and owlink_set_networks()
+ *  reject more. */
+#define OWLINK_NETWORKS_MAX 255U
 
 /** Manager states. */
 typedef enum
@@ -48,6 +62,8 @@ typedef enum
   OWLINK_REASON_IP_LOST,          /**< the address went while the link stayed */
   OWLINK_REASON_RECOVERY_TIMEOUT, /**< the driver's own recovery did not finish */
   OWLINK_REASON_DRIVER_ERROR,     /**< the driver refused a call or the interface went off */
+  OWLINK_REASON_NO_TRAFFIC,       /**< the application saw no traffic on the connection
+                                       (owlink_report_no_traffic()) */
   OWLINK_REASON_COUNT
 } owlink_reason_t;
 
@@ -59,7 +75,12 @@ typedef enum
   OWLINK_LINK_JOINING, /**< joining (also the driver's own rejoin) */
   OWLINK_LINK_NO_IP,   /**< associated, no address */
   OWLINK_LINK_UP,      /**< associated with an address */
-  OWLINK_LINK_FAILED   /**< the attempt failed: see reason and raw */
+  OWLINK_LINK_FAILED,  /**< the attempt failed: see reason and raw */
+  /** The port's leave() of an association hasn't finished: the driver hasn't yet handled
+   *  the disassociation, whose late event would end a join started now. The manager holds
+   *  the next join, without blocking, until the reading changes or leave_timeout_ms has
+   *  passed; the port's next join() ends it. Read as DOWN anywhere else. */
+  OWLINK_LINK_LEAVING
 } owlink_link_t;
 
 /** A port's link reading. */
@@ -72,6 +93,14 @@ typedef struct
   owlink_reason_t reason;
   int32_t raw;                   /**< the platform's own code, shown in the status lines */
 } owlink_link_status_t;
+
+/** One network: its SSID and password (NULL for an open network). The strings are kept as
+ *  pointers, so they must stay as they are while the manager uses them. */
+typedef struct
+{
+  const char *ssid;
+  const char *password;
+} owlink_network_t;
 
 /** Connection details for display. */
 typedef struct
@@ -123,6 +152,9 @@ typedef struct
   uint32_t backoff_max_ms;      /**< longest retry delay (30000) */
   uint8_t jitter_pct;           /**< the delay is drawn from nominal +/- this % (50) */
   uint8_t restart_after_failures; /**< restartable failures before a radio restart (5; 0 = never) */
+  /** How long a join waits, at most, while the port reports LEAVING (300; 0 = no wait).
+   *  The wait is a state the manager polls, never a delay. */
+  uint32_t leave_timeout_ms;
 } owlink_config_t;
 
 /** Counters since owlink_init(). */
@@ -150,7 +182,19 @@ typedef struct
   uint64_t failure_age_ms;
   uint32_t next_retry_ms; /**< in BACKOFF: time to the next attempt, else 0 */
   owlink_counters_t counters;
-  const char *ssid;
+  char ssid[OWLINK_SSID_MAX_LEN + 1U]; /**< the network in use or tried next (a copy) */
+  uint8_t network;                      /**< its index in the list, from 0 */
+  uint8_t network_count;                /**< how many networks the list has (1 or more) */
+  /** The network of the latest failure (a copy), or "" when unknown (after a change of
+   *  networks). */
+  char failure_ssid[OWLINK_SSID_MAX_LEN + 1U];
+  /** A change of networks is recorded and not yet carried out. Once it reads false after the
+   *  latest owlink_set_network() / owlink_set_networks(), the manager uses no earlier list
+   *  or string any more. */
+  bool network_change_pending;
+  /** In CONNECTED: the connection's number, which a traffic report names (see
+   *  owlink_report_no_traffic()); 0 in every other state. */
+  uint32_t connection;
 } owlink_status_t;
 
 /** What happened: one event per transition, each implying the state it enters; leaving
@@ -168,6 +212,9 @@ typedef enum
   OWLINK_EVENT_STOPPED,          /**< stop() carried out: IDLE */
   OWLINK_EVENT_DISCONNECTED,     /**< left CONNECTED: raised just before the event of the
                                       transition that left it, with its reason and raw */
+  OWLINK_EVENT_NETWORK_CHANGED,  /**< owlink_set_network() / owlink_set_networks() carried
+                                      out while running: STARTING, joining the new first
+                                      network */
   OWLINK_EVENT_COUNT
 } owlink_event_id_t;
 
@@ -181,6 +228,14 @@ typedef struct
   owlink_reason_t reason;
   int32_t raw;       /**< FAILED (and the DISCONNECTED before it): the platform's code, else 0 */
   uint32_t retry_ms; /**< FAILED: time until the next attempt, else 0 */
+  /** CONNECTED: the connection's number, for owlink_report_no_traffic() and
+   *  owlink_report_traffic_ok(); else 0. Every entry to CONNECTED gets a new one. */
+  uint32_t connection;
+  /** The network the event concerns, never NULL: STARTED and NETWORK_CHANGED the network it
+   *  joins first; every other event the network the manager was on when the transition began
+   *  (FAILED the one that failed, STOPPED and a DISCONNECTED the one it left). A copy, valid
+   *  only during the callback. */
+  const char *ssid;
 } owlink_event_t;
 
 /**
@@ -196,8 +251,16 @@ typedef struct
 {
   owlink_port_t port;
   owlink_config_t cfg;
-  const char *ssid;
-  const char *password;
+  owlink_network_t single;          /* owlink_init()'s network */
+  const owlink_network_t *networks; /* owlink_init_networks()'s list; NULL: single */
+  uint8_t network_count;
+  uint8_t network_index;            /* the network in use or tried next */
+  bool has_failure_network;
+  uint8_t failure_network;          /* the latest failure's network, in the current list */
+  bool change_pending;              /* a change of networks requested, not yet carried out */
+  owlink_network_t pending_single;  /* owlink_set_network()'s network */
+  const owlink_network_t *pending_networks; /* owlink_set_networks()'s list; NULL: single */
+  uint8_t pending_count;
   owlink_event_cb_t event_cb;
   void *event_user;
   bool initialised;
@@ -217,6 +280,11 @@ typedef struct
   int32_t last_raw;
   uint64_t failure_ms; /* clock_ms at the latest failure */
   owlink_counters_t counters;
+  uint32_t connection;        /* the latest entry to CONNECTED's number (0: none yet) */
+  uint8_t traffic_report;     /* the application's latest traffic report (owlink.c) */
+  uint32_t traffic_report_on; /* the connection that report is about */
+  bool traffic_unproven;      /* since a NO_TRAFFIC failure, until traffic is reported OK */
+  bool wake_requested;        /* owlink_wake(): the next poll runs at once */
 } owlink_t;
 
 /** Fill @p cfg with the documented defaults. */
@@ -224,14 +292,56 @@ void owlink_config_defaults(owlink_config_t *cfg);
 
 /**
  * Prepare @p m. @p cfg NULL gives the defaults. @p ssid and @p password are kept as
- * pointers (static strings: nothing is copied); @p password may be NULL. Returns false for
- * a NULL manager, port or SSID, a port without a required function, a lock without an
- * unlock, or an invalid configuration (a zero period, timeout or backoff base, a base above
- * the maximum, or a jitter above 100 %).
+ * pointers (static strings: nothing is copied). @p password NULL is an open network, the
+ * spelling every port understands; an empty string is passed to the driver as it is (the
+ * Pico SDK, for one, then joins with WPA2 and an empty key, which fails). Returns false for
+ * a NULL manager, port or SSID, an SSID of 0 or more than OWLINK_SSID_MAX_LEN bytes, a
+ * password of more than OWLINK_PASSWORD_MAX_LEN bytes, a port without a required function, a
+ * lock without an unlock, or an invalid configuration (a zero period, timeout or backoff
+ * base, a base above the maximum, or a jitter above 100 %).
  */
 bool owlink_init(owlink_t *m, const owlink_port_t *port,
                  const owlink_config_t *cfg, const char *ssid,
                  const char *password);
+
+/**
+ * Prepare @p m with @p count networks to choose from, as owlink_init() does with one. The
+ * list is kept as a pointer (static: nothing is copied), and it, its entries and their
+ * strings must stay as they are while the manager uses them. It starts with networks[0].
+ * A join that fails, and a NO_TRAFFIC failure, move to the next network (round robin);
+ * another failure after a connection retries the same network first; stop() returns to
+ * networks[0]. Returns false for a NULL list, a count of 0 or above OWLINK_NETWORKS_MAX, an
+ * entry owlink_init() would reject, or what owlink_init() rejects. A running manager must not
+ * be copied.
+ */
+bool owlink_init_networks(owlink_t *m, const owlink_port_t *port,
+                          const owlink_config_t *cfg, const owlink_network_t *networks,
+                          size_t count);
+
+/**
+ * Change the network, as owlink_init() gives it: recorded, and carried out by the next due
+ * owlink_poll() whose requests branch takes it: STOPPED, STARTED or NETWORK_CHANGED, in that
+ * transition's commit, with the latest request at that moment (also one made during that
+ * branch's leave()), or in IDLE without a start. A request made from any other port call
+ * (join(), link_status()) or from a callback waits for the next due poll. The last request
+ * wins. Running: leave(), DISCONNECTED (NONE) when it was connected, then NETWORK_CHANGED and
+ * STARTING, joining the new network; the backoff and the escalation start over and the
+ * counters stay. A pending stop() is carried out first (STOPPED), and a pending start() from
+ * IDLE second (STARTED, on the new network); in IDLE without a start the change is made
+ * with no event. The strings are kept as pointers. Storage that the current or a pending
+ * configuration still references stays borrowed: it must stay as it is. Once
+ * owlink_get_status() shows network_change_pending false after the latest request, the
+ * manager references only that request's storage; storage that request doesn't share may
+ * be reused. With several writers, the application coordinates which request's storage is
+ * still in use. Returns false for an invalid network (as owlink_init() checks), and then
+ * records nothing: an earlier pending request stays. Safe from any task, from a port call
+ * and from the callback.
+ */
+bool owlink_set_network(owlink_t *m, const char *ssid, const char *password);
+
+/** Change the list of networks, as owlink_init_networks() gives it; otherwise as
+ *  owlink_set_network(). */
+bool owlink_set_networks(owlink_t *m, const owlink_network_t *networks, size_t count);
 
 /** Set the event callback (NULL for none). */
 void owlink_set_event_cb(owlink_t *m, owlink_event_cb_t cb, void *user);
@@ -244,9 +354,19 @@ void owlink_stop(owlink_t *m);
 /**
  * Run the state machine. Returns the milliseconds until it next needs to run: at most
  * poll_period_ms, less when a timer expires sooner. A call before that time only reads
- * now_ms() and returns the remaining time, so a superloop can call it on every pass.
+ * now_ms() and returns the remaining time, so a superloop can call it on every pass; after
+ * owlink_wake() the next call runs at once. Never waits.
  */
 uint32_t owlink_poll(owlink_t *m);
+
+/**
+ * Something changed (the port saw a Wi-Fi or address event): the next owlink_poll() runs
+ * the state machine at once instead of returning the remaining wait. For an RTOS task that
+ * sleeps until the time owlink_poll() returns and is woken early by the port (the ESP-IDF
+ * port's owlink_esp_idf_notify_task()). Only recorded; safe from any task and from the
+ * callback.
+ */
+void owlink_wake(owlink_t *m);
 
 /** Copy the status (under the lock). */
 void owlink_get_status(const owlink_t *m, owlink_status_t *out);
@@ -256,6 +376,32 @@ void owlink_get_info(const owlink_t *m, owlink_info_t *out);
 
 /** True in CONNECTED only. */
 bool owlink_is_connected(const owlink_t *m);
+
+/**
+ * The application's own check (a probe of the gateway or a LAN host) saw no traffic on
+ * connection @p connection: the CONNECTED event's number, or owlink_status_t.connection
+ * taken when the probe started (0 outside CONNECTED). Recorded only while CONNECTED with that
+ * connection current; true means recorded (queued for the next due owlink_poll()), not
+ * carried out yet. A probe that spanned a reconnect, even to the same network, changes
+ * nothing (false): probe again with the new number. Every entry to CONNECTED gets a new
+ * number; stop() and changes of networks don't restart the count, so an old number never
+ * comes back (until it wraps after 2^32 connections). The next due owlink_poll() carries it
+ * out: leave(), DISCONNECTED and FAILED with OWLINK_REASON_NO_TRAFFIC, then the backoff and a
+ * rejoin. NO_TRAFFIC counts towards a radio restart, and a connection made after it doesn't
+ * reset that count until owlink_report_traffic_ok(). The last report wins. Safe from any task,
+ * from a port call and from the callback; on bare metal, call it from the superloop, not an
+ * interrupt.
+ */
+bool owlink_report_no_traffic(owlink_t *m, uint32_t connection);
+
+/**
+ * The application's check passed on connection @p connection: after a NO_TRAFFIC failure,
+ * the escalation count starts over, as connecting normally does. Report it whenever a probe
+ * passes after a failed one. Same rules as owlink_report_no_traffic(); the next due
+ * owlink_poll() applies it right after it reads the link (a report made during that read
+ * counts), whatever the reading.
+ */
+bool owlink_report_traffic_ok(owlink_t *m, uint32_t connection);
 
 /** Names for logs and the status lines ("?" for a value out of range). */
 const char *owlink_state_name(owlink_state_t state);

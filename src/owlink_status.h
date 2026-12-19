@@ -46,8 +46,8 @@ void owlink_status_lines(const owlink_t *m, owlink_line_fn emit,
 
 /**
  * What to check after a failure that needs the user, or NULL: AUTH_FAILED, AP_NOT_FOUND,
- * CONNECT_FAILED and JOIN_TIMEOUT have one. A timeout gets one too: a platform that can't
- * classify failures (the UNO R4) reports them all as timeouts.
+ * CONNECT_FAILED, JOIN_TIMEOUT and NO_TRAFFIC have one. A timeout gets one too: a platform
+ * that can't classify failures (the UNO R4) reports them all as timeouts.
  */
 const char *owlink_reason_hint(owlink_reason_t reason);
 

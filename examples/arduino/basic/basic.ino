@@ -113,7 +113,8 @@ static void wifi_event(void *user, const owlink_event_t *event) {
     Serial.print(" retry_ms=");
     Serial.print((unsigned long)event->retry_ms);
   }
-  Serial.println();
+  Serial.print(" ssid=");
+  Serial.println(event->ssid);  // the network the event concerns; never NULL
 
   if (event->id == OWLINK_EVENT_CONNECTED) {
     Serial.print("WiFi connected. IP: ");

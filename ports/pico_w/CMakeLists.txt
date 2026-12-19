@@ -5,8 +5,10 @@
 #   target_link_libraries(my_app pico_stdlib pico_cyw43_arch_lwip_threadsafe_background
 #                         owlink_pico_w)
 #
-# The application picks the cyw43 architecture library (the port is built and tested with
-# pico_cyw43_arch_lwip_threadsafe_background) and provides its lwipopts.h.
+# The application picks the cyw43 architecture library and provides its lwipopts.h: bare
+# metal, pico_cyw43_arch_lwip_threadsafe_background (examples/pico/basic); under FreeRTOS,
+# pico_cyw43_arch_lwip_sys_freertos with a kernel library such as FreeRTOS-Kernel-Heap4
+# (examples/pico/freertos), which turns on the port's mutex and owlink_pico_w_notify_task().
 add_library(owlink_pico_w INTERFACE)
 
 target_sources(owlink_pico_w INTERFACE

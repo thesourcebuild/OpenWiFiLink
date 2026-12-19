@@ -14,6 +14,7 @@
 #define OWLINK_MAP_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "owlink.h"
 
@@ -60,8 +61,17 @@ void owlink_map_esp_reason(uint32_t reason, owlink_link_status_t *out);
 
 /**
  * The ESP32 link record: what the event handlers saw, kept under the port's spinlock.
- * Rules: an 8 never replaces a kept failure (only the port's own join() / leave() clear
- * it); while OFF only STA_START changes anything; UP needs an association and an address.
+ * Rules: an 8 never replaces a kept failure; while OFF only STA_START changes anything; UP
+ * needs an association and an address. The port's own join() and leave() mark the record
+ * not associated and clear the kept failure at once. A CONNECTED or DISCONNECTED event that
+ * names another SSID than the port's latest join (a late event of the previous network, or
+ * any after leave()) changes nothing; one without a usable SSID (none, or longer than
+ * OWLINK_SSID_MAX_LEN) is taken, so a real failure is never dropped for it. A leave() of an
+ * association expects that association's DISCONNECTED: until any DISCONNECTED (or the next
+ * join) comes, the leave is pending and the link reads LEAVING, so the manager holds the
+ * next join (without blocking, up to its leave_timeout_ms) and the previous session's late
+ * events can't reach it. A same-SSID event that comes after that time can't be told from
+ * the new join's.
  */
 typedef struct
 {
@@ -69,18 +79,33 @@ typedef struct
   bool associated;
   bool failure_kept;
   uint32_t reason;
+  uint8_t ssid[OWLINK_SSID_MAX_LEN]; /* the SSID of the port's latest join, not terminated */
+  uint8_t ssid_len;                  /* 0 after leave(): no join */
+  bool leaving;                      /* leave() of an association, its DISCONNECTED not yet seen */
 } owlink_esp_record_t;
 
 void owlink_esp_record_init(owlink_esp_record_t *rec);    /* OFF */
 void owlink_esp_on_start(owlink_esp_record_t *rec);       /* STA_START */
 void owlink_esp_on_stop(owlink_esp_record_t *rec);        /* STA_STOP */
-void owlink_esp_on_connected(owlink_esp_record_t *rec);   /* STA_CONNECTED */
-void owlink_esp_on_disconnected(owlink_esp_record_t *rec, uint32_t reason);
+/** STA_CONNECTED, with the event's SSID (wifi_event_sta_connected_t). */
+void owlink_esp_on_connected(owlink_esp_record_t *rec, const uint8_t *ssid,
+                             size_t ssid_len);
+/** STA_DISCONNECTED, with the event's SSID and reason (wifi_event_sta_disconnected_t). */
+void owlink_esp_on_disconnected(owlink_esp_record_t *rec, const uint8_t *ssid,
+                                size_t ssid_len, uint32_t reason);
 /** Before the port's own radio stop: OFF until the next STA_START. */
 void owlink_esp_mark_off(owlink_esp_record_t *rec);
-/** In the port's join() and leave(). */
-void owlink_esp_clear_failure(owlink_esp_record_t *rec);
-/** The link reading, with the address read live by the port. */
+/** In the port's join(), before the driver call: not associated, no kept failure, no leave
+ *  pending, and @p ssid (at most OWLINK_SSID_MAX_LEN bytes are kept) is the SSID joined. */
+void owlink_esp_on_join(owlink_esp_record_t *rec, const char *ssid);
+/** In the port's leave(), before the driver call: not associated, no kept failure, no SSID
+ *  joined; pending until a DISCONNECTED comes when it was associated. */
+void owlink_esp_on_leave(owlink_esp_record_t *rec);
+/** True while a leave() of an association waits for its DISCONNECTED (the link then reads
+ *  LEAVING). */
+bool owlink_esp_leave_pending(const owlink_esp_record_t *rec);
+/** The link reading, with the address read live by the port: LEAVING while a leave is
+ *  pending. */
 void owlink_esp_link(const owlink_esp_record_t *rec, bool has_address,
                      owlink_link_status_t *out);
 
@@ -89,17 +114,49 @@ void owlink_esp_link(const owlink_esp_record_t *rec, bool has_address,
  * attempt can end back at 0 without a failure code staying visible (after a bad password
  * the driver disassociates). So from the port's own join() until UP, DOWN means the
  * attempt ended: FAILED with CONNECT_FAILED. After UP, DOWN is DOWN.
+ *
+ * It also keeps a previous network's address from counting as a new one's. lwIP keeps the
+ * netif's address across a link-down, and each link-up asks DHCP for that address again, so
+ * cyw43_tcpip_link_status() reports UP as soon as the link is up. After a join of another SSID
+ * than the address was last counted on, code 3 counts as UP only once DHCP has bound the
+ * address (when DHCP runs on the netif); until then it reads NO_IP. A join of another SSID
+ * also ends that ownership at once, so after A, B (never seen UP) and A again, A's join is
+ * checked too. Same-SSID rejoins count at once, as before.
+ *
+ * A leave() of an association owes a disassociation event, which resets the driver's join
+ * state: had it come after the next join started, it would end that join. Until the code
+ * falls to DOWN (the event handled), the tracker reads LEAVING, so the manager holds the next
+ * join without blocking; the port's next arm() ends it.
  */
 typedef struct
 {
   bool armed;
+  bool leaving;                              /* leave() of an association, not yet DOWN */
+  bool distrust;                             /* join_ssid differs from bound_ssid */
+  char join_ssid[OWLINK_SSID_MAX_LEN + 1U];  /* the SSID of the port's latest join */
+  char bound_ssid[OWLINK_SSID_MAX_LEN + 1U]; /* the SSID the address last counted on */
 } owlink_cyw43_join_t;
 
-void owlink_cyw43_arm(owlink_cyw43_join_t *join);    /* the port's join() */
-void owlink_cyw43_disarm(owlink_cyw43_join_t *join); /* leave(), restart */
-/** A cyw43 link code as a link reading (codes outside -3..3 are DOWN). */
-void owlink_cyw43_link(owlink_cyw43_join_t *join, int32_t code,
-                       owlink_link_status_t *out);
+/** The port's join(), before the driver call: armed, and @p ssid (at most
+ *  OWLINK_SSID_MAX_LEN bytes are kept) is the SSID joined. Another SSID than the address
+ *  last counted on distrusts the address, and no network owns it any more. */
+void owlink_cyw43_arm(owlink_cyw43_join_t *join, const char *ssid);
+void owlink_cyw43_disarm(owlink_cyw43_join_t *join); /* restart: no event follows */
+/** The port's leave(): disarmed, and @p associated (the link was up, so a disassociation
+ *  event will come) makes the tracker read LEAVING until the code falls to DOWN. */
+void owlink_cyw43_leave(owlink_cyw43_join_t *join, bool associated);
+/** True after a join of another SSID than the address last counted on, until it counts. */
+bool owlink_cyw43_distrusts(const owlink_cyw43_join_t *join);
+/** Whether code 3 counts as UP: not while distrusted with DHCP running and not yet bound.
+ *  Changes nothing (for the port's info()). */
+bool owlink_cyw43_counts_up(const owlink_cyw43_join_t *join, int32_t code,
+                            bool dhcp_running, bool dhcp_bound);
+/** A cyw43 link code as a link reading (codes outside -3..3 are DOWN). @p dhcp_running: DHCP
+ *  runs on the station netif; @p dhcp_bound: it has bound the address (a port whose stack
+ *  clears the address itself passes false, false). Code 3 that doesn't count is NO_IP, and
+ *  the tracker stays armed. While leaving: LEAVING until the code is DOWN, which ends it. */
+void owlink_cyw43_link(owlink_cyw43_join_t *join, int32_t code, bool dhcp_running,
+                       bool dhcp_bound, owlink_link_status_t *out);
 
 /**
  * A UNO R4 status (the bridge firmware's cached value) and the live address as a link

@@ -18,6 +18,11 @@
  * before, so this only bounds the doubling loop. */
 #define OWLINK_BACKOFF_N_MAX 31U
 
+/* owlink_t.traffic_report: the application's latest report about one connection. */
+#define OWLINK_TRAFFIC_NONE       0U
+#define OWLINK_TRAFFIC_NO_TRAFFIC 1U
+#define OWLINK_TRAFFIC_OK         2U
+
 /*---------------------------------------------------------------------------------------
  * Helpers
  *-------------------------------------------------------------------------------------*/
@@ -73,6 +78,25 @@ static uint64_t mgr_clock(owlink_t *m, uint32_t tick)
   return now;
 }
 
+/* Network @p index of the list (owlink_init()'s single network when there is no list). */
+static const owlink_network_t *mgr_network(const owlink_t *m, uint8_t index)
+{
+  return (m->networks != NULL) ? &m->networks[index] : &m->single;
+}
+
+/* Copy @p ssid (at most OWLINK_SSID_MAX_LEN bytes, as validated) into @p out, terminated. */
+static void mgr_copy_ssid(char *out, const char *ssid)
+{
+  size_t n = 0U;
+
+  while ((n < OWLINK_SSID_MAX_LEN) && (ssid[n] != '\0'))
+  {
+    out[n] = ssid[n];
+    n++;
+  }
+  out[n] = '\0';
+}
+
 /* Milliseconds in the current state at clock @p now. */
 static uint64_t mgr_in_state(const owlink_t *m, uint64_t now)
 {
@@ -91,6 +115,7 @@ static bool mgr_reason_is_restartable(owlink_reason_t reason)
   case OWLINK_REASON_DHCP_TIMEOUT:
   case OWLINK_REASON_RECOVERY_TIMEOUT:
   case OWLINK_REASON_DRIVER_ERROR:
+  case OWLINK_REASON_NO_TRAFFIC:
     restartable = true;
     break;
   default:
@@ -166,6 +191,7 @@ static owlink_state_t mgr_event_state(owlink_event_id_t id)
   case OWLINK_EVENT_STARTED:
   case OWLINK_EVENT_RADIO_RESTARTED:
   case OWLINK_EVENT_INTERFACE_OFF:
+  case OWLINK_EVENT_NETWORK_CHANGED:
     state = OWLINK_STATE_STARTING;
     break;
   case OWLINK_EVENT_JOINING:
@@ -190,6 +216,25 @@ static owlink_state_t mgr_event_state(owlink_event_id_t id)
   return state;
 }
 
+/* Carry out a pending change of networks (the caller holds the lock): the latest request
+ * becomes the list, from its first network, and the failure's network is unknown in it. The
+ * earlier list is no longer used: the event names were copied before. */
+static void mgr_swap_networks_locked(owlink_t *m)
+{
+  if (m->change_pending)
+  {
+    if (m->pending_networks == NULL)
+    {
+      m->single = m->pending_single;
+    }
+    m->networks = m->pending_networks;
+    m->network_count = m->pending_count;
+    m->network_index = 0U;
+    m->has_failure_network = false;
+    m->change_pending = false;
+  }
+}
+
 /* The bookkeeping of event @p id at clock @p now, leaving state @p from. The caller holds the
  * lock and changes the state in the same locked section, so owlink_get_status() never
  * sees the one without the other. */
@@ -208,9 +253,16 @@ static void mgr_account_locked(owlink_t *m, owlink_state_t from,
     m->counters.join_attempts++;
     break;
   case OWLINK_EVENT_CONNECTED:
-    /* Connected: the backoff and the escalation start over. */
+    /* Connected: the backoff starts over, and so does the escalation, unless this
+     * connection follows a NO_TRAFFIC failure: a hung driver "connects" on every rejoin, so
+     * only owlink_report_traffic_ok() proves it. A new number for the traffic reports,
+     * skipping 0 (none). */
     m->backoff_n = 0U;
-    m->restartable_failures = 0U;
+    if (!m->traffic_unproven)
+    {
+      m->restartable_failures = 0U;
+    }
+    m->connection = (m->connection == UINT32_MAX) ? 1U : (m->connection + 1U);
     m->counters.has_connected = true;
     m->counters.last_connect_ms = now;
     if (from == OWLINK_STATE_JOINING)
@@ -229,24 +281,52 @@ static void mgr_account_locked(owlink_t *m, owlink_state_t from,
     {
       m->restartable_failures++;
     }
+    if (reason == OWLINK_REASON_NO_TRAFFIC)
+    {
+      m->traffic_unproven = true;
+    }
     m->has_failure = true;
     m->last_reason = reason;
     m->last_raw = raw;
     m->failure_ms = now;
     m->counters.failures++;
     m->counters.failures_by_reason[reason]++;
+    m->has_failure_network = true;
+    m->failure_network = m->network_index;
+    if ((from == OWLINK_STATE_JOINING) || (reason == OWLINK_REASON_NO_TRAFFIC))
+    {
+      /* A join that didn't connect, or a network that carries no traffic: the next one. A
+       * failure after a connection otherwise retries the same network first. */
+      m->network_index =
+          (uint8_t)(((uint32_t)m->network_index + 1U) % (uint32_t)m->network_count);
+    }
     break;
   case OWLINK_EVENT_RADIO_RESTARTED:
     m->counters.radio_restarts++;
     m->restartable_failures = 0U;
     break;
   case OWLINK_EVENT_STOPPED:
-    /* Stopped: the next start() begins with a fresh backoff and escalation count. */
+    /* Stopped: the next start() begins with a fresh backoff and escalation count, on the
+     * first network (of a pending change of networks, carried out now). */
     m->backoff_n = 0U;
     m->restartable_failures = 0U;
+    m->traffic_unproven = false;
+    m->network_index = 0U;
+    mgr_swap_networks_locked(m);
+    break;
+  case OWLINK_EVENT_STARTED:
+    /* A pending change of networks is carried out now: it starts on the new list. */
+    mgr_swap_networks_locked(m);
+    break;
+  case OWLINK_EVENT_NETWORK_CHANGED:
+    /* A new list: the backoff and the escalation start over; the counters stay. */
+    m->backoff_n = 0U;
+    m->restartable_failures = 0U;
+    m->traffic_unproven = false;
+    mgr_swap_networks_locked(m);
     break;
   default:
-    /* STARTED, LINK_INTERRUPTED, INTERFACE_OFF: the state change only. */
+    /* LINK_INTERRUPTED, INTERFACE_OFF: the state change only. */
     break;
   }
 }
@@ -254,7 +334,10 @@ static void mgr_account_locked(owlink_t *m, owlink_state_t from,
 /* Raise event @p id and enter the state it stands for; the caller has already made the
  * transition's port call. @p reason, @p raw and @p retry_ms as owlink_event_t
  * describes them (NONE / 0 where they don't apply). Leaving CONNECTED raises DISCONNECTED
- * first, with the same reason and raw. */
+ * first, with the same reason and raw. The events name their network from copies made under
+ * the lock (the callbacks never read the application's strings): the network the manager
+ * was on before the bookkeeping, or for STARTED and NETWORK_CHANGED the one it joins first
+ * (after a change of networks the bookkeeping carries out). */
 static void mgr_transition(owlink_t *m, owlink_event_id_t id,
                            owlink_reason_t reason, int32_t raw, uint32_t retry_ms)
 {
@@ -264,12 +347,18 @@ static void mgr_transition(owlink_t *m, owlink_event_id_t id,
   owlink_event_t event;
   owlink_event_cb_t cb;
   void *user;
+  uint32_t connection;
+  char ssid_before[OWLINK_SSID_MAX_LEN + 1U];
+  char ssid_after[OWLINK_SSID_MAX_LEN + 1U];
 
   mgr_lock(m);
   now = mgr_clock_locked(m, tick);
+  mgr_copy_ssid(ssid_before, mgr_network(m, m->network_index)->ssid);
   m->state = mgr_event_state(id);
   m->state_ms = now;
   mgr_account_locked(m, from, id, reason, raw, retry_ms, now);
+  mgr_copy_ssid(ssid_after, mgr_network(m, m->network_index)->ssid);
+  connection = (id == OWLINK_EVENT_CONNECTED) ? m->connection : 0U;
   cb = m->event_cb;
   user = m->event_user;
   mgr_unlock(m);
@@ -283,12 +372,18 @@ static void mgr_transition(owlink_t *m, owlink_event_id_t id,
       event.reason = reason;
       event.raw = raw;
       event.retry_ms = 0U;
+      event.connection = 0U;
+      event.ssid = ssid_before;
       cb(user, &event);
     }
     event.id = id;
     event.reason = reason;
     event.raw = raw;
     event.retry_ms = retry_ms;
+    event.connection = connection;
+    event.ssid = ((id == OWLINK_EVENT_STARTED) || (id == OWLINK_EVENT_NETWORK_CHANGED))
+                     ? ssid_after
+                     : ssid_before;
     cb(user, &event);
   }
 }
@@ -331,10 +426,12 @@ static void mgr_leave(const owlink_t *m)
   m->port.leave(m->port.ctx);
 }
 
-/* Start a join and enter JOINING; a join that could not start is a driver error. */
+/* Start a join of the current network and enter JOINING; a join that could not start is a
+ * driver error. */
 static void mgr_begin_join(owlink_t *m)
 {
-  bool started = m->port.join(m->port.ctx, m->ssid, m->password);
+  const owlink_network_t *network = mgr_network(m, m->network_index);
+  bool started = m->port.join(m->port.ctx, network->ssid, network->password);
 
   mgr_transition(m, OWLINK_EVENT_JOINING, OWLINK_REASON_NONE, 0, 0U);
   if (!started)
@@ -348,12 +445,34 @@ static void mgr_begin_join(owlink_t *m)
  * One step per state (the transition table, first matching row wins)
  *-------------------------------------------------------------------------------------*/
 
+/* The port still leaves an association (LEAVING) and the join may wait for it: at most
+ * leave_timeout_ms since @p since (ms in the state when the join became due). Never a delay:
+ * the next due poll reads the link again. */
+static bool mgr_join_waits(const owlink_t *m, const owlink_link_status_t *link, uint64_t since)
+{
+  return (link->link == OWLINK_LINK_LEAVING) && (since < (uint64_t)m->cfg.leave_timeout_ms);
+}
+
+/* A LEAVING reading where no join is due (JOINING, CONNECTED, RECOVERING): nothing is
+ * associated, so it is DOWN. */
+static void mgr_leaving_is_down(owlink_link_status_t *link)
+{
+  if (link->link == OWLINK_LINK_LEAVING)
+  {
+    link->link = OWLINK_LINK_DOWN;
+  }
+}
+
 static void mgr_step_starting(owlink_t *m, uint64_t now)
 {
   owlink_link_status_t link;
 
   mgr_read_link(m, &link);
-  if (link.link != OWLINK_LINK_OFF)
+  if (mgr_join_waits(m, &link, mgr_in_state(m, now)))
+  {
+    /* The previous association is still leaving: join at a later poll. */
+  }
+  else if (link.link != OWLINK_LINK_OFF)
   {
     mgr_begin_join(m);
   }
@@ -372,6 +491,7 @@ static void mgr_step_joining(owlink_t *m, uint64_t now)
   owlink_link_status_t link;
 
   mgr_read_link(m, &link);
+  mgr_leaving_is_down(&link);
   if (link.link == OWLINK_LINK_UP)
   {
     mgr_transition(m, OWLINK_EVENT_CONNECTED, OWLINK_REASON_NONE, 0, 0U);
@@ -396,11 +516,39 @@ static void mgr_step_joining(owlink_t *m, uint64_t now)
   }
 }
 
+/* Take the application's traffic report if it is of @p kind and about the current
+ * connection: true when it was, and the slot is then empty. A report about an earlier
+ * connection never matches. */
+static bool mgr_take_traffic_report(owlink_t *m, uint8_t kind)
+{
+  bool taken;
+
+  mgr_lock(m);
+  taken = (m->traffic_report == kind) && (m->traffic_report_on == m->connection);
+  if (taken)
+  {
+    m->traffic_report = OWLINK_TRAFFIC_NONE;
+  }
+  mgr_unlock(m);
+
+  return taken;
+}
+
 static void mgr_step_connected(owlink_t *m)
 {
   owlink_link_status_t link;
 
   mgr_read_link(m, &link);
+  mgr_leaving_is_down(&link);
+  /* Traffic reported OK, right after the read (a report made during it counts) and before
+   * the driver's rows: it proves this connection whatever the reading. After a NO_TRAFFIC
+   * failure the escalation starts over. */
+  if (mgr_take_traffic_report(m, OWLINK_TRAFFIC_OK) && m->traffic_unproven)
+  {
+    m->traffic_unproven = false;
+    m->restartable_failures = 0U;
+  }
+
   if (link.link == OWLINK_LINK_JOINING)
   {
     /* The driver rejoins by itself: a disconnect, not a failure. */
@@ -429,7 +577,12 @@ static void mgr_step_connected(owlink_t *m)
   }
   else
   {
-    /* UP. */
+    /* UP, but the application's check may have seen no traffic: rejoin. */
+    if (mgr_take_traffic_report(m, OWLINK_TRAFFIC_NO_TRAFFIC))
+    {
+      mgr_leave(m);
+      mgr_fail(m, OWLINK_REASON_NO_TRAFFIC, 0);
+    }
   }
 }
 
@@ -438,6 +591,7 @@ static void mgr_step_recovering(owlink_t *m, uint64_t now)
   owlink_link_status_t link;
 
   mgr_read_link(m, &link);
+  mgr_leaving_is_down(&link);
   if (link.link == OWLINK_LINK_DOWN)
   {
     mgr_leave(m);
@@ -486,6 +640,10 @@ static void mgr_step_backoff(owlink_t *m, uint64_t now)
       {
         mgr_transition(m, OWLINK_EVENT_INTERFACE_OFF, OWLINK_REASON_NONE, 0, 0U);
       }
+      else if (mgr_join_waits(m, &link, mgr_in_state(m, now) - m->backoff_ms))
+      {
+        /* The previous association is still leaving: join at a later poll. */
+      }
       else
       {
         mgr_begin_join(m);
@@ -494,12 +652,22 @@ static void mgr_step_backoff(owlink_t *m, uint64_t now)
   }
 }
 
+/* The requests first, in this order: stop, start, a change of networks; then the state's
+ * step. A change of networks is carried out in the commit of STOPPED, STARTED or
+ * NETWORK_CHANGED (the latest request, also one made during this poll's leave()), or here
+ * in IDLE without a start, with no event. */
 static void mgr_step(owlink_t *m, uint64_t now)
 {
   bool run;
+  bool change;
 
   mgr_lock(m);
   run = m->run_requested;
+  if (!run && (m->state == OWLINK_STATE_IDLE))
+  {
+    mgr_swap_networks_locked(m);
+  }
+  change = m->change_pending;
   mgr_unlock(m);
 
   if (!run && (m->state != OWLINK_STATE_IDLE))
@@ -510,6 +678,11 @@ static void mgr_step(owlink_t *m, uint64_t now)
   else if (run && (m->state == OWLINK_STATE_IDLE))
   {
     mgr_transition(m, OWLINK_EVENT_STARTED, OWLINK_REASON_NONE, 0, 0U);
+  }
+  else if (change && (m->state != OWLINK_STATE_IDLE))
+  {
+    mgr_leave(m);
+    mgr_transition(m, OWLINK_EVENT_NETWORK_CHANGED, OWLINK_REASON_NONE, 0, 0U);
   }
   else
   {
@@ -558,7 +731,15 @@ static uint32_t mgr_next_wait(const owlink_t *m, uint64_t now)
     timeout = m->cfg.recovery_timeout_ms;
     break;
   case OWLINK_STATE_BACKOFF:
+    /* Past the delay, the join can only be waiting for a LEAVING port: the next poll is due
+     * within the leave timeout (the poll period at most), never at once. */
     timeout = m->backoff_ms;
+    if (mgr_in_state(m, now) >= (uint64_t)timeout)
+    {
+      timeout = (uint32_t)(((uint64_t)timeout + (uint64_t)m->cfg.leave_timeout_ms > UINT32_MAX)
+                               ? UINT32_MAX
+                               : (timeout + m->cfg.leave_timeout_ms));
+    }
     break;
   default:
     timed = false;
@@ -583,6 +764,40 @@ static uint32_t mgr_next_wait(const owlink_t *m, uint64_t now)
   }
 
   return wait;
+}
+
+/* The length of @p text, counting at most @p limit + 1 bytes: enough to tell a text over the
+ * limit, without reading far past it (strnlen() isn't C99). */
+static size_t mgr_text_len(const char *text, size_t limit)
+{
+  size_t n = 0U;
+
+  while ((n <= limit) && (text[n] != '\0'))
+  {
+    n++;
+  }
+
+  return n;
+}
+
+/* An SSID of 1 to OWLINK_SSID_MAX_LEN bytes, and no password or one of at most
+ * OWLINK_PASSWORD_MAX_LEN bytes. A driver copies them into fixed fields: the cyw43 driver
+ * copies the SSID into a 36-byte buffer without checking its length. */
+static bool mgr_credentials_are_valid(const char *ssid, const char *password)
+{
+  bool valid = false;
+
+  if (ssid != NULL)
+  {
+    valid = (ssid[0] != '\0') &&
+            (mgr_text_len(ssid, OWLINK_SSID_MAX_LEN) <= OWLINK_SSID_MAX_LEN);
+    if (valid && (password != NULL))
+    {
+      valid = (mgr_text_len(password, OWLINK_PASSWORD_MAX_LEN) <= OWLINK_PASSWORD_MAX_LEN);
+    }
+  }
+
+  return valid;
 }
 
 static bool mgr_port_is_valid(const owlink_port_t *port)
@@ -616,17 +831,36 @@ void owlink_config_defaults(owlink_config_t *cfg)
     cfg->backoff_max_ms = 30000U;
     cfg->jitter_pct = 50U;
     cfg->restart_after_failures = 5U;
+    cfg->leave_timeout_ms = 300U;
   }
 }
 
-bool owlink_init(owlink_t *m, const owlink_port_t *port,
-                 const owlink_config_t *cfg, const char *ssid,
-                 const char *password)
+/* A list of 1 to OWLINK_NETWORKS_MAX networks, each with credentials owlink_init() accepts.
+ * The count is checked before it is narrowed to the manager's uint8_t. */
+static bool mgr_networks_are_valid(const owlink_network_t *networks, size_t count)
+{
+  bool valid = (networks != NULL) && (count > 0U) && (count <= OWLINK_NETWORKS_MAX);
+  size_t i = 0U;
+
+  while (valid && (i < count))
+  {
+    valid = mgr_credentials_are_valid(networks[i].ssid, networks[i].password);
+    i++;
+  }
+
+  return valid;
+}
+
+/* The common part of owlink_init() and owlink_init_networks(): @p single is owlink_init()'s
+ * network (NULL with a list), @p networks the list (NULL with a single network). */
+static bool mgr_init(owlink_t *m, const owlink_port_t *port, const owlink_config_t *cfg,
+                     const owlink_network_t *single, const owlink_network_t *networks,
+                     uint8_t count)
 {
   bool ok = false;
   owlink_config_t config;
 
-  if ((m != NULL) && (port != NULL) && (ssid != NULL) && mgr_port_is_valid(port))
+  if ((m != NULL) && (port != NULL) && mgr_port_is_valid(port))
   {
     if (cfg != NULL)
     {
@@ -642,8 +876,12 @@ bool owlink_init(owlink_t *m, const owlink_port_t *port,
       (void)memset(m, 0, sizeof(*m));
       m->port = *port;
       m->cfg = config;
-      m->ssid = ssid;
-      m->password = password;
+      if (single != NULL)
+      {
+        m->single = *single;
+      }
+      m->networks = networks;
+      m->network_count = count;
       m->state = OWLINK_STATE_IDLE;
       m->tick_ms = mgr_now(m); /* the clock starts at 0, in IDLE */
       m->initialised = true;
@@ -652,6 +890,88 @@ bool owlink_init(owlink_t *m, const owlink_port_t *port,
   }
 
   return ok;
+}
+
+bool owlink_init(owlink_t *m, const owlink_port_t *port,
+                 const owlink_config_t *cfg, const char *ssid,
+                 const char *password)
+{
+  bool ok = false;
+  owlink_network_t single;
+
+  if (mgr_credentials_are_valid(ssid, password))
+  {
+    single.ssid = ssid;
+    single.password = password;
+    ok = mgr_init(m, port, cfg, &single, NULL, 1U);
+  }
+
+  return ok;
+}
+
+bool owlink_init_networks(owlink_t *m, const owlink_port_t *port,
+                          const owlink_config_t *cfg, const owlink_network_t *networks,
+                          size_t count)
+{
+  bool ok = false;
+
+  if (mgr_networks_are_valid(networks, count))
+  {
+    ok = mgr_init(m, port, cfg, NULL, networks, (uint8_t)count);
+  }
+
+  return ok;
+}
+
+/* Record a change of networks: @p single (owlink_set_network()) or the list @p networks of
+ * @p count (owlink_set_networks()), both validated. The last request wins. */
+static bool mgr_request_networks(owlink_t *m, const owlink_network_t *single,
+                                 const owlink_network_t *networks, uint8_t count)
+{
+  bool recorded = false;
+
+  if ((m != NULL) && m->initialised)
+  {
+    mgr_lock(m);
+    if (single != NULL)
+    {
+      m->pending_single = *single;
+    }
+    m->pending_networks = networks;
+    m->pending_count = count;
+    m->change_pending = true;
+    mgr_unlock(m);
+    recorded = true;
+  }
+
+  return recorded;
+}
+
+bool owlink_set_network(owlink_t *m, const char *ssid, const char *password)
+{
+  bool recorded = false;
+  owlink_network_t single;
+
+  if (mgr_credentials_are_valid(ssid, password))
+  {
+    single.ssid = ssid;
+    single.password = password;
+    recorded = mgr_request_networks(m, &single, NULL, 1U);
+  }
+
+  return recorded;
+}
+
+bool owlink_set_networks(owlink_t *m, const owlink_network_t *networks, size_t count)
+{
+  bool recorded = false;
+
+  if (mgr_networks_are_valid(networks, count))
+  {
+    recorded = mgr_request_networks(m, NULL, networks, (uint8_t)count);
+  }
+
+  return recorded;
 }
 
 void owlink_set_event_cb(owlink_t *m, owlink_event_cb_t cb, void *user)
@@ -685,6 +1005,16 @@ void owlink_stop(owlink_t *m)
   }
 }
 
+void owlink_wake(owlink_t *m)
+{
+  if ((m != NULL) && m->initialised)
+  {
+    mgr_lock(m);
+    m->wake_requested = true;
+    mgr_unlock(m);
+  }
+}
+
 uint32_t owlink_poll(owlink_t *m)
 {
   uint32_t wait = 0U;
@@ -693,9 +1023,15 @@ uint32_t owlink_poll(owlink_t *m)
 
   if ((m != NULL) && m->initialised)
   {
+    bool woken;
+
+    mgr_lock(m);
+    woken = m->wake_requested;
+    m->wake_requested = false;
+    mgr_unlock(m);
     tick = mgr_now(m);
     elapsed = mgr_since(tick, m->poll_ms);
-    if (m->polled && (elapsed < m->wait_ms))
+    if (m->polled && !woken && (elapsed < m->wait_ms))
     {
       wait = m->wait_ms - elapsed;
     }
@@ -735,7 +1071,15 @@ void owlink_get_status(const owlink_t *m, owlink_status_t *out)
       out->last_reason = m->last_reason;
       out->last_raw = m->last_raw;
       out->counters = m->counters;
-      out->ssid = m->ssid;
+      mgr_copy_ssid(out->ssid, mgr_network(m, m->network_index)->ssid);
+      out->network = m->network_index;
+      out->network_count = m->network_count;
+      if (m->has_failure_network)
+      {
+        mgr_copy_ssid(out->failure_ssid, mgr_network(m, m->failure_network)->ssid);
+      }
+      out->network_change_pending = m->change_pending;
+      out->connection = (m->state == OWLINK_STATE_CONNECTED) ? m->connection : 0U;
       tick_ms = m->tick_ms;
       clock_ms = m->clock_ms;
       state_ms = m->state_ms;
@@ -783,6 +1127,36 @@ bool owlink_is_connected(const owlink_t *m)
   return connected;
 }
 
+/* Record a traffic report about @p connection, only while CONNECTED with it current. */
+static bool mgr_report_traffic(owlink_t *m, uint32_t connection, uint8_t kind)
+{
+  bool recorded = false;
+
+  if ((m != NULL) && m->initialised)
+  {
+    mgr_lock(m);
+    if ((m->state == OWLINK_STATE_CONNECTED) && (connection == m->connection))
+    {
+      m->traffic_report = kind;
+      m->traffic_report_on = connection;
+      recorded = true;
+    }
+    mgr_unlock(m);
+  }
+
+  return recorded;
+}
+
+bool owlink_report_no_traffic(owlink_t *m, uint32_t connection)
+{
+  return mgr_report_traffic(m, connection, OWLINK_TRAFFIC_NO_TRAFFIC);
+}
+
+bool owlink_report_traffic_ok(owlink_t *m, uint32_t connection)
+{
+  return mgr_report_traffic(m, connection, OWLINK_TRAFFIC_OK);
+}
+
 const char *owlink_state_name(owlink_state_t state)
 {
   static const char *const names[OWLINK_STATE_COUNT] = {
@@ -802,7 +1176,7 @@ const char *owlink_reason_name(owlink_reason_t reason)
   static const char *const names[OWLINK_REASON_COUNT] = {
       "NONE",         "AUTH_FAILED",  "AP_NOT_FOUND", "ASSOC_FAILED",
       "CONNECT_FAILED", "DHCP_TIMEOUT", "JOIN_TIMEOUT", "LINK_LOST",
-      "IP_LOST",      "RECOVERY_TIMEOUT", "DRIVER_ERROR"};
+      "IP_LOST",      "RECOVERY_TIMEOUT", "DRIVER_ERROR", "NO_TRAFFIC"};
   const char *name = "?";
 
   if (reason < OWLINK_REASON_COUNT)
@@ -817,7 +1191,8 @@ const char *owlink_event_name(owlink_event_id_t id)
 {
   static const char *const names[OWLINK_EVENT_COUNT] = {
       "STARTED", "JOINING",         "CONNECTED",     "LINK_INTERRUPTED",
-      "FAILED",  "RADIO_RESTARTED", "INTERFACE_OFF", "STOPPED", "DISCONNECTED"};
+      "FAILED",  "RADIO_RESTARTED", "INTERFACE_OFF", "STOPPED", "DISCONNECTED",
+      "NETWORK_CHANGED"};
   const char *name = "?";
 
   if (id < OWLINK_EVENT_COUNT)
