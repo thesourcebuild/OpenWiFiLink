@@ -46,7 +46,7 @@
 #endif
 
 static owlink_t s_wifi;
-static StaticSemaphore_t s_wifi_mutex_buf; /* the manager's lock */
+static rtosal_freertos_mutex_t s_wifi_mutex; /* the manager's lock, in our memory */
 
 /* The manager's events, as one log line each, and the address once connected. Runs in the
  * manager's task (inside owlink_poll()). */
@@ -91,10 +91,15 @@ static void wifi_task(void *arg)
 {
   uint32_t wait_ms;
   int64_t status_due_us = esp_timer_get_time() + ((int64_t)STATUS_PERIOD_MS * 1000);
+  TaskHandle_t self = rtosal_freertos_wake_self(); /* this task: it waits below */
 
   (void)arg;
-  /* The hook runs in ESP-IDF's event-loop task: the task variant of the wake. */
-  owlink_esp_idf_set_wake(rtosal_freertos_wake, xTaskGetCurrentTaskHandle());
+  /* The hook runs in ESP-IDF's event-loop task: the task variant of the wake. Without a
+   * handle the task still polls on the poll's time, only never woken early. */
+  if (self != NULL)
+  {
+    owlink_esp_idf_set_wake(rtosal_freertos_wake, self);
+  }
   for (;;)
   {
     wait_ms = owlink_poll(&s_wifi);
@@ -145,9 +150,10 @@ void app_main(void)
   }
   /* The lock before the manager's task starts: app_main sets it up, that task polls, and
    * owlink_status_lines() would be safe from any other task too. OpenRTOSAL's adapter is the
-   * hook itself; owlink_set_lock() tries it once (app_main runs in a task). */
+   * hook itself; owlink_set_lock() tries it once (app_main runs in a task), and a NULL from
+   * rtosal_freertos_mutex_init() fails that try. */
   else if (!owlink_set_lock(&s_wifi, rtosal_freertos_lock,
-                            xSemaphoreCreateMutexStatic(&s_wifi_mutex_buf)))
+                            rtosal_freertos_mutex_init(&s_wifi_mutex)))
   {
     printf("owlink lock failed\n");
   }

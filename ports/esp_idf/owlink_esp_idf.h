@@ -49,7 +49,12 @@ bool owlink_esp_idf_port(owlink_port_t *port);
  * runs in ESP-IDF's event-loop task, after the port's spinlock is released; it must return
  * at once and never block. With OpenRTOSAL's FreeRTOS adapter:
  *
- *   owlink_esp_idf_set_wake(rtosal_freertos_wake, xTaskGetCurrentTaskHandle());
+ *   TaskHandle_t self = rtosal_freertos_wake_self();   // in the task that waits
+ *
+ *   if (self != NULL)
+ *   {
+ *     owlink_esp_idf_set_wake(rtosal_freertos_wake, self);
+ *   }
  *   for (;;)
  *   {
  *     if (rtosal_freertos_wait(owlink_poll(&wifi)))

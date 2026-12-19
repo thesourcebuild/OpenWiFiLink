@@ -478,10 +478,15 @@ The core and the Wi-Fi ports know no RTOS. On bare metal, one superloop polls an
 else is needed. Under an RTOS:
 
 - **The lock:** the application guards the manager with `owlink_set_lock(&wifi, fn, arg)`,
-  after `owlink_init()` (which clears it) and before another task uses the manager, from a
-  task with the kernel running: it tries the hook once (a take, then a give) and keeps it
-  only when both succeed (false otherwise: a NULL mutex shows here, not later).
-  `fn(arg, true)` takes the lock, waiting as long as it takes; `fn(arg, false)` gives it
+  after `owlink_init()` (which clears it) and before another task uses the manager.
+  `owlink_set_lock()` tests the lock once, locking and unlocking it straight away, and keeps
+  it only when both work: a NULL or broken mutex makes it return false at once instead of
+  leaving the manager unprotected. **Call it from the task that will poll, once the kernel
+  is running:** an RTOS only lets a running task wait on a mutex. Create the mutex wherever
+  you like. On ThreadX, for one, the usual setup function `tx_application_define()` runs
+  before any thread exists, so the test lock fails there (`TX_WAIT_ERROR`) and
+  `owlink_set_lock()` returns false: create the mutex there, and call `owlink_set_lock()` at
+  the start of the polling thread. `fn(arg, true)` takes the lock, waiting as long as it takes; `fn(arg, false)` gives it
   back; each returns true when done. The manager never nests it and never holds it across a
   port call or the event callback, so a plain mutex is enough; it is never taken from an
   interrupt.
@@ -509,11 +514,15 @@ Its lock and wake have the hooks' shapes (`bool (*)(void *, bool)`, `void (*)(vo
 they pass in directly, and each has a wait for the polling task. With FreeRTOS on the Pico W:
 
 ```c
-static StaticSemaphore_t mutex_buf;
+static rtosal_freertos_mutex_t mutex;          /* the lock, in your memory */
+TaskHandle_t self = rtosal_freertos_wake_self();  /* this task: it waits below */
 
 owlink_init(&wifi, &port, NULL, SSID, PASSWORD);
-owlink_set_lock(&wifi, rtosal_freertos_lock, xSemaphoreCreateMutexStatic(&mutex_buf));
-owlink_pico_w_set_wake(rtosal_freertos_wake, xTaskGetCurrentTaskHandle());
+owlink_set_lock(&wifi, rtosal_freertos_lock, rtosal_freertos_mutex_init(&mutex));
+if (self != NULL)                              /* NULL before the scheduler runs */
+{
+  owlink_pico_w_set_wake(rtosal_freertos_wake, self);
+}
 owlink_start(&wifi);
 for (;;)                                       /* the task that polls */
 {
@@ -526,8 +535,13 @@ for (;;)                                       /* the task that polls */
 }
 ```
 
-The other RTOSes use the same loop with their adapters (OpenRTOSAL's README has the table
-and each header a usage block). **Building:** CMake adds `lib/OpenRTOSAL` and links
+OpenRTOSAL's helpers make the mutex: `rtosal_freertos_mutex_init()` in your memory, or
+`rtosal_freertos_mutex_create()` from FreeRTOS's heap. Either returns NULL if it fails, and
+then `owlink_set_lock()`'s trial lock fails too, so it returns false. The other RTOSes use
+the same loop with their adapters and helpers (OpenRTOSAL's README has the tables, and each
+header a usage block). Where the wait takes an object (ThreadX, Zephyr, POSIX, Win32), check
+the wake isn't NULL before the loop: a wait on NULL returns at once, and the loop would
+spin. **Building:** CMake adds `lib/OpenRTOSAL` and links
 `rtosal_<name>` from one compiled target (INTERFACE libraries: the adapter compiles in your
 target with your RTOS's configuration); ESP-IDF adds `lib/OpenRTOSAL` to
 `EXTRA_COMPONENT_DIRS` and `REQUIRES OpenRTOSAL`; elsewhere add
@@ -653,8 +667,14 @@ disconnected) and IP events (got or lost the address), in ESP-IDF's event-loop t
 OpenRTOSAL's FreeRTOS adapter (its component, `lib/OpenRTOSAL`, `REQUIRES OpenRTOSAL`):
 
 ```c
-owlink_set_lock(&wifi, rtosal_freertos_lock, xSemaphoreCreateMutexStatic(&mutex_buf));
-owlink_esp_idf_set_wake(rtosal_freertos_wake, xTaskGetCurrentTaskHandle());
+static rtosal_freertos_mutex_t mutex;
+TaskHandle_t self = rtosal_freertos_wake_self();   /* in the task that waits */
+
+owlink_set_lock(&wifi, rtosal_freertos_lock, rtosal_freertos_mutex_init(&mutex));
+if (self != NULL)
+{
+  owlink_esp_idf_set_wake(rtosal_freertos_wake, self);
+}
 for (;;)
 {
   if (rtosal_freertos_wait(owlink_poll(&wifi)))
@@ -824,6 +844,23 @@ own asyncio:
 ```sh
 micropython test_owlink.py
 ```
+
+## Changes in 0.5.1
+
+Nothing in OpenWiFiLink's own API changes.
+
+- **OpenRTOSAL 0.2.0** (the submodule `lib/OpenRTOSAL`; an existing clone runs
+  `git submodule update --init` after pulling). It can now create the lock and the wake,
+  statically in your memory or from the heap. The examples, this README and the ESP-IDF
+  port's header use its helpers: `rtosal_freertos_mutex_init()` instead of
+  `xSemaphoreCreateMutexStatic()`, and `rtosal_freertos_wake_self()` instead of
+  `xTaskGetCurrentTaskHandle()`, checked for NULL before the loop. The old calls still work.
+- **OpenRTOSAL's `rtosal_pthread_wake_init()`** returns the wake's pointer, or NULL, instead
+  of `true` or `false`. In a condition it works as before; compare with `!= NULL`, not
+  `== true`.
+- **README:** where to call `owlink_set_lock()`, in plain words: from the task that polls,
+  once the kernel runs, since it tries the lock once. On ThreadX that rules out
+  `tx_application_define()`.
 
 ## Changes in 0.5.0
 

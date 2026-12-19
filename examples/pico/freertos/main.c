@@ -45,7 +45,7 @@
 static owlink_t s_wifi;
 static StackType_t s_wifi_stack[WIFI_TASK_STACK_WORDS];
 static StaticTask_t s_wifi_tcb;
-static StaticSemaphore_t s_wifi_mutex_buf; /* the manager's lock */
+static rtosal_freertos_mutex_t s_wifi_mutex; /* the manager's lock, in our memory */
 
 /* The manager's events, as one log line each, and the address once connected. Runs in the
  * manager's task (inside owlink_poll()). */
@@ -90,6 +90,7 @@ static void print_line(void *ctx, const char *line)
 static void wifi_task(void *arg)
 {
   owlink_port_t port;
+  TaskHandle_t self;
   uint32_t wait_ms;
   uint64_t status_due_us;
 
@@ -107,9 +108,10 @@ static void wifi_task(void *arg)
     }
     /* The lock before any other task can see the manager (here only this one uses it, but
      * owlink_status_lines() from another task would be safe too). OpenRTOSAL's adapter is
-     * the hook itself; owlink_set_lock() tries it once, from this running task. */
+     * the hook itself; owlink_set_lock() tries it once, from this running task (a NULL
+     * from rtosal_freertos_mutex_init() fails that try). */
     else if (!owlink_set_lock(&s_wifi, rtosal_freertos_lock,
-                              xSemaphoreCreateMutexStatic(&s_wifi_mutex_buf)))
+                              rtosal_freertos_mutex_init(&s_wifi_mutex)))
     {
       printf("owlink lock failed\n");
     }
@@ -118,8 +120,14 @@ static void wifi_task(void *arg)
       owlink_set_event_cb(&s_wifi, wifi_event, NULL);
       /* The boot bring-up; after repeated failures the manager restarts the radio itself. */
       cyw43_arch_enable_sta_mode();
-      /* The wake: lwIP's netif callback runs in tasks here (pico_cyw43_arch_lwip_sys_freertos). */
-      if (!owlink_pico_w_set_wake(rtosal_freertos_wake, xTaskGetCurrentTaskHandle()))
+      /* The wake: lwIP's netif callback runs in tasks here (pico_cyw43_arch_lwip_sys_freertos).
+       * It wakes this task, which waits below. */
+      self = rtosal_freertos_wake_self();
+      if (self == NULL)
+      {
+        printf("no task handle: polling only\n");
+      }
+      else if (!owlink_pico_w_set_wake(rtosal_freertos_wake, self))
       {
         printf("no wake hook: LWIP_NETIF_EXT_STATUS_CALLBACK is off; polling only\n");
       }

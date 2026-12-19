@@ -220,7 +220,7 @@ static bool ext_lock_enable(owlink_t *m)
 
 static bool ext_wake_init(void)
 {
-  return rtosal_pthread_wake_init(&s_wake);
+  return rtosal_pthread_wake_init(&s_wake) != NULL; /* OpenRTOSAL 0.2.0: the wake, or NULL */
 }
 
 static void ext_wake(void)
