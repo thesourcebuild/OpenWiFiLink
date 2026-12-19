@@ -5,9 +5,9 @@
  * The event handlers only record what they see, under a spinlock. The manager runs in a
  * task, which blocks until the time owlink_poll() returns or until the port's wake hook
  * (owlink_esp_idf_set_wake()) wakes it on a Wi-Fi or IP event. The port takes no lock of
- * its own: an application that uses the manager from more than one task sets one with the
- * FreeRTOS extension (owlink_rtos_freertos.h, which the owlink component compiles):
- * owlink_freertos_lock_enable(). The Wi-Fi configuration is kept in RAM only
+ * its own: an application that uses the manager from more than one task sets one, with
+ * OpenRTOSAL's FreeRTOS adapter (the component OpenRTOSAL, lib/OpenRTOSAL):
+ * owlink_set_lock(&wifi, rtosal_freertos_lock, mutex). The Wi-Fi configuration is kept in RAM only
  * (esp_wifi_set_storage(WIFI_STORAGE_RAM)): no join writes NVS. Blocking: esp_wifi_stop()
  * and esp_wifi_start() in radio_restart(), in the manager's task only.
  *
@@ -47,12 +47,12 @@ bool owlink_esp_idf_port(owlink_port_t *port);
  * Call @p fn(@p arg) on each of the station's Wi-Fi events (start, stop, connected,
  * disconnected) and IP events (got or lost its address); NULL @p fn: no more calls. @p fn
  * runs in ESP-IDF's event-loop task, after the port's spinlock is released; it must return
- * at once and never block. With the FreeRTOS extension:
+ * at once and never block. With OpenRTOSAL's FreeRTOS adapter:
  *
- *   owlink_esp_idf_set_wake(owlink_freertos_wake, xTaskGetCurrentTaskHandle());
+ *   owlink_esp_idf_set_wake(rtosal_freertos_wake, xTaskGetCurrentTaskHandle());
  *   for (;;)
  *   {
- *     if (owlink_freertos_wait(owlink_poll(&wifi)))
+ *     if (rtosal_freertos_wait(owlink_poll(&wifi)))
  *     {
  *       owlink_wake(&wifi);
  *     }

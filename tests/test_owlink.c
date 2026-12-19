@@ -95,6 +95,14 @@ static uint32_t s_rand;
 static bool s_locked;
 static int s_lock_errors;
 static int s_lock_calls; /* takes of the fake lock since the latest after_init() */
+/* S32: make the fake lock fail. */
+static bool s_lock_fail_all;        /* every take fails */
+static bool s_lock_fail_gives;      /* every give fails (the lock is released all the same) */
+static int s_lock_fail_take_at;     /* the take that fails, counted from 1 by fail_take_at() */
+static int s_lock_take_seq;         /* takes since fail_take_at() */
+static bool s_lock_fail_after_port; /* the first take after the next join(), leave() or
+                                     * radio_restart() fails: a transition's commit */
+static bool s_lock_fail_next;
 static int s_calls_join;
 static int s_calls_leave;
 static int s_calls_restart;
@@ -130,6 +138,16 @@ static void log_add(const char *text)
   }
 }
 
+/* S32: after join(), leave() or radio_restart(), the next take (the commit) fails. */
+static void arm_lock_failure(void)
+{
+  if (s_lock_fail_after_port)
+  {
+    s_lock_fail_after_port = false;
+    s_lock_fail_next = true;
+  }
+}
+
 /* A port call: the manager must not hold its lock. */
 static void port_call(void)
 {
@@ -152,6 +170,7 @@ static bool fp_join(void *ctx, const char *ssid, const char *password)
   }
   s_calls_join++;
   log_add("join;");
+  arm_lock_failure();
   if (s_set_network_in_join != NULL)
   {
     ASSERT_TRUE(owlink_set_network(&s_mgr, s_set_network_in_join, NULL));
@@ -178,6 +197,7 @@ static void fp_leave(void *ctx)
   port_call();
   s_calls_leave++;
   log_add("leave;");
+  arm_lock_failure();
   if (s_set_network_in_leave != NULL)
   {
     ASSERT_TRUE(owlink_set_network(&s_mgr, s_set_network_in_leave, NULL));
@@ -211,6 +231,7 @@ static void fp_radio_restart(void *ctx)
   port_call();
   s_calls_restart++;
   log_add("restart;");
+  arm_lock_failure();
 }
 
 static uint32_t fp_now_ms(void *ctx)
@@ -230,18 +251,29 @@ static uint32_t fp_rand32(void *ctx)
 }
 
 /* The manager's lock (owlink_set_lock()): taking it twice, or giving back one not held,
- * is an error. */
-static void fp_lock(void *arg, bool lock)
+ * is an error. S32 makes it fail on demand (a failed take holds nothing). */
+static bool fp_lock(void *arg, bool lock)
 {
+  bool done = true;
+
   (void)arg;
   if (lock)
   {
-    if (s_locked)
+    s_lock_take_seq++;
+    if (s_lock_fail_all || (s_lock_take_seq == s_lock_fail_take_at) || s_lock_fail_next)
     {
-      s_lock_errors++; /* nested */
+      s_lock_fail_next = false;
+      done = false;
     }
-    s_locked = true;
-    s_lock_calls++;
+    else
+    {
+      if (s_locked)
+      {
+        s_lock_errors++; /* nested */
+      }
+      s_locked = true;
+      s_lock_calls++;
+    }
   }
   else
   {
@@ -250,7 +282,17 @@ static void fp_lock(void *arg, bool lock)
       s_lock_errors++;
     }
     s_locked = false;
+    done = !s_lock_fail_gives;
   }
+
+  return done;
+}
+
+/* S32: the @p k-th take from now fails (1: the next one). */
+static void fail_take_at(int k)
+{
+  s_lock_take_seq = 0;
+  s_lock_fail_take_at = k;
 }
 
 static void fp_info(void *ctx, owlink_info_t *out)
@@ -383,6 +425,12 @@ static void reset_at(const owlink_config_t *cfg, uint32_t clock)
   s_rand = 0U;
   s_locked = false;
   s_lock_errors = 0;
+  s_lock_fail_all = false;
+  s_lock_fail_gives = false;
+  s_lock_fail_take_at = 0;
+  s_lock_take_seq = 0;
+  s_lock_fail_after_port = false;
+  s_lock_fail_next = false;
   s_calls_join = 0;
   s_calls_leave = 0;
   s_calls_restart = 0;
@@ -2430,6 +2478,258 @@ static void assert_out(const char *needle, bool want, int line)
 #define ASSERT_OUT(needle)     assert_out((needle), true, (int)__LINE__)
 #define ASSERT_NOT_OUT(needle) assert_out((needle), false, (int)__LINE__)
 
+/* S32: a lock that fails. Every call changes nothing it couldn't do under the lock; a failed
+ * commit is kept and retried alone, with no port call repeated. */
+static void test_S32_failing_lock(void)
+{
+  static const owlink_network_t nets[2] = {{"NetA", "pass-a"}, {"NetB", "pass-b"}};
+  owlink_port_t port = fake_port();
+  owlink_config_t cfg;
+  owlink_status_t st;
+  uint32_t wait;
+  int link_reads;
+  int now_reads;
+  int takes;
+  int joining_at;
+  int failed_at;
+  int i;
+
+  /* owlink_set_lock(): a hook that fails its trial take, or its give, isn't kept. */
+  reset(NULL);
+  ASSERT_TRUE(owlink_init(&s_mgr, &port, NULL, "TestNet", NULL));
+  s_lock_fail_all = true;
+  ASSERT_FALSE(owlink_set_lock(&s_mgr, fp_lock, NULL));
+  ASSERT_TRUE(s_mgr.lock_fn == NULL);
+  s_lock_fail_all = false;
+  s_lock_fail_gives = true;
+  ASSERT_FALSE(owlink_set_lock(&s_mgr, fp_lock, NULL));
+  ASSERT_TRUE(s_mgr.lock_fn == NULL);
+  s_lock_fail_gives = false;
+  ASSERT_TRUE(owlink_set_lock(&s_mgr, fp_lock, NULL));
+  ASSERT_TRUE(s_mgr.lock_fn == fp_lock);
+
+  /* Every public call with the lock failing: nothing recorded, nothing read. */
+  reset(NULL);
+  connect_now();
+  s_lock_fail_all = true;
+  ASSERT_FALSE(owlink_set_network(&s_mgr, "NetB", NULL));
+  ASSERT_FALSE(owlink_set_networks(&s_mgr, nets, 2U));
+  ASSERT_FALSE(owlink_report_no_traffic(&s_mgr, s_mgr.connection));
+  ASSERT_FALSE(owlink_report_traffic_ok(&s_mgr, s_mgr.connection));
+  owlink_stop(&s_mgr);
+  owlink_set_event_cb(&s_mgr, NULL, NULL);
+  ASSERT_FALSE(owlink_is_connected(&s_mgr));
+  owlink_get_status(&s_mgr, &st);
+  ASSERT_EQ(st.network_count, 0);
+  ASSERT_EQ(st.state, OWLINK_STATE_IDLE);
+  status_lines(&s_mgr, collect_line);
+  ASSERT_EQ(s_lines, 1);
+  ASSERT_OUT("Status      : unavailable (lock)\n");
+  s_lock_fail_all = false;
+  st = status();
+  ASSERT_EQ(st.state, OWLINK_STATE_CONNECTED);
+  ASSERT_FALSE(st.network_change_pending);
+  ASSERT_TRUE(s_mgr.event_cb != NULL);
+  advance(200U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED); /* the stop wasn't recorded */
+  ASSERT_LOCKING();
+
+  /* A lock that fails every take: each due poll returns the poll period, reads no link and
+   * makes no other port call; an early call makes one take (the wake flag), then reads only
+   * the clock. Counted once the lock works again. */
+  reset(NULL);
+  connect_now();
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  s_lock_fail_all = true;
+  for (i = 0; i < 3; i++)
+  {
+    link_reads = s_calls_link;
+    s_clock += 50U;
+    wait = owlink_poll(&s_mgr);
+    ASSERT_EQ(wait, 50U);
+    ASSERT_EQ(s_calls_link, link_reads);
+    s_clock += 10U;
+    takes = s_lock_take_seq;
+    now_reads = s_calls_now;
+    wait = owlink_poll(&s_mgr);
+    ASSERT_EQ(wait, 40U);
+    ASSERT_EQ(s_lock_take_seq - takes, 1);
+    ASSERT_EQ(s_calls_now - now_reads, 1);
+    ASSERT_EQ(s_calls_link, link_reads);
+  }
+  ASSERT_EQ(s_calls_leave, 0);
+  s_lock_fail_all = false;
+  advance(100U);
+  ASSERT_EQ(state(), OWLINK_STATE_BACKOFF); /* the drop, once the lock works */
+  ASSERT_TRUE(status().counters.lock_failures >= 12U);
+  status_lines(&s_mgr, collect_line);
+  ASSERT_OUT("Lock        : ");
+
+  /* The wake flag's take fails: read as not woken; the flag stays for the next poll. */
+  reset(NULL);
+  connect_now();
+  owlink_wake(&s_mgr);
+  fail_take_at(1);
+  link_reads = s_calls_link;
+  wait = owlink_poll(&s_mgr);
+  ASSERT_TRUE(wait > 0U);
+  ASSERT_EQ(s_calls_link, link_reads);
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(s_calls_link, link_reads + 1);
+
+  /* The clock's take fails: the step runs on the clock worked out without the lock. */
+  reset(NULL);
+  join_now();
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  s_clock += 50U;
+  fail_take_at(2);
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+
+  /* The requests' take fails: no step this poll, a poll period's wait; the next poll steps. */
+  reset(NULL);
+  connect_now();
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  s_clock += 50U;
+  fail_take_at(3);
+  link_reads = s_calls_link;
+  wait = owlink_poll(&s_mgr);
+  ASSERT_EQ(wait, 50U);
+  ASSERT_EQ(s_calls_link, link_reads);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  advance(60U);
+  check_event(last_event(), OWLINK_EVENT_FAILED, OWLINK_REASON_LINK_LOST, 0, 500U);
+
+  /* The traffic report's take fails: the report stays queued for the next poll. */
+  reset(NULL);
+  connect_now();
+  ASSERT_TRUE(owlink_report_no_traffic(&s_mgr, status().connection));
+  s_clock += 50U;
+  fail_take_at(5); /* wake flag, clock, requests, the OK report, the NO_TRAFFIC report */
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  advance(60U);
+  check_event(last_event(), OWLINK_EVENT_FAILED, OWLINK_REASON_NO_TRAFFIC, 0, 500U);
+
+  /* A failed commit is kept and retried alone: at the restart threshold, one radio_restart()
+   * and one RADIO_RESTARTED. */
+  owlink_config_defaults(&cfg);
+  cfg.join_timeout_ms = 1000U;
+  reset(&cfg);
+  join_now();
+  set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 1);
+  run_failures(5U);
+  s_lock_fail_after_port = true;
+  run_restarts(1);
+  advance(5000U);
+  ASSERT_EQ(s_calls_restart, 1);
+  ASSERT_EQ(count_events(OWLINK_EVENT_RADIO_RESTARTED), 1);
+  ASSERT_EQ(status().counters.radio_restarts, 1);
+  ASSERT_TRUE(status().counters.lock_failures >= 1U);
+  ASSERT_LOCKING();
+
+  /* JOINING with AUTH_FAILED: the reason kept (not a later JOIN_TIMEOUT), one leave(). */
+  reset(NULL);
+  join_now();
+  s_lock_fail_after_port = true;
+  set_link(OWLINK_LINK_FAILED, OWLINK_REASON_AUTH_FAILED, 202);
+  advance(150U); /* the failed commit, then its retry a poll period later */
+  ASSERT_EQ(count_events(OWLINK_EVENT_FAILED), 1);
+  check_event(first_event(OWLINK_EVENT_FAILED), OWLINK_EVENT_FAILED, OWLINK_REASON_AUTH_FAILED,
+              202, 500U);
+  ASSERT_EQ(s_calls_leave, 1);
+  ASSERT_EQ(status().counters.lock_failures, 1); /* the commit did fail once */
+
+  /* NO_TRAFFIC with two networks: not lost; traffic unproven and the next network chosen. */
+  reset_networks(NULL, nets, 2U);
+  connect_now();
+  ASSERT_TRUE(owlink_report_no_traffic(&s_mgr, status().connection));
+  s_lock_fail_after_port = true;
+  advance(150U);
+  check_event(first_event(OWLINK_EVENT_FAILED), OWLINK_EVENT_FAILED, OWLINK_REASON_NO_TRAFFIC, 0,
+              500U);
+  ASSERT_TRUE(s_mgr.traffic_unproven);
+  ASSERT_EQ(status().network, 1);
+  ASSERT_EQ(s_calls_leave, 1);
+  ASSERT_EQ(status().counters.lock_failures, 1);
+
+  /* RECOVERY_TIMEOUT kept (not LINK_LOST). */
+  owlink_config_defaults(&cfg);
+  cfg.recovery_timeout_ms = 1000U;
+  reset(&cfg);
+  connect_now();
+  set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_RECOVERING);
+  s_lock_fail_after_port = true;
+  advance(1100U);
+  ASSERT_EQ(count_events(OWLINK_EVENT_FAILED), 1);
+  check_event(first_event(OWLINK_EVENT_FAILED), OWLINK_EVENT_FAILED,
+              OWLINK_REASON_RECOVERY_TIMEOUT, 0, 500U);
+  ASSERT_EQ(status().counters.lock_failures, 1);
+
+  /* A join that couldn't start, its JOINING commit failing: JOINING, then leave() and FAILED
+   * DRIVER_ERROR at the retry; never a FAILED alone, never a second join(). */
+  reset(NULL);
+  s_join_ok = false;
+  s_lock_fail_after_port = true; /* join() is the first port call: JOINING's commit fails */
+  owlink_start(&s_mgr);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(200U);
+  joining_at = -1;
+  failed_at = -1;
+  for (i = 0; i < s_event_count; i++)
+  {
+    if ((s_events[i].id == OWLINK_EVENT_JOINING) && (joining_at < 0))
+    {
+      joining_at = i;
+    }
+    if ((s_events[i].id == OWLINK_EVENT_FAILED) && (failed_at < 0))
+    {
+      failed_at = i;
+    }
+  }
+  ASSERT_TRUE((joining_at >= 0) && (failed_at > joining_at));
+  ASSERT_EQ(s_calls_join, 1);
+  ASSERT_EQ(s_calls_leave, 1);
+  check_event(&s_events[failed_at], OWLINK_EVENT_FAILED, OWLINK_REASON_DRIVER_ERROR, 0, 500U);
+  ASSERT_EQ(status().counters.join_attempts, 1);
+  ASSERT_EQ(status().counters.lock_failures, 1);
+
+  /* STOPPED and NETWORK_CHANGED: one leave() each, one event each. */
+  reset(NULL);
+  connect_now();
+  s_lock_fail_after_port = true;
+  owlink_stop(&s_mgr);
+  advance(150U);
+  ASSERT_EQ(state(), OWLINK_STATE_IDLE);
+  ASSERT_EQ(s_calls_leave, 1);
+  ASSERT_EQ(count_events(OWLINK_EVENT_STOPPED), 1);
+  ASSERT_EQ(count_events(OWLINK_EVENT_DISCONNECTED), 1);
+  ASSERT_EQ(status().counters.lock_failures, 1);
+
+  reset(NULL);
+  connect_now();
+  ASSERT_TRUE(owlink_set_network(&s_mgr, "NetB", "pass-b"));
+  s_lock_fail_after_port = true;
+  advance(150U);
+  ASSERT_EQ(s_calls_leave, 1);
+  ASSERT_EQ(count_events(OWLINK_EVENT_NETWORK_CHANGED), 1);
+  ASSERT_TRUE(ssid_is(status().ssid, "NetB"));
+  ASSERT_EQ(status().counters.lock_failures, 1);
+
+  /* A failed give: the change stands, counted. */
+  reset(NULL);
+  connect_now();
+  s_lock_fail_gives = true;
+  s_clock += 50U;
+  (void)owlink_poll(&s_mgr);
+  s_lock_fail_gives = false;
+  advance(100U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_TRUE(status().counters.lock_failures >= 1U);
+}
+
 static void test_C01_status_connected(void)
 {
   reset(NULL);
@@ -2575,6 +2875,7 @@ int main(void)
   RUN(test_S29_several_networks);
   RUN(test_S30_network_change);
   RUN(test_S31_join_waits_for_leaving);
+  RUN(test_S32_failing_lock);
   RUN(test_M01_esp_reasons);
   RUN(test_M02_esp_record);
   RUN(test_M03_arduino_esp32_one_time_retry);

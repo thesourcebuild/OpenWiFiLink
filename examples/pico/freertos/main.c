@@ -3,7 +3,7 @@
  * @brief OpenWiFiLink on the Pico W / Pico 2 W under FreeRTOS (Pico SDK): keeps the board on
  *        your Wi-Fi network, logs every event and prints the status lines every 30 s over USB
  *        serial. The manager is guarded by a static mutex and its task sleeps on its task
- *        notification, both through OpenWiFiLink's FreeRTOS extension: the port's wake
+ *        notification, both through OpenRTOSAL's FreeRTOS adapter: the port's wake
  *        hook wakes the task when the station's link or address changes, and otherwise it
  *        sleeps until the time owlink_poll() returned. Nothing here waits with vTaskDelay()
  *        or sleep_ms().
@@ -27,7 +27,7 @@
 #include "wifi_credentials.h"
 #include "owlink.h"
 #include "owlink_pico_w.h"
-#include "owlink_rtos_freertos.h"
+#include "rtosal_freertos.h"
 #include "owlink_status.h"
 
 /* How often the status lines are printed. */
@@ -81,7 +81,7 @@ static void print_line(void *ctx, const char *line)
 }
 
 /* The manager's own task. cyw43_arch_init() runs here: under FreeRTOS it needs the scheduler.
- * The task blocks until the time owlink_poll() returns (owlink_freertos_wait(): rounded up
+ * The task blocks until the time owlink_poll() returns (rtosal_freertos_wait(): rounded up
  * to ticks, at least one, so it never spins), or until the port's wake hook signals a change
  * of the station's link or address; then owlink_wake() makes the next poll run at once, so
  * the manager reacts without waiting for its poll period. The status lines are due every
@@ -106,9 +106,10 @@ static void wifi_task(void *arg)
       printf("owlink_init failed\n");
     }
     /* The lock before any other task can see the manager (here only this one uses it, but
-     * owlink_status_lines() from another task would be safe too). */
-    else if (!owlink_freertos_lock_enable(&s_wifi,
-                                          xSemaphoreCreateMutexStatic(&s_wifi_mutex_buf)))
+     * owlink_status_lines() from another task would be safe too). OpenRTOSAL's adapter is
+     * the hook itself; owlink_set_lock() tries it once, from this running task. */
+    else if (!owlink_set_lock(&s_wifi, rtosal_freertos_lock,
+                              xSemaphoreCreateMutexStatic(&s_wifi_mutex_buf)))
     {
       printf("owlink lock failed\n");
     }
@@ -118,7 +119,7 @@ static void wifi_task(void *arg)
       /* The boot bring-up; after repeated failures the manager restarts the radio itself. */
       cyw43_arch_enable_sta_mode();
       /* The wake: lwIP's netif callback runs in tasks here (pico_cyw43_arch_lwip_sys_freertos). */
-      if (!owlink_pico_w_set_wake(owlink_freertos_wake, xTaskGetCurrentTaskHandle()))
+      if (!owlink_pico_w_set_wake(rtosal_freertos_wake, xTaskGetCurrentTaskHandle()))
       {
         printf("no wake hook: LWIP_NETIF_EXT_STATUS_CALLBACK is off; polling only\n");
       }
@@ -135,7 +136,7 @@ static void wifi_task(void *arg)
           printf("\n");
           status_due_us += STATUS_PERIOD_US;
         }
-        if (owlink_freertos_wait(wait_ms))
+        if (rtosal_freertos_wait(wait_ms))
         {
           printf("WIFI WAKE\n"); /* woken by the port, not by the poll's time */
           owlink_wake(&s_wifi);

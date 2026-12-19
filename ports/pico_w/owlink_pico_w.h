@@ -9,7 +9,8 @@
  * Under an RTOS the application guards the manager with owlink_set_lock() and can name a
  * wake hook with owlink_pico_w_set_wake(): the port calls it when the station's link or
  * address changes, so the polling task, waiting for the time owlink_poll() returned, wakes
- * early and calls owlink_wake(). extensions/ has both for FreeRTOS (owlink_rtos_freertos.h);
+ * early and calls owlink_wake(). OpenRTOSAL (lib/OpenRTOSAL) has both for FreeRTOS
+ * (rtosal_freertos_lock, rtosal_freertos_wake);
  * a FreeRTOS application uses pico_cyw43_arch_lwip_sys_freertos (examples/pico/freertos).
  *
  * Call owlink_pico_w_port() after cyw43_arch_init(), before owlink_init(). Blocking: only
@@ -44,7 +45,7 @@ void owlink_pico_w_port(owlink_port_t *port);
  * every arch mode also synchronously inside the port's own calls, on the polling task
  * (join(), radio_restart(), cyw43_arch_enable_sta_mode()); a wake of the polling task by
  * itself is harmless. Beyond that, by the cyw43 arch library:
- * - pico_cyw43_arch_lwip_sys_freertos: tasks only, so owlink_freertos_wake() fits. The mode
+ * - pico_cyw43_arch_lwip_sys_freertos: tasks only, so rtosal_freertos_wake() fits. The mode
  *   for a FreeRTOS application.
  * - pico_cyw43_arch_lwip_threadsafe_background: the async context's low-priority interrupt
  *   or any task that releases the outermost cyw43 lock, so @p fn can't know its context:

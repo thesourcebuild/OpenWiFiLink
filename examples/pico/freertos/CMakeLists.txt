@@ -80,10 +80,18 @@ if(NOT EXISTS ${OWLINK_FREERTOS_IMPORT})
 endif()
 include(${OWLINK_FREERTOS_IMPORT})
 
-# OpenWiFiLink: the core, the status lines and the Pico W port (ports/pico_w), and the
-# FreeRTOS extension for the manager's lock and the wake (extensions/).
+# OpenWiFiLink: the core, the status lines and the Pico W port (ports/pico_w), and
+# OpenRTOSAL's FreeRTOS adapter for the manager's lock and the wake: the submodule
+# lib/OpenRTOSAL, or another copy in OWLINK_RTOSAL_DIR.
+set(OWLINK_RTOSAL_DIR "${CMAKE_CURRENT_LIST_DIR}/../../../lib/OpenRTOSAL" CACHE PATH
+    "OpenRTOSAL (the RTOS adapters): the submodule lib/OpenRTOSAL, or another copy")
+if(NOT EXISTS ${OWLINK_RTOSAL_DIR}/CMakeLists.txt)
+  message(FATAL_ERROR "No OpenRTOSAL in ${OWLINK_RTOSAL_DIR}: run \"git submodule update "
+                      "--init lib/OpenRTOSAL\" in OpenWiFiLink, or give another copy in "
+                      "OWLINK_RTOSAL_DIR")
+endif()
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../../ports/pico_w owlink)
-add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../../extensions owlink_extensions)
+add_subdirectory(${OWLINK_RTOSAL_DIR} rtosal)
 
 add_executable(owlink_freertos main.c)
 
@@ -94,7 +102,7 @@ target_link_libraries(owlink_freertos
         pico_stdlib
         pico_cyw43_arch_lwip_sys_freertos
         owlink_pico_w
-        owlink_rtos_freertos
+        rtosal_freertos
         FreeRTOS-Kernel-Heap4
         )
 

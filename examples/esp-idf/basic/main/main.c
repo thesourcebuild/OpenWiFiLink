@@ -31,7 +31,7 @@
 #include "wifi_credentials.h"
 #include "owlink.h"
 #include "owlink_esp_idf.h"
-#include "owlink_rtos_freertos.h"
+#include "rtosal_freertos.h"
 #include "owlink_status.h"
 
 /* How often the status lines are printed. */
@@ -82,7 +82,7 @@ static void print_line(void *ctx, const char *line)
 }
 
 /* The manager's own task. It blocks until the time owlink_poll() returns
- * (owlink_freertos_wait(): rounded up to ticks, at least one, so it never spins), or until
+ * (rtosal_freertos_wait(): rounded up to ticks, at least one, so it never spins), or until
  * the port's wake hook signals a Wi-Fi or IP event; then owlink_wake() makes the next poll
  * run at once, so the manager reacts to the event without waiting for its poll period. The
  * status lines are due every STATUS_PERIOD_MS on esp_timer's clock, checked on each pass:
@@ -94,7 +94,7 @@ static void wifi_task(void *arg)
 
   (void)arg;
   /* The hook runs in ESP-IDF's event-loop task: the task variant of the wake. */
-  owlink_esp_idf_set_wake(owlink_freertos_wake, xTaskGetCurrentTaskHandle());
+  owlink_esp_idf_set_wake(rtosal_freertos_wake, xTaskGetCurrentTaskHandle());
   for (;;)
   {
     wait_ms = owlink_poll(&s_wifi);
@@ -104,7 +104,7 @@ static void wifi_task(void *arg)
       printf("\n");
       status_due_us += (int64_t)STATUS_PERIOD_MS * 1000;
     }
-    if (owlink_freertos_wait(wait_ms))
+    if (rtosal_freertos_wait(wait_ms))
     {
       owlink_wake(&s_wifi);
     }
@@ -144,9 +144,10 @@ void app_main(void)
     printf("owlink_init failed\n");
   }
   /* The lock before the manager's task starts: app_main sets it up, that task polls, and
-   * owlink_status_lines() would be safe from any other task too. */
-  else if (!owlink_freertos_lock_enable(&s_wifi,
-                                        xSemaphoreCreateMutexStatic(&s_wifi_mutex_buf)))
+   * owlink_status_lines() would be safe from any other task too. OpenRTOSAL's adapter is the
+   * hook itself; owlink_set_lock() tries it once (app_main runs in a task). */
+  else if (!owlink_set_lock(&s_wifi, rtosal_freertos_lock,
+                            xSemaphoreCreateMutexStatic(&s_wifi_mutex_buf)))
   {
     printf("owlink lock failed\n");
   }

@@ -16,6 +16,12 @@ cmake_minimum_required(VERSION 3.14...3.30)
 file(READ "${CMAKE_CURRENT_LIST_DIR}/version" OWLINK_VERSION)
 string(STRIP "${OWLINK_VERSION}" OWLINK_VERSION)
 
+# OpenRTOSAL, the RTOS adapters for the lock and the wake: the submodule lib/OpenRTOSAL
+# (git submodule update --init lib/OpenRTOSAL), or another copy. Its folder must be named
+# OpenRTOSAL: ESP-IDF names the component after it.
+set(OWLINK_RTOSAL_DIR "${CMAKE_CURRENT_LIST_DIR}/lib/OpenRTOSAL" CACHE PATH
+    "OpenRTOSAL (the RTOS adapters): the submodule lib/OpenRTOSAL, or another copy")
+
 # ---------------------------------------------------------------------------------------
 #  The platform. OpenWiFiLink's own project builds for one of three:
 #   - ESP-IDF, when ESP_PLATFORM is set (idf.py and the ESP-IDF VS Code extension set it):
@@ -47,9 +53,16 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                           "environment (idf.py, the ESP-IDF extension, or a shell that ran "
                           "ESP-IDF's export script)")
     endif()
+    if(NOT EXISTS ${OWLINK_RTOSAL_DIR}/CMakeLists.txt)
+      message(FATAL_ERROR "No OpenRTOSAL in ${OWLINK_RTOSAL_DIR}: run \"git submodule update "
+                          "--init lib/OpenRTOSAL\", or give another copy in OWLINK_RTOSAL_DIR "
+                          "(its folder named OpenRTOSAL: ESP-IDF names the component after it)")
+    endif()
     include($ENV{IDF_PATH}/tools/cmake/project.cmake)
-    # OpenWiFiLink's component, and the example's main component
+    # OpenWiFiLink's component, OpenRTOSAL's (the example's lock and wake), and the example's
+    # main component
     set(EXTRA_COMPONENT_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/ports/esp_idf/owlink
+                             ${OWLINK_RTOSAL_DIR}
                              ${CMAKE_CURRENT_SOURCE_DIR}/examples/esp-idf/${OWLINK_EXAMPLE}/main)
     # "Trim" the build: main, and what it needs.
     idf_build_set_property(MINIMAL_BUILD ON)
@@ -140,9 +153,15 @@ if(OWLINK_TOP_LEVEL)
   endif()
 endif()
 
-# The RTOS extensions (extensions/): INTERFACE libraries owlink_rtos_<name> for the
-# applications, and the host's (pthread or Win32) for the threaded test.
-add_subdirectory(extensions)
+# OpenRTOSAL (OWLINK_RTOSAL_DIR): INTERFACE libraries rtosal_<name> for the applications,
+# and the host's (pthread or Win32) for the threaded test. Optional: without it there is no
+# threaded test.
+if(EXISTS ${OWLINK_RTOSAL_DIR}/CMakeLists.txt)
+  add_subdirectory(${OWLINK_RTOSAL_DIR} rtosal)
+else()
+  message(STATUS "OpenWiFiLink: no OpenRTOSAL in ${OWLINK_RTOSAL_DIR} (git submodule update "
+                 "--init lib/OpenRTOSAL), so no threaded test")
+endif()
 
 # ---------------------------------------------------------------------------------------
 #  Tests (CMakePresets.json: desktop, sanitize; ctest --preset desktop). The C suite, and the
@@ -166,16 +185,16 @@ if(OWLINK_BUILD_TESTS)
   endif()
   add_test(NAME test_owlink COMMAND test_owlink)
 
-  # The core under real threads, through the host's extension: Win32 on Windows (MinGW
-  # included, whose posix thread model has pthreads too), else pthreads. The choice reads
-  # the targets: FindThreads' variables live in extensions/'s scope.
-  if(TARGET owlink_rtos_win32)
-    set(OWLINK_THREADS_EXTENSION owlink_rtos_win32)
-  elseif(TARGET owlink_rtos_pthread)
-    set(OWLINK_THREADS_EXTENSION owlink_rtos_pthread)
+  # The core under real threads, through the host's OpenRTOSAL adapter: Win32 on Windows
+  # (MinGW included, whose posix thread model has pthreads too), else pthreads. The choice
+  # reads the targets: FindThreads' variables live in OpenRTOSAL's scope.
+  if(TARGET rtosal_win32)
+    set(OWLINK_THREADS_EXTENSION rtosal_win32)
+  elseif(TARGET rtosal_pthread)
+    set(OWLINK_THREADS_EXTENSION rtosal_pthread)
   else()
     set(OWLINK_THREADS_EXTENSION "")
-    message(STATUS "OpenWiFiLink: no host threads (Win32 or pthreads), so no threaded test")
+    message(STATUS "OpenWiFiLink: no host adapter (Win32 or pthreads), so no threaded test")
   endif()
   if(OWLINK_THREADS_EXTENSION)
     add_executable(test_owlink_threads tests/test_owlink_threads.c)

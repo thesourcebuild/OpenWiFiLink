@@ -1,9 +1,9 @@
 /**
  * @file test_owlink_threads.c
- * @brief The manager under real threads, with the host's RTOS extension: Win32 on Windows,
- *        pthreads elsewhere (SCENARIOS.md: T01, T02). C only.
+ * @brief The manager under real threads, with the host's OpenRTOSAL adapter: Win32 on
+ *        Windows, pthreads elsewhere (SCENARIOS.md: T01, T02). C only.
  *
- * The manager's lock is the extension's, wrapped by test_lock(), which records the thread
+ * The manager's lock is the adapter's, wrapped by test_lock(), which records the thread
  * that holds it. Every port call and the event callback check that the calling thread
  * doesn't hold it (the manager never holds its lock across them), and a nested take is
  * counted and refused (it would deadlock a plain mutex). A global "locked" flag wouldn't do:
@@ -11,7 +11,7 @@
  * lock of its own, always taken last.
  *
  * T01, the wake: only the polling thread and this one. With a poll period of 1000 ms, a
- * change of the fake link followed by the extension's wake must reach the manager within
+ * change of the fake link followed by the adapter's wake must reach the manager within
  * 500 ms (without the wake it would wait out the period).
  * T02, the stress: the poller plus threads calling the requests, the reports, the status
  * and the wake while the fake link flips, for a few seconds. Only invariants: no nesting,
@@ -31,11 +31,11 @@
 #include "owlink.h"
 
 #if defined(_WIN32)
-#include "owlink_rtos_win32.h"
+#include "rtosal_win32.h"
 #else
 #include <pthread.h>
 #include <time.h>
-#include "owlink_rtos_pthread.h"
+#include "rtosal_pthread.h"
 #endif
 
 /* T01's bound and period, T02's length. */
@@ -61,7 +61,7 @@ typedef struct
 #if defined(_WIN32)
 typedef DWORD test_tid_t;
 static SRWLOCK s_test_lock = SRWLOCK_INIT;
-static SRWLOCK s_mgr_lock = SRWLOCK_INIT; /* the manager's, through the extension */
+static SRWLOCK s_mgr_lock = SRWLOCK_INIT; /* the manager's, through the adapter */
 static HANDLE s_wake_event;               /* the polling thread waits on it */
 
 static void test_lock_take(void)
@@ -112,9 +112,9 @@ static void thread_join(test_thread_t *t)
   (void)CloseHandle(t->handle);
 }
 
-static void ext_lock(void *arg, bool lock)
+static bool ext_lock(void *arg, bool lock)
 {
-  owlink_win32_lock(arg, lock);
+  return rtosal_win32_lock(arg, lock);
 }
 
 static void *ext_lock_object(void)
@@ -122,9 +122,10 @@ static void *ext_lock_object(void)
   return &s_mgr_lock;
 }
 
+/* The adapter itself as the manager's lock hook (no cast): kept, after its trial take. */
 static bool ext_lock_enable(owlink_t *m)
 {
-  return owlink_win32_lock_enable(m, &s_mgr_lock);
+  return owlink_set_lock(m, rtosal_win32_lock, &s_mgr_lock);
 }
 
 static bool ext_wake_init(void)
@@ -135,18 +136,18 @@ static bool ext_wake_init(void)
 
 static void ext_wake(void)
 {
-  owlink_win32_wake(s_wake_event);
+  rtosal_win32_wake(s_wake_event);
 }
 
 static bool ext_wait(uint32_t ms)
 {
-  return owlink_win32_wait(s_wake_event, ms);
+  return rtosal_win32_wait(s_wake_event, ms);
 }
 #else
 typedef pthread_t test_tid_t;
 static pthread_mutex_t s_test_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t s_mgr_lock = PTHREAD_MUTEX_INITIALIZER; /* the manager's */
-static owlink_pthread_wake_t s_wake;                           /* the poller waits on it */
+static rtosal_pthread_wake_t s_wake;                           /* the poller waits on it */
 
 static void test_lock_take(void)
 {
@@ -201,9 +202,9 @@ static void thread_join(test_thread_t *t)
   (void)pthread_join(t->handle, NULL);
 }
 
-static void ext_lock(void *arg, bool lock)
+static bool ext_lock(void *arg, bool lock)
 {
-  owlink_pthread_lock(arg, lock);
+  return rtosal_pthread_lock(arg, lock);
 }
 
 static void *ext_lock_object(void)
@@ -211,24 +212,25 @@ static void *ext_lock_object(void)
   return &s_mgr_lock;
 }
 
+/* The adapter itself as the manager's lock hook (no cast): kept, after its trial take. */
 static bool ext_lock_enable(owlink_t *m)
 {
-  return owlink_pthread_lock_enable(m, &s_mgr_lock);
+  return owlink_set_lock(m, rtosal_pthread_lock, &s_mgr_lock);
 }
 
 static bool ext_wake_init(void)
 {
-  return owlink_pthread_wake_init(&s_wake);
+  return rtosal_pthread_wake_init(&s_wake);
 }
 
 static void ext_wake(void)
 {
-  owlink_pthread_wake(&s_wake);
+  rtosal_pthread_wake(&s_wake);
 }
 
 static bool ext_wait(uint32_t ms)
 {
-  return owlink_pthread_wait(&s_wake, ms);
+  return rtosal_pthread_wait(&s_wake, ms);
 }
 #endif
 
@@ -298,11 +300,13 @@ static bool self_holds_lock(void)
   return holds;
 }
 
-/* The manager's lock: the extension's adapter, with the owner recorded. The record is set
- * after taking the real lock and cleared before giving it back, so a racing taker's record
- * is never wiped. */
-static void test_lock(void *arg, bool lock)
+/* The manager's lock: the adapter, with the owner recorded. The record is set after taking
+ * the real lock and cleared before giving it back, so a racing taker's record is never
+ * wiped. The adapter's result is passed on (a refused nested take is reported as done). */
+static bool test_lock(void *arg, bool lock)
 {
+  bool done = true;
+
   if (lock)
   {
     if (self_holds_lock())
@@ -315,7 +319,7 @@ static void test_lock(void *arg, bool lock)
     }
     else
     {
-      ext_lock(arg, true);
+      done = ext_lock(arg, true);
       test_lock_take();
       s_owned = true;
       s_owner = self_id();
@@ -344,9 +348,11 @@ static void test_lock(void *arg, bool lock)
     test_lock_give();
     if (!nested)
     {
-      ext_lock(arg, false);
+      done = ext_lock(arg, false);
     }
   }
+
+  return done;
 }
 
 /* A port call or the callback: the manager must not hold its lock. */
@@ -447,7 +453,7 @@ static void on_event(void *user, const owlink_event_t *event)
   test_lock_give();
 }
 
-/* A fresh manager on the fake port, with the extension's lock wrapped by test_lock(). */
+/* A fresh manager on the fake port, with the adapter's lock wrapped by test_lock(). */
 static void fresh_manager(void)
 {
   owlink_port_t port;
@@ -471,7 +477,7 @@ static void fresh_manager(void)
   test_lock_give();
 
   CHECK(owlink_init(&s_wifi, &port, &cfg, "TestNet", "secret-pass"));
-  CHECK(ext_lock_enable(&s_wifi)); /* the extension's own enable works */
+  CHECK(ext_lock_enable(&s_wifi)); /* the adapter passes in as the hook */
   CHECK(owlink_set_lock(&s_wifi, test_lock, ext_lock_object()));
   owlink_set_event_cb(&s_wifi, on_event, NULL);
 }
@@ -480,7 +486,7 @@ static void fresh_manager(void)
 /*  The threads                                                                           */
 /* ------------------------------------------------------------------------------------- */
 
-/* The polling thread: the loop every extension's header shows. */
+/* The polling thread: the loop every OpenRTOSAL header shows. */
 static void poller(void)
 {
   while (!stop_requested())

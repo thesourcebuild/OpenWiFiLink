@@ -8,8 +8,8 @@
 # The application picks the cyw43 architecture library and provides its lwipopts.h: bare
 # metal, pico_cyw43_arch_lwip_threadsafe_background (examples/pico/basic); under FreeRTOS,
 # pico_cyw43_arch_lwip_sys_freertos with a kernel library such as FreeRTOS-Kernel-Heap4, and
-# the lock and the wake from extensions/: add_subdirectory(<OpenWiFiLink>/extensions
-# owlink_extensions), then link owlink_rtos_freertos (examples/pico/freertos).
+# the lock and the wake from OpenRTOSAL: add_subdirectory(<OpenWiFiLink>/lib/OpenRTOSAL
+# rtosal), then link rtosal_freertos (examples/pico/freertos).
 add_library(owlink_pico_w INTERFACE)
 
 target_sources(owlink_pico_w INTERFACE
