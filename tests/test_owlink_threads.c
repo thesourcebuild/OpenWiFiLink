@@ -6,7 +6,7 @@
  * The manager's lock is the adapter's, wrapped by test_lock(), which records the thread
  * that holds it. Every port call and the event callback check that the calling thread
  * doesn't hold it (the manager never holds its lock across them), and a nested take is
- * counted and refused (it would deadlock a plain mutex). A global "locked" flag wouldn't do:
+ * counted and refused (OpenRTOSAL's host mutex would return false). A global "locked" flag wouldn't do:
  * another thread may hold the lock legitimately. The test's own state sits behind one small
  * lock of its own, always taken last.
  *
@@ -61,7 +61,8 @@ typedef struct
 #if defined(_WIN32)
 typedef DWORD test_tid_t;
 static SRWLOCK s_test_lock = SRWLOCK_INIT;
-static SRWLOCK s_mgr_lock = SRWLOCK_INIT; /* the manager's, through the adapter */
+static rtosal_win32_mutex_t s_mgr_lock_storage; /* the manager's, through the adapter */
+static rtosal_win32_mutex_t *s_mgr_lock;        /* made by ext_lock_init() */
 static HANDLE s_wake_event;               /* the polling thread waits on it */
 
 static void test_lock_take(void)
@@ -119,13 +120,20 @@ static bool ext_lock(void *arg, bool lock)
 
 static void *ext_lock_object(void)
 {
-  return &s_mgr_lock;
+  return s_mgr_lock;
+}
+
+/* The adapter's lock takes only a mutex made by its helpers (OpenRTOSAL 0.3.0). */
+static bool ext_lock_init(void)
+{
+  s_mgr_lock = rtosal_win32_mutex_create_static(&s_mgr_lock_storage);
+  return s_mgr_lock != NULL;
 }
 
 /* The adapter itself as the manager's lock hook (no cast): kept, after its trial take. */
 static bool ext_lock_enable(owlink_t *m)
 {
-  return owlink_set_lock(m, rtosal_win32_lock, &s_mgr_lock);
+  return owlink_set_lock(m, rtosal_win32_lock, s_mgr_lock);
 }
 
 static bool ext_wake_init(void)
@@ -146,8 +154,9 @@ static bool ext_wait(uint32_t ms)
 #else
 typedef pthread_t test_tid_t;
 static pthread_mutex_t s_test_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t s_mgr_lock = PTHREAD_MUTEX_INITIALIZER; /* the manager's */
-static rtosal_pthread_wake_t s_wake;                           /* the poller waits on it */
+static rtosal_pthread_mutex_t s_mgr_lock_storage; /* the manager's */
+static rtosal_pthread_mutex_t *s_mgr_lock;        /* made by ext_lock_init() */
+static rtosal_pthread_wake_t s_wake;              /* the poller waits on it */
 
 static void test_lock_take(void)
 {
@@ -209,18 +218,25 @@ static bool ext_lock(void *arg, bool lock)
 
 static void *ext_lock_object(void)
 {
-  return &s_mgr_lock;
+  return s_mgr_lock;
+}
+
+/* The adapter's lock takes only a mutex made by its helpers (OpenRTOSAL 0.3.0). */
+static bool ext_lock_init(void)
+{
+  s_mgr_lock = rtosal_pthread_mutex_create_static(&s_mgr_lock_storage);
+  return s_mgr_lock != NULL;
 }
 
 /* The adapter itself as the manager's lock hook (no cast): kept, after its trial take. */
 static bool ext_lock_enable(owlink_t *m)
 {
-  return owlink_set_lock(m, rtosal_pthread_lock, &s_mgr_lock);
+  return owlink_set_lock(m, rtosal_pthread_lock, s_mgr_lock);
 }
 
 static bool ext_wake_init(void)
 {
-  return rtosal_pthread_wake_init(&s_wake) != NULL; /* OpenRTOSAL 0.2.0: the wake, or NULL */
+  return rtosal_pthread_wake_create_static(&s_wake) != NULL;
 }
 
 static void ext_wake(void)
@@ -311,7 +327,7 @@ static bool test_lock(void *arg, bool lock)
   {
     if (self_holds_lock())
     {
-      /* a plain mutex would deadlock here: count it and don't take */
+      /* the host mutex would return false here: count it and don't take */
       test_lock_take();
       s_nested++;
       s_nested_depth++;
@@ -738,6 +754,11 @@ int main(void)
   int status_bad;
 
   printf("OpenWiFiLink threaded tests\n");
+  if (!ext_lock_init())
+  {
+    printf("  FAIL: the manager's lock\n");
+    return 1;
+  }
   if (!ext_wake_init())
   {
     printf("  FAIL: the wake object\n");

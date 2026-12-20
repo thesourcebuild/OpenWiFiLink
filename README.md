@@ -518,7 +518,7 @@ static rtosal_freertos_mutex_t mutex;          /* the lock, in your memory */
 TaskHandle_t self = rtosal_freertos_wake_self();  /* this task: it waits below */
 
 owlink_init(&wifi, &port, NULL, SSID, PASSWORD);
-owlink_set_lock(&wifi, rtosal_freertos_lock, rtosal_freertos_mutex_init(&mutex));
+owlink_set_lock(&wifi, rtosal_freertos_lock, rtosal_freertos_mutex_create_static(&mutex));
 if (self != NULL)                              /* NULL before the scheduler runs */
 {
   owlink_pico_w_set_wake(rtosal_freertos_wake, self);
@@ -535,11 +535,13 @@ for (;;)                                       /* the task that polls */
 }
 ```
 
-OpenRTOSAL's helpers make the mutex: `rtosal_freertos_mutex_init()` in your memory, or
-`rtosal_freertos_mutex_create()` from FreeRTOS's heap. Either returns NULL if it fails, and
+OpenRTOSAL's helpers make the mutex: `rtosal_freertos_mutex_create_static()` in your memory, or
+`rtosal_freertos_mutex_create_heap()` from FreeRTOS's heap. Either returns NULL if it fails, and
 then `owlink_set_lock()`'s trial lock fails too, so it returns false. The other RTOSes use
-the same loop with their adapters and helpers (OpenRTOSAL's README has the tables, and each
-header a usage block). Where the wait takes an object (ThreadX, Zephyr, POSIX, Win32), check
+the same loop with their adapters and helpers (OpenRTOSAL's `CREATING_OBJECTS.md` has the
+tables, and each header a usage block). **On POSIX and Win32 the lock must be a mutex made by
+OpenRTOSAL's helpers** (`rtosal_<host>_mutex_create_static()` / `_create_heap()`); a raw
+`pthread_mutex_t` or `SRWLOCK` no longer works. Where the wait takes an object (ThreadX, Zephyr, POSIX, Win32), check
 the wake isn't NULL before the loop: a wait on NULL returns at once, and the loop would
 spin. **Building:** CMake adds `lib/OpenRTOSAL` and links
 `rtosal_<name>` from one compiled target (INTERFACE libraries: the adapter compiles in your
@@ -670,7 +672,7 @@ OpenRTOSAL's FreeRTOS adapter (its component, `lib/OpenRTOSAL`, `REQUIRES OpenRT
 static rtosal_freertos_mutex_t mutex;
 TaskHandle_t self = rtosal_freertos_wake_self();   /* in the task that waits */
 
-owlink_set_lock(&wifi, rtosal_freertos_lock, rtosal_freertos_mutex_init(&mutex));
+owlink_set_lock(&wifi, rtosal_freertos_lock, rtosal_freertos_mutex_create_static(&mutex));
 if (self != NULL)
 {
   owlink_esp_idf_set_wake(rtosal_freertos_wake, self);
@@ -844,6 +846,25 @@ own asyncio:
 ```sh
 micropython test_owlink.py
 ```
+
+## Changes in 0.5.2
+
+Nothing in OpenWiFiLink's own API changes.
+
+- **OpenRTOSAL 0.3.0** (the submodule `lib/OpenRTOSAL`; an existing clone runs
+  `git submodule update --init` after pulling). Its creation helpers say which memory they
+  use: `_create_static()` in your memory, ended by `_delete_static()`; `_create_heap()` where
+  the helper allocates, ended by `_delete_heap()`. The examples, this README and the threaded
+  test use the new names. **Code copied from 0.5.1's examples renames
+  `rtosal_freertos_mutex_init()` to `rtosal_freertos_mutex_create_static()`**; the old names
+  no longer exist (an error with GCC 14+, Clang 16+ and C++; elsewhere a warning, then a link
+  error). OpenRTOSAL's "Changes in 0.3.0" maps every old name.
+- **On POSIX and Win32 the lock must now be made by `rtosal_<host>_mutex_create_static()` or
+  `_create_heap()`.** A raw `pthread_mutex_t` or `SRWLOCK`, which 0.5.1 accepted, no longer
+  works: in practice `owlink_set_lock()` then returns false, even for
+  `rtosal_win32_mutex_t m = SRWLOCK_INIT;`, which still compiles.
+- **CMSIS-RTOS2 builds:** OpenRTOSAL 0.3.0 changes what its CMSIS adapter needs from the
+  layer; see its "Changes in 0.3.0".
 
 ## Changes in 0.5.1
 

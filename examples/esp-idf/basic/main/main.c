@@ -151,9 +151,9 @@ void app_main(void)
   /* The lock before the manager's task starts: app_main sets it up, that task polls, and
    * owlink_status_lines() would be safe from any other task too. OpenRTOSAL's adapter is the
    * hook itself; owlink_set_lock() tries it once (app_main runs in a task), and a NULL from
-   * rtosal_freertos_mutex_init() fails that try. */
+   * rtosal_freertos_mutex_create_static() fails that try. */
   else if (!owlink_set_lock(&s_wifi, rtosal_freertos_lock,
-                            rtosal_freertos_mutex_init(&s_wifi_mutex)))
+                            rtosal_freertos_mutex_create_static(&s_wifi_mutex)))
   {
     printf("owlink lock failed\n");
   }
