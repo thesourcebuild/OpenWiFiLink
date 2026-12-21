@@ -1881,14 +1881,32 @@ static void test_S31_join_waits_for_leaving(void)
   ASSERT_EQ(s_calls_join, joins + 1);
   ASSERT_EQ(state(), OWLINK_STATE_JOINING);
 
+  /* The interface start timeout isn't the deadline when a join is waiting for a leave. */
+  ASSERT_EQ(owlink_config_defaults(&cfg), OWLINK_OK);
+  cfg.start_timeout_ms = 10U;
+  cfg.leave_timeout_ms = 85U;
+  reset(&cfg);
+  set_link(OWLINK_LINK_LEAVING, OWLINK_REASON_NONE, 3);
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  ASSERT_EQ(owlink_poll(&s_mgr), 10U);
+  s_clock += 10U;
+  ASSERT_EQ(owlink_poll(&s_mgr), 50U);
+  s_clock += 50U;
+  ASSERT_EQ(owlink_poll(&s_mgr), 25U);
+  ASSERT_EQ(s_calls_join, 0);
+  s_clock += 25U;
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(state(), OWLINK_STATE_JOINING);
+
   /* BACKOFF with no delay (jitter 100 %, rand32() 0) after a failure that left the
-   * association: the join waits for LEAVING too, polling at a wait above 0. */
+   * association: retry is due at once; if the first retry sees LEAVING, defer the join. */
   ASSERT_EQ(owlink_config_defaults(&cfg), OWLINK_OK);
   cfg.jitter_pct = 100U;
   reset(&cfg);
   connect_now();
   set_link(OWLINK_LINK_FAILED, OWLINK_REASON_AUTH_FAILED, 202);
-  advance(60U);
+  s_clock += cfg.poll_period_ms;
+  ASSERT_EQ(owlink_poll(&s_mgr), 0U);
   ASSERT_EQ(state(), OWLINK_STATE_BACKOFF);
   check_event(last_event(), OWLINK_EVENT_FAILED, OWLINK_REASON_AUTH_FAILED, 202, 0U);
   set_link(OWLINK_LINK_LEAVING, OWLINK_REASON_NONE, 3);
@@ -1897,6 +1915,18 @@ static void test_S31_join_waits_for_leaving(void)
   set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
   advance(50U);
   ASSERT_EQ(state(), OWLINK_STATE_JOINING);
+
+  /* With no leave to wait for, a zero backoff retries at the same tick. */
+  reset(&cfg);
+  join_now();
+  set_link(OWLINK_LINK_FAILED, OWLINK_REASON_AUTH_FAILED, 202);
+  s_clock += cfg.poll_period_ms;
+  ASSERT_EQ(owlink_poll(&s_mgr), 0U);
+  ASSERT_EQ(status().next_retry_ms, 0U);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(state(), OWLINK_STATE_JOINING);
+  ASSERT_EQ(s_calls_join, 2);
 
   /* leave_timeout_ms 0: no wait at all. */
   ASSERT_EQ(owlink_config_defaults(&cfg), OWLINK_OK);
@@ -2265,6 +2295,8 @@ static void test_M09_esp_leave_pending(void)
   owlink_esp_on_leave(&rec);
   ASSERT_TRUE(owlink_esp_leave_pending(&rec));
   ASSERT_EQ(esp_read(&rec, true).link, OWLINK_LINK_LEAVING);
+  owlink_esp_on_leave(&rec); /* another request before the first leave finished */
+  ASSERT_TRUE(owlink_esp_leave_pending(&rec));
   ASSERT_EQ(esp_read(&rec, false).link, OWLINK_LINK_LEAVING);
   owlink_esp_on_disconnected(&rec, ESP_SSID("NetA"), 8U); /* its DISCONNECTED: done */
   ASSERT_FALSE(owlink_esp_leave_pending(&rec));
@@ -2371,6 +2403,7 @@ static void test_M08_cyw43_address_of_another_network(void)
   ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, true).link, OWLINK_LINK_LEAVING);
   ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, true).raw, 3);
   ASSERT_FALSE(owlink_cyw43_counts_up(&join, 3, false, false));
+  owlink_cyw43_leave(&join, false); /* the link flag fell, but the leave hasn't finished */
   ASSERT_EQ(cyw43_read_dhcp(&join, 1, true, true).link, OWLINK_LINK_LEAVING);
   ASSERT_EQ(cyw43_read_dhcp(&join, 0, true, true).link, OWLINK_LINK_DOWN);
   ASSERT_EQ(cyw43_read_dhcp(&join, 0, true, true).link, OWLINK_LINK_DOWN); /* not armed */

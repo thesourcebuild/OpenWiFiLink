@@ -591,12 +591,15 @@ static void owlink_leaving_is_down(owlink_link_status_t *link)
   }
 }
 
-static void owlink_step_starting(owlink_t *m, uint64_t now)
+static bool owlink_step_starting(owlink_t *m, uint64_t now)
 {
   owlink_link_status_t link;
+  uint64_t elapsed = owlink_in_state(m, now);
+  bool join_deferred;
 
   owlink_read_link(m, &link);
-  if (owlink_join_waits(m, &link, owlink_in_state(m, now)))
+  join_deferred = owlink_join_waits(m, &link, elapsed);
+  if (join_deferred)
   {
     /* The previous association is still leaving: join at a later poll. */
   }
@@ -604,7 +607,7 @@ static void owlink_step_starting(owlink_t *m, uint64_t now)
   {
     owlink_begin_join(m);
   }
-  else if (owlink_in_state(m, now) >= m->cfg.start_timeout_ms)
+  else if (elapsed >= m->cfg.start_timeout_ms)
   {
     owlink_fail(m, OWLINK_REASON_DRIVER_ERROR, link.raw);
   }
@@ -612,6 +615,8 @@ static void owlink_step_starting(owlink_t *m, uint64_t now)
   {
     /* Waiting for the interface. */
   }
+
+  return join_deferred;
 }
 
 static void owlink_step_joining(owlink_t *m, uint64_t now)
@@ -752,11 +757,13 @@ static void owlink_step_recovering(owlink_t *m, uint64_t now)
   }
 }
 
-static void owlink_step_backoff(owlink_t *m, uint64_t now)
+static bool owlink_step_backoff(owlink_t *m, uint64_t now)
 {
   owlink_link_status_t link;
+  uint64_t elapsed = owlink_in_state(m, now);
+  bool join_deferred = false;
 
-  if (owlink_in_state(m, now) >= m->backoff_ms)
+  if (elapsed >= m->backoff_ms)
   {
     if ((m->cfg.restart_after_failures != 0U) &&
         (m->restartable_failures >= m->cfg.restart_after_failures))
@@ -767,11 +774,12 @@ static void owlink_step_backoff(owlink_t *m, uint64_t now)
     else
     {
       owlink_read_link(m, &link);
+      join_deferred = owlink_join_waits(m, &link, elapsed - m->backoff_ms);
       if (link.link == OWLINK_LINK_OFF)
       {
         (void)owlink_transition(m, OWLINK_EVENT_INTERFACE_OFF, OWLINK_REASON_NONE, 0, 0U);
       }
-      else if (owlink_join_waits(m, &link, owlink_in_state(m, now) - m->backoff_ms))
+      else if (join_deferred)
       {
         /* The previous association is still leaving: join at a later poll. */
       }
@@ -781,13 +789,15 @@ static void owlink_step_backoff(owlink_t *m, uint64_t now)
       }
     }
   }
+
+  return join_deferred;
 }
 
 /* The requests first, in this order: stop, start, a change of networks; then the state's
  * step. A change of networks is carried out in the commit of STOPPED, STARTED or
  * NETWORK_CHANGED (the latest request, also one made during this poll's leave()), or here
  * in IDLE without a start, with no event. */
-static bool owlink_step(owlink_t *m, uint64_t now)
+static bool owlink_step(owlink_t *m, uint64_t now, bool *join_deferred)
 {
   bool run = false;
   bool change = false;
@@ -827,7 +837,7 @@ static bool owlink_step(owlink_t *m, uint64_t now)
     switch (m->state)
     {
     case OWLINK_STATE_STARTING:
-      owlink_step_starting(m, now);
+      *join_deferred = owlink_step_starting(m, now);
       break;
     case OWLINK_STATE_JOINING:
       owlink_step_joining(m, now);
@@ -839,7 +849,7 @@ static bool owlink_step(owlink_t *m, uint64_t now)
       owlink_step_recovering(m, now);
       break;
     case OWLINK_STATE_BACKOFF:
-      owlink_step_backoff(m, now);
+      *join_deferred = owlink_step_backoff(m, now);
       break;
     default:
       /* IDLE: nothing to do until a start request. */
@@ -850,19 +860,19 @@ static bool owlink_step(owlink_t *m, uint64_t now)
   return read && !m->commit_pending;
 }
 
-/* Time until the next due poll: the poll period, or less when the state's timer ends
- * sooner. */
-static uint32_t owlink_next_wait(const owlink_t *m, uint64_t now)
+/* Use the state's deadline unless this step deferred a join: then the leave deadline
+ * applies instead. A newly entered BACKOFF may already be due. */
+static uint32_t owlink_next_wait(const owlink_t *m, uint64_t now, bool join_deferred)
 {
   uint32_t wait = m->cfg.poll_period_ms;
-  uint32_t timeout = 0U;
+  uint64_t timeout = 0U;
   bool timed = true;
   uint64_t elapsed;
 
   switch (m->state)
   {
   case OWLINK_STATE_STARTING:
-    timeout = m->cfg.start_timeout_ms;
+    timeout = join_deferred ? m->cfg.leave_timeout_ms : m->cfg.start_timeout_ms;
     break;
   case OWLINK_STATE_JOINING:
     timeout = m->cfg.join_timeout_ms;
@@ -871,14 +881,10 @@ static uint32_t owlink_next_wait(const owlink_t *m, uint64_t now)
     timeout = m->cfg.recovery_timeout_ms;
     break;
   case OWLINK_STATE_BACKOFF:
-    /* Past the delay, the join can only be waiting for a LEAVING port: the next poll is due
-     * within the leave timeout (the poll period at most), never at once. */
     timeout = m->backoff_ms;
-    if (owlink_in_state(m, now) >= (uint64_t)timeout)
+    if (join_deferred)
     {
-      timeout = (uint32_t)(((uint64_t)timeout + (uint64_t)m->cfg.leave_timeout_ms > UINT32_MAX)
-                               ? UINT32_MAX
-                               : (timeout + m->cfg.leave_timeout_ms));
+      timeout += m->cfg.leave_timeout_ms;
     }
     break;
   default:
@@ -1304,6 +1310,7 @@ uint32_t owlink_poll(owlink_t *m)
   if ((m != NULL) && m->initialised)
   {
     bool woken = false;
+    bool join_deferred = false;
     bool done;
 
     /* While a commit is pending only that commit is retried: the wake flag isn't read.
@@ -1331,12 +1338,13 @@ uint32_t owlink_poll(owlink_t *m)
       }
       else
       {
-        done = owlink_step(m, owlink_clock(m, tick));
+        done = owlink_step(m, owlink_clock(m, tick), &join_deferred);
       }
       /* Measured after the step: a port call may have taken a while. A step the lock cut
        * short waits a poll period (the state's own next wait may be 0 by now). */
       tick = owlink_now(m);
-      wait = done ? owlink_next_wait(m, owlink_clock(m, tick)) : m->cfg.poll_period_ms;
+      wait = done ? owlink_next_wait(m, owlink_clock(m, tick), join_deferred)
+                  : m->cfg.poll_period_ms;
       m->polled = true;
       m->poll_ms = tick;
       m->wait_ms = wait;

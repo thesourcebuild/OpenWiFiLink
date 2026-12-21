@@ -14,10 +14,7 @@ import asyncio
 import errno
 import socket
 
-import network
-
 import owlink
-from wifi_credentials import PROBE_IP, PROBE_PORT, WIFI_PASSWORD, WIFI_SSID
 
 PROBE_EVERY_S = 30   # between traffic checks
 PROBE_TIMEOUT_S = 5  # well below the link's recovery cycle
@@ -48,14 +45,17 @@ async def _http_head(stream):
     return await stream.readline()
 
 
-async def probe_once():
+async def probe_once(host, port):
     """True when the probe host answers an HTTP request in time: a request and its reply,
     not only a socket that became writable (a failed connect can be writable too). The
     socket is the example's own, closed on every path: a reply, a refusal, the timeout, or
     the task cancelled."""
-    addr = socket.getaddrinfo(PROBE_IP, PROBE_PORT, 0, socket.SOCK_STREAM)[0][-1]
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock = None
     try:
+        family, sock_type, protocol, _, addr = socket.getaddrinfo(
+            host, port, socket.AF_INET, socket.SOCK_STREAM
+        )[0]
+        sock = socket.socket(family, sock_type, protocol)
         sock.setblocking(False)
         try:
             sock.connect(addr)
@@ -68,10 +68,11 @@ async def probe_once():
     except (OSError, asyncio.TimeoutError):
         return False
     finally:
-        sock.close()
+        if sock is not None:
+            sock.close()
 
 
-async def check_traffic(wifi):
+async def check_traffic(wifi, host, port):
     """Probe while connected, and report the result for the connection the probe started on:
     no traffic makes the manager rejoin; traffic after a failure ends the escalation."""
     failed = False
@@ -81,7 +82,7 @@ async def check_traffic(wifi):
         if number == 0:
             await asyncio.sleep_ms(100)  # not connected right now: wait for a connection
             continue
-        if await probe_once():
+        if await probe_once(host, port):
             recorded = (not failed) or wifi.report_traffic_ok(number)
             if recorded:
                 failed = False
@@ -95,17 +96,21 @@ async def check_traffic(wifi):
 
 
 async def main():
+    import network
+    from wifi_credentials import PROBE_IP, PROBE_PORT, WIFI_PASSWORD, WIFI_SSID
+
     wlan = network.WLAN(network.STA_IF)
     wlan.active(True)  # the boot bring-up, before link_for()
     wifi = owlink.OWLink(owlink.link_for(wlan), WIFI_SSID, WIFI_PASSWORD)
     wifi.set_event_cb(on_event)
     wifi.start()
     asyncio.create_task(owlink.run(wifi))  # the only poller from here on
-    asyncio.create_task(check_traffic(wifi))
+    asyncio.create_task(check_traffic(wifi, PROBE_IP, PROBE_PORT))
     while True:
         await asyncio.sleep(STATUS_EVERY_S)
         for line in owlink.status_lines(wifi):
             print(line)
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -504,8 +504,8 @@ asyncio.create_task(owlink.run(wifi))              # the only poller from here o
   `read()` returns `LINK_LEAVING` until the old association shows gone (`Cyw43Link`: until
   `status()` leaves 1, 2 and 3; `Esp32Link`: until it leaves `STAT_GOT_IP`), and the
   manager holds the join meanwhile, up to `leave_timeout_ms`. If the join comes first, the
-  old link reads `JOINING` (not this join's) until it is gone, and a link that never goes
-  ends in `JOIN_TIMEOUT` and is retried.
+  old link reads `JOINING` until it is gone, including when only the password changes.
+  A link that never goes ends in `JOIN_TIMEOUT` and is retried.
 - MicroPython 1.24 or later is recommended. On the Pico W its `wlan.ipconfig()` shows
   whether DHCP has bound the address, which `Cyw43Link` uses after a switch of networks
   (`NO_IP` until bound, as [the Pico W port](docs/ports.md#pico-w)). Before 1.24 a switch can

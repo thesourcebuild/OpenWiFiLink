@@ -156,8 +156,8 @@ void owlink_esp_on_join(owlink_esp_record_t *rec, const char *ssid)
 
 void owlink_esp_on_leave(owlink_esp_record_t *rec)
 {
-  /* Leaving an association: the driver will post its DISCONNECTED (reason 8). */
-  rec->leaving = rec->started && rec->associated;
+  /* Keep waiting for the driver's DISCONNECTED if leave() is called again before it. */
+  rec->leaving = rec->started && (rec->leaving || rec->associated);
   rec->associated = false;
   rec->failure_kept = false;
   rec->reason = 0U;
@@ -225,7 +225,7 @@ void owlink_cyw43_disarm(owlink_cyw43_join_t *join)
 void owlink_cyw43_leave(owlink_cyw43_join_t *join, bool associated)
 {
   join->armed = false;
-  join->leaving = associated;
+  join->leaving = join->leaving || associated;
 }
 
 bool owlink_cyw43_distrusts(const owlink_cyw43_join_t *join)

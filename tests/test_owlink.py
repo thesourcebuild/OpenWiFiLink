@@ -1375,12 +1375,27 @@ def test_S31_join_waits_for_leaving():
     assert r.link.joins == joins + 1
     assert r.state() == w.JOINING
 
+    # The interface start timeout isn't the deadline when a join is waiting for a leave
+    r = Rig(start_timeout_ms=10, leave_timeout_ms=85)
+    r.set_link(w.LINK_LEAVING, w.NONE, 3)
+    r.mgr.start()
+    assert r.mgr.poll() == 10
+    r.clock.add(10)
+    assert r.mgr.poll() == 50
+    r.clock.add(50)
+    assert r.mgr.poll() == 25
+    assert r.link.joins == 0
+    r.clock.add(25)
+    r.mgr.poll()
+    assert r.state() == w.JOINING
+
     # BACKOFF with no delay (jitter 100 %, rand32() 0) after a failure that left the
-    # association: the join waits for LEAVING too, polling at a wait above 0
+    # association: retry is due at once; if the first retry sees LEAVING, defer the join
     r = Rig(jitter_pct=100)
     r.connect_now()
     r.set_link(w.LINK_FAILED, w.AUTH_FAILED, 202)
-    r.advance(60)
+    r.clock.add(r.mgr.poll_period_ms)
+    assert r.mgr.poll() == 0
     assert r.state() == w.BACKOFF
     check_event(r.last_event(), w.EVENT_FAILED, w.AUTH_FAILED, 202, 0)
     r.set_link(w.LINK_LEAVING, w.NONE, 3)
@@ -1389,6 +1404,18 @@ def test_S31_join_waits_for_leaving():
     r.set_link(w.LINK_DOWN)
     r.advance(50)
     assert r.state() == w.JOINING
+
+    # With no leave to wait for, a zero backoff retries at the same tick
+    r = Rig(jitter_pct=100)
+    r.join_now()
+    r.set_link(w.LINK_FAILED, w.AUTH_FAILED, 202)
+    r.clock.add(r.mgr.poll_period_ms)
+    assert r.mgr.poll() == 0
+    assert r.status()["next_retry_ms"] == 0
+    r.set_link(w.LINK_DOWN)
+    r.mgr.poll()
+    assert r.state() == w.JOINING
+    assert r.link.joins == 2
 
     # leave_timeout_ms 0: no wait at all
     r = Rig(leave_timeout_ms=0)
@@ -1799,6 +1826,9 @@ def test_P09_rp2_address_of_another_network():
     assert wlan.code == 3  # the event hasn't come yet
     assert link.read() == (w.LINK_LEAVING, w.NONE, 3)
     assert link.info()["ip"] is None
+    wlan.code = 1  # the link flag fell, but the leave hasn't finished
+    link.leave()
+    assert link.read() == (w.LINK_LEAVING, w.NONE, 1)
     wlan.code = 0  # the disassociation is handled
     assert link.read()[0] == w.LINK_DOWN
     assert link.join("NetB", "pass-b")
@@ -1832,6 +1862,27 @@ def test_P09_rp2_address_of_another_network():
     assert link.read()[0] == w.LINK_NO_IP
     wlan.dhcp_bound = True
     assert link.read()[0] == w.LINK_UP
+
+    # A same-SSID password change must still see the old association go after a leave
+    # timeout. Losing just the address (code 2) does not prove the association went.
+    for old_code in (2, 3):
+        wlan = FakeRp2WlanDhcp()
+        link = bound_on_neta(wlan)
+        wlan.disconnect_clears = False
+        wlan.connect_sets_join = False
+        wlan.code = old_code
+        link.leave()
+        assert link.read() == (w.LINK_LEAVING, w.NONE, old_code)
+        assert link.join("NetA", "new-pass")
+        for code in (2, 3):
+            wlan.code = code
+            assert link.read() == (w.LINK_JOINING, w.NONE, code)
+            assert link.info()["ip"] is None
+        wlan.code = 1
+        assert link.read()[0] == w.LINK_JOINING
+        wlan.code = 3
+        wlan.dhcp_bound = False
+        assert link.read()[0] == w.LINK_UP  # same SSID, DHCP may still be renewing
 
     # No association to leave (the link already down): never LEAVING
     wlan = FakeRp2WlanDhcp()
@@ -1915,6 +1966,50 @@ def test_P09_rp2_address_of_another_network():
     assert r.state() == w.JOINING
     r.advance(1000)
     assert r.counter("failures_by_reason")[w.JOIN_TIMEOUT] == 1
+
+
+def test_P11_asyncio_probe_socket_errors():
+    import errno
+
+    sys.path.append(_HERE + "/../examples/micropython")
+    import asyncio_basic as example
+
+    class FailingSocket:
+        AF_INET = 2
+        SOCK_STREAM = 1
+
+        def __init__(self, failure):
+            self.failure = failure
+            self.closed = False
+
+        def getaddrinfo(self, host, port, family, sock_type):
+            if self.failure == "lookup":
+                raise OSError(errno.EIO)
+            return [(family, sock_type, 6, "", (host, port))]
+
+        def socket(self, family, sock_type, protocol):
+            if self.failure == "create":
+                raise OSError(errno.ENOMEM)
+            return self
+
+        def setblocking(self, blocking):
+            assert not blocking
+
+        def connect(self, addr):
+            raise OSError(errno.ECONNREFUSED)
+
+        def close(self):
+            self.closed = True
+
+    real_socket = example.socket
+    try:
+        for failure in ("lookup", "create", "connect"):
+            fake = FailingSocket(failure)
+            example.socket = fake
+            assert not example.asyncio.run(example.probe_once("192.168.1.23", 80))
+            assert fake.closed == (failure == "connect")
+    finally:
+        example.socket = real_socket
 
 
 def test_P10_esp32_got_ip_after_leave():

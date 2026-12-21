@@ -588,7 +588,7 @@ reading, with the address the port reads live.
   the manager holds the next join (without blocking, up to its `leave_timeout_ms`) and the
   previous session's late events can't reach it. The `STA_DISCONNECTED` that ends it changes
   nothing else when it names an SSID, since `leave()` cleared the joined one. A `leave()`
-  while not associated leaves nothing pending.
+  while not associated starts no new wait; a repeated `leave()` preserves a pending wait.
 - **Limit:** a same-SSID event that comes after that time can't be told from the new join's.
 
 ### cyw43 join tracker
@@ -620,8 +620,8 @@ it (`owlink_cyw43_disarm()`: no event of the old driver follows); the port's `le
   resets the driver's join state: had it come after the next join started, it would end that
   join. `owlink_cyw43_leave()` with `associated` true (the link was up, so a disassociation
   event will come) makes the tracker read `LEAVING` until the code falls to `DOWN` (the event
-  handled), which ends it; so the manager holds the next join without blocking. The port's
-  next `owlink_cyw43_arm()` ends it too.
+  handled), which ends it; so the manager holds the next join without blocking. A repeated
+  `leave()` preserves the wait. The port's next `owlink_cyw43_arm()` ends it too.
 
 ### UNO R4 status
 

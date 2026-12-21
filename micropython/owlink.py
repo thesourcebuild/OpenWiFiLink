@@ -141,7 +141,9 @@ _STAT_CONNECTING = 1001
 _STAT_GOT_IP = 1010
 
 # cyw43 link codes (cyw43_tcpip_link_status(), which rp2's status() returns)
+_CYW43_NO_IP = 2
 _CYW43_UP = 3
+_CYW43_ASSOCIATED = (_CYW43_NO_IP, _CYW43_UP)
 
 
 def map_esp_reason(code):
@@ -163,7 +165,7 @@ def map_cyw43(code, armed):
     ended without leaving a code (after a bad password the driver disassociates)."""
     if code == _CYW43_UP:
         return LINK_UP, NONE
-    if code == 2:
+    if code == _CYW43_NO_IP:
         return LINK_NO_IP, NONE
     if code == 1:
         return LINK_JOINING, NONE
@@ -238,13 +240,13 @@ class Cyw43Link:
     shows the old link gone, read() returns LINK_LEAVING and the manager holds the next join
     (no waiting here: the manager polls, on its own clock).
 
-    lwIP keeps the address across a link-down and asks DHCP for it again at each link-up, so
-    after a join of another SSID than the address last counted on, 3 counts as UP only once
-    status() has shown something else since the join, the old link gone (until then:
-    JOINING), and, where ipconfig() shows the DHCP state (MicroPython 1.24 or later), DHCP is
-    off or has bound the address (until then: NO_IP). A join of another SSID ends that
-    ownership at once (A, B never seen UP, then A is checked too). Same-SSID rejoins count at
-    once."""
+    An explicit join only counts an association once the old link has been seen down,
+    including when the SSID stays the same. Before that, it reads JOINING.
+    lwIP keeps the address across a link-down and asks DHCP for it again at each link-up.
+    After joining a different SSID, 3 counts as UP only if DHCP is off or has bound the
+    address, where ipconfig() shows the DHCP state (MicroPython 1.24 or later). Until then
+    it reads NO_IP. Joining another SSID ends the old address's ownership at once
+    (A, B never seen UP, then A is checked too)."""
 
     def __init__(self, wlan):
         self._wlan = wlan
@@ -252,12 +254,12 @@ class Cyw43Link:
         self._join_ssid = None       # the SSID of our latest join
         self._bound_ssid = None      # the SSID the address last counted on
         self._distrust = False       # _join_ssid differs from _bound_ssid
-        self._seen_not_up = True     # status() showed something other than 3 since join()
+        self._await_new_link = False  # previous association still visible at our join
         self._leave_pending = False  # leave() of an association: its disassociation to come
 
     def join(self, ssid, password):
         self._leave_pending = False  # the join supersedes a leave still pending
-        gone = self._wlan.status() != _CYW43_UP
+        old_link_up = self._wlan.status() in _CYW43_ASSOCIATED
         try:
             self._wlan.connect(ssid, password)
         except OSError:
@@ -268,14 +270,13 @@ class Cyw43Link:
         self._distrust = ssid != self._bound_ssid
         if self._distrust:
             self._bound_ssid = None  # another network tried: the address is nobody's now
-        # The old link seen gone, or 1 right after connect() (3 would still be the old one)
-        self._seen_not_up = gone or self._wlan.status() != _CYW43_UP
+        self._await_new_link = old_link_up and self._wlan.status() in _CYW43_ASSOCIATED
         return True
 
     def leave(self):
         self._armed = False
         # Leaving an association (the link up: 2 or 3): its disassociation event will come
-        self._leave_pending = self._wlan.status() in (2, _CYW43_UP)
+        self._leave_pending = self._leave_pending or self._wlan.status() in _CYW43_ASSOCIATED
         self._wlan.disconnect()
 
     def _dhcp_off_or_bound(self):
@@ -291,26 +292,25 @@ class Cyw43Link:
 
     def _counts_up(self):
         """Whether 3 counts as UP (changes nothing, for info())."""
-        return not self._distrust or (self._seen_not_up and self._dhcp_off_or_bound())
+        return not self._await_new_link and (not self._distrust or self._dhcp_off_or_bound())
 
     def read(self):
         if not self._wlan.active():
             return LINK_OFF, NONE, 0
         code = self._wlan.status()
         if self._leave_pending:
-            if code in (1, 2, _CYW43_UP):
+            if code == 1 or code in _CYW43_ASSOCIATED:
                 # The left association's state: its disassociation isn't handled yet
                 return LINK_LEAVING, NONE, code
             self._leave_pending = False
-        if code != _CYW43_UP:
-            self._seen_not_up = True
-        elif self._distrust and not self._seen_not_up:
-            # Still the previous association's link: this join isn't associated yet
-            return LINK_JOINING, NONE, code
-        elif self._distrust and not self._dhcp_off_or_bound():
-            # This join's association, awaiting its own address: NO_IP, still armed
-            return LINK_NO_IP, NONE, code
-        else:
+        if self._await_new_link:
+            if code in _CYW43_ASSOCIATED:
+                return LINK_JOINING, NONE, code  # the old link is still visible
+            self._await_new_link = False
+        if code == _CYW43_UP:
+            if not self._counts_up():
+                # This join's association, awaiting its own address: NO_IP, still armed
+                return LINK_NO_IP, NONE, code
             # The address counts: it is now this SSID's
             self._armed = False
             self._distrust = False
@@ -323,6 +323,7 @@ class Cyw43Link:
         # its firmware. active(False) is not enough: for the station it only leaves.
         self._armed = False
         self._leave_pending = False  # the driver is reset: no event of the old association
+        self._await_new_link = False
         self._wlan.deinit()
         self._wlan.active(True)
 
@@ -605,9 +606,9 @@ class OWLink:
                 return self._wait_ms - elapsed
         if self._ticks_diff(tick, self._tick) >= _FOLD_MS:
             self._clock_at(tick)
-        self._step(tick)
+        join_deferred = self._step(tick)
         tick = self._now()  # a link call may have taken a while
-        wait = self._next_wait(tick)
+        wait = self._next_wait(tick, join_deferred)
         self._polled = True
         self._poll_tick = tick
         self._wait_ms = wait
@@ -835,7 +836,7 @@ class OWLink:
             self.link.leave()
             self._transition(EVENT_NETWORK_CHANGED)
         elif self._state == STARTING:
-            self._step_starting(tick)
+            return self._step_starting(tick)
         elif self._state == JOINING:
             self._step_joining(tick)
         elif self._state == CONNECTED:
@@ -843,7 +844,8 @@ class OWLink:
         elif self._state == RECOVERING:
             self._step_recovering(tick)
         elif self._state == BACKOFF:
-            self._step_backoff(tick)
+            return self._step_backoff(tick)
+        return False
 
     def _join_waits(self, reading, since):
         """The link still leaves an association (LINK_LEAVING) and the join may wait for it:
@@ -861,11 +863,12 @@ class OWLink:
     def _step_starting(self, tick):
         reading = self.link.read()
         if self._join_waits(reading, self._elapsed(tick)):
-            pass  # the previous association is still leaving: join at a later poll
+            return True  # the previous association is still leaving: join at a later poll
         elif reading[0] != LINK_OFF:
             self._begin_join()
         elif self._elapsed(tick) >= self.start_timeout_ms:
             self._fail(DRIVER_ERROR, reading[2])
+        return False
 
     def _step_joining(self, tick):
         reading = self._leaving_is_down(self.link.read())
@@ -925,34 +928,34 @@ class OWLink:
             self._fail(RECOVERY_TIMEOUT, reading[2])
 
     def _step_backoff(self, tick):
-        if self._elapsed(tick) < self._backoff_ms:
-            return
+        elapsed = self._elapsed(tick)
+        if elapsed < self._backoff_ms:
+            return False
         if self.restart_after_failures and self._restartable >= self.restart_after_failures:
             self.link.radio_restart()
             self._transition(EVENT_RADIO_RESTARTED)
-            return
+            return False
         reading = self.link.read()
         if reading[0] == LINK_OFF:
             self._transition(EVENT_INTERFACE_OFF)
-        elif self._join_waits(reading, self._elapsed(tick) - self._backoff_ms):
-            pass  # the previous association is still leaving: join at a later poll
+        elif self._join_waits(reading, elapsed - self._backoff_ms):
+            return True  # the previous association is still leaving: join at a later poll
         else:
             self._begin_join()
+        return False
 
-    def _next_wait(self, tick):
-        """The poll period, or less when the state's timer ends sooner."""
+    def _next_wait(self, tick, join_deferred):
+        """The poll period or next deadline, using the leave timeout if a join was deferred."""
         state = self._state
         if state == STARTING:
-            timeout = self.start_timeout_ms
+            timeout = self.leave_timeout_ms if join_deferred else self.start_timeout_ms
         elif state == JOINING:
             timeout = self.join_timeout_ms
         elif state == RECOVERING:
             timeout = self.recovery_timeout_ms
         elif state == BACKOFF:
-            # Past the delay, the join can only be waiting for a leaving link: the next poll
-            # is due within the leave timeout (the poll period at most), never at once
             timeout = self._backoff_ms
-            if self._elapsed(tick) >= timeout:
+            if join_deferred:
                 timeout += self.leave_timeout_ms
         else:
             return self.poll_period_ms
