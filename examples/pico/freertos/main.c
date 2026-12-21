@@ -67,7 +67,7 @@ static void wifi_event(void *user, const owlink_event_t *event)
 
   if (event->id == OWLINK_EVENT_CONNECTED)
   {
-    owlink_get_info(&s_wifi, &info);
+    (void)owlink_get_info(&s_wifi, &info);
     printf("WiFi connected. IP: %u.%u.%u.%u\n", (unsigned int)info.ip[0],
            (unsigned int)info.ip[1], (unsigned int)info.ip[2], (unsigned int)info.ip[3]);
   }
@@ -90,6 +90,7 @@ static void print_line(void *ctx, const char *line)
 static void wifi_task(void *arg)
 {
   owlink_port_t port;
+  owlink_result_t result;
   TaskHandle_t self;
   uint32_t wait_ms;
   uint64_t status_due_us;
@@ -99,56 +100,58 @@ static void wifi_task(void *arg)
   {
     printf("cyw43_arch_init failed\n");
   }
+  else if ((result = owlink_pico_w_port(&port)) != OWLINK_OK)
+  {
+    printf("owlink_pico_w_port failed: %s\n", owlink_result_name(result));
+  }
+  else if ((result = owlink_init(&s_wifi, &port, NULL, WIFI_SSID, WIFI_PASSWORD)) != OWLINK_OK)
+  {
+    printf("owlink_init failed: %s\n", owlink_result_name(result));
+  }
+  /* The lock before any other task can see the manager (here only this one uses it, but
+   * owlink_status_lines() from another task would be safe too). OpenRTOSAL's adapter is the
+   * hook itself; owlink_set_lock() tries it once, from this running task (a NULL from
+   * rtosal_freertos_mutex_create_static() fails that try: OWLINK_ERR_LOCK). */
+  else if ((result = owlink_set_lock(&s_wifi, rtosal_freertos_lock,
+                                     rtosal_freertos_mutex_create_static(&s_wifi_mutex))) !=
+           OWLINK_OK)
+  {
+    printf("owlink_set_lock failed: %s\n", owlink_result_name(result));
+  }
   else
   {
-    owlink_pico_w_port(&port);
-    if (!owlink_init(&s_wifi, &port, NULL, WIFI_SSID, WIFI_PASSWORD))
+    (void)owlink_set_event_cb(&s_wifi, wifi_event, NULL);
+    /* The boot bring-up; after repeated failures the manager restarts the radio itself. */
+    cyw43_arch_enable_sta_mode();
+    /* The wake: lwIP's netif callback runs in tasks here (pico_cyw43_arch_lwip_sys_freertos).
+     * It wakes this task, which waits below. */
+    self = rtosal_freertos_wake_self();
+    if (self == NULL)
     {
-      printf("owlink_init failed\n");
+      printf("no task handle: polling only\n");
     }
-    /* The lock before any other task can see the manager (here only this one uses it, but
-     * owlink_status_lines() from another task would be safe too). OpenRTOSAL's adapter is
-     * the hook itself; owlink_set_lock() tries it once, from this running task (a NULL
-     * from rtosal_freertos_mutex_create_static() fails that try). */
-    else if (!owlink_set_lock(&s_wifi, rtosal_freertos_lock,
-                              rtosal_freertos_mutex_create_static(&s_wifi_mutex)))
+    else if ((result = owlink_pico_w_set_wake(rtosal_freertos_wake, self)) != OWLINK_OK)
     {
-      printf("owlink lock failed\n");
+      printf("no wake hook (%s): LWIP_NETIF_EXT_STATUS_CALLBACK is off; polling only\n",
+             owlink_result_name(result));
     }
-    else
-    {
-      owlink_set_event_cb(&s_wifi, wifi_event, NULL);
-      /* The boot bring-up; after repeated failures the manager restarts the radio itself. */
-      cyw43_arch_enable_sta_mode();
-      /* The wake: lwIP's netif callback runs in tasks here (pico_cyw43_arch_lwip_sys_freertos).
-       * It wakes this task, which waits below. */
-      self = rtosal_freertos_wake_self();
-      if (self == NULL)
-      {
-        printf("no task handle: polling only\n");
-      }
-      else if (!owlink_pico_w_set_wake(rtosal_freertos_wake, self))
-      {
-        printf("no wake hook: LWIP_NETIF_EXT_STATUS_CALLBACK is off; polling only\n");
-      }
-      printf("Connecting to %s ...\n", WIFI_SSID);
-      owlink_start(&s_wifi);
+    printf("Connecting to %s ...\n", WIFI_SSID);
+    (void)owlink_start(&s_wifi);
 
-      status_due_us = time_us_64() + STATUS_PERIOD_US;
-      for (;;)
+    status_due_us = time_us_64() + STATUS_PERIOD_US;
+    for (;;)
+    {
+      wait_ms = owlink_poll(&s_wifi);
+      if (time_us_64() >= status_due_us)
       {
-        wait_ms = owlink_poll(&s_wifi);
-        if (time_us_64() >= status_due_us)
-        {
-          owlink_status_lines(&s_wifi, print_line, NULL);
-          printf("\n");
-          status_due_us += STATUS_PERIOD_US;
-        }
-        if (rtosal_freertos_wait(wait_ms))
-        {
-          printf("WIFI WAKE\n"); /* woken by the port, not by the poll's time */
-          owlink_wake(&s_wifi);
-        }
+        (void)owlink_status_lines(&s_wifi, print_line, NULL);
+        printf("\n");
+        status_due_us += STATUS_PERIOD_US;
+      }
+      if (rtosal_freertos_wait(wait_ms))
+      {
+        printf("WIFI WAKE\n"); /* woken by the port, not by the poll's time */
+        (void)owlink_wake(&s_wifi);
       }
     }
   }

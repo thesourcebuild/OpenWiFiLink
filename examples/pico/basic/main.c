@@ -55,7 +55,7 @@ static void wifi_event(void *user, const owlink_event_t *event)
 
   if (event->id == OWLINK_EVENT_CONNECTED)
   {
-    owlink_get_info(&s_wifi, &info);
+    (void)owlink_get_info(&s_wifi, &info);
     printf("WiFi connected. IP: %u.%u.%u.%u\n", (unsigned int)info.ip[0],
            (unsigned int)info.ip[1], (unsigned int)info.ip[2], (unsigned int)info.ip[3]);
   }
@@ -70,7 +70,8 @@ static void print_line(void *ctx, const char *line)
 
 int main(void)
 {
-  int result = -1; /* main() returns only when the WiFi chip could not be initialised */
+  int exit_code = -1; /* main() returns only when the WiFi chip or the manager can't start */
+  owlink_result_t result;
   owlink_port_t port;
   uint32_t start;
   uint32_t status_ms;
@@ -87,35 +88,35 @@ int main(void)
   {
     printf("cyw43_arch_init failed\n");
   }
+  else if ((result = owlink_pico_w_port(&port)) != OWLINK_OK)
+  {
+    printf("owlink_pico_w_port failed: %s\n", owlink_result_name(result));
+  }
+  else if ((result = owlink_init(&s_wifi, &port, NULL, WIFI_SSID, WIFI_PASSWORD)) != OWLINK_OK)
+  {
+    printf("owlink_init failed: %s\n", owlink_result_name(result));
+  }
   else
   {
-    owlink_pico_w_port(&port);
-    if (!owlink_init(&s_wifi, &port, NULL, WIFI_SSID, WIFI_PASSWORD))
-    {
-      printf("owlink_init failed\n");
-    }
-    else
-    {
-      owlink_set_event_cb(&s_wifi, wifi_event, NULL);
-      /* The boot bring-up; after repeated failures the manager restarts the radio itself. */
-      cyw43_arch_enable_sta_mode();
-      printf("Connecting to %s ...\n", WIFI_SSID);
-      owlink_start(&s_wifi);
+    (void)owlink_set_event_cb(&s_wifi, wifi_event, NULL);
+    /* The boot bring-up; after repeated failures the manager restarts the radio itself. */
+    cyw43_arch_enable_sta_mode();
+    printf("Connecting to %s ...\n", WIFI_SSID);
+    (void)owlink_start(&s_wifi);
 
-      /* Superloop: nothing blocks (owlink_poll() limits its own rate). */
-      status_ms = now_ms();
-      while (true)
+    /* Superloop: nothing blocks (owlink_poll() limits its own rate). */
+    status_ms = now_ms();
+    while (true)
+    {
+      (void)owlink_poll(&s_wifi);
+      if ((now_ms() - status_ms) >= STATUS_PERIOD_MS)
       {
-        (void)owlink_poll(&s_wifi);
-        if ((now_ms() - status_ms) >= STATUS_PERIOD_MS)
-        {
-          status_ms = now_ms();
-          owlink_status_lines(&s_wifi, print_line, NULL);
-          printf("\n");
-        }
+        status_ms = now_ms();
+        (void)owlink_status_lines(&s_wifi, print_line, NULL);
+        printf("\n");
       }
     }
   }
 
-  return result;
+  return exit_code;
 }

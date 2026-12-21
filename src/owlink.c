@@ -54,6 +54,35 @@ static bool owlink_unlock(const owlink_t *m)
   return given;
 }
 
+/* A public call's take: OWLINK_OK when held (or when there is none), else OWLINK_ERR_LOCK
+ * (nothing held, so the call changes nothing). */
+static owlink_result_t owlink_take(const owlink_t *m)
+{
+  owlink_result_t result = OWLINK_OK;
+
+  if (!owlink_lock(m))
+  {
+    result = OWLINK_ERR_LOCK;
+  }
+
+  return result;
+}
+
+/* A public call's give, after its work under the lock ended with @p result: OWLINK_ERR_UNLOCK
+ * when the give failed (the work stands; not counted: counters are written under the lock),
+ * else @p result. */
+static owlink_result_t owlink_give(const owlink_t *m, owlink_result_t result)
+{
+  owlink_result_t given = result;
+
+  if (!owlink_unlock(m))
+  {
+    given = OWLINK_ERR_UNLOCK;
+  }
+
+  return given;
+}
+
 /* The poller's take: a failure is counted; a success stores the failures counted since
  * (counters are written under the lock). */
 static bool owlink_poller_lock(owlink_t *m)
@@ -181,7 +210,10 @@ static owlink_reason_t owlink_failed_reason(const owlink_link_status_t *link,
 {
   owlink_reason_t reason = link->reason;
 
-  if ((reason == OWLINK_REASON_NONE) || (reason >= OWLINK_REASON_COUNT))
+  /* Compared unsigned: a negative value from a port (MSVC's enums are signed) is out of
+   * range too, so it never indexes counters.failures_by_reason. */
+  if ((reason == OWLINK_REASON_NONE) ||
+      ((unsigned int)reason >= (unsigned int)OWLINK_REASON_COUNT))
   {
     reason = joining ? OWLINK_REASON_CONNECT_FAILED : OWLINK_REASON_LINK_LOST;
   }
@@ -888,50 +920,136 @@ static size_t owlink_text_len(const char *text, size_t limit)
   return n;
 }
 
-/* An SSID of 1 to OWLINK_SSID_MAX_LEN bytes, and no password or one of at most
- * OWLINK_PASSWORD_MAX_LEN bytes. A driver copies them into fixed fields: the cyw43 driver
- * copies the SSID into a 36-byte buffer without checking its length. */
-static bool owlink_credentials_are_valid(const char *ssid, const char *password)
+/* An SSID of 1 to OWLINK_SSID_MAX_LEN bytes (else OWLINK_ERR_SSID), and no password or one of
+ * at most OWLINK_PASSWORD_MAX_LEN bytes (else OWLINK_ERR_PASSWORD). A driver copies them into
+ * fixed fields: the cyw43 driver copies the SSID into a 36-byte buffer without checking its
+ * length. */
+static owlink_result_t owlink_check_credentials(const char *ssid, const char *password)
 {
-  bool valid = false;
+  owlink_result_t result = OWLINK_OK;
 
-  if (ssid != NULL)
+  if ((ssid == NULL) || (ssid[0] == '\0') ||
+      (owlink_text_len(ssid, OWLINK_SSID_MAX_LEN) > OWLINK_SSID_MAX_LEN))
   {
-    valid = (ssid[0] != '\0') &&
-            (owlink_text_len(ssid, OWLINK_SSID_MAX_LEN) <= OWLINK_SSID_MAX_LEN);
-    if (valid && (password != NULL))
+    result = OWLINK_ERR_SSID;
+  }
+  else if ((password != NULL) &&
+           (owlink_text_len(password, OWLINK_PASSWORD_MAX_LEN) > OWLINK_PASSWORD_MAX_LEN))
+  {
+    result = OWLINK_ERR_PASSWORD;
+  }
+  else
+  {
+    /* Valid credentials. */
+  }
+
+  return result;
+}
+
+/* A port (else OWLINK_ERR_NULL) with every function (else OWLINK_ERR_PORT). */
+static owlink_result_t owlink_check_port(const owlink_port_t *port)
+{
+  owlink_result_t result = OWLINK_OK;
+
+  if (port == NULL)
+  {
+    result = OWLINK_ERR_NULL;
+  }
+  else if ((port->join == NULL) || (port->leave == NULL) || (port->link_status == NULL) ||
+           (port->radio_restart == NULL) || (port->now_ms == NULL) || (port->rand32 == NULL) ||
+           (port->info == NULL))
+  {
+    result = OWLINK_ERR_PORT;
+  }
+  else
+  {
+    /* A complete port. */
+  }
+
+  return result;
+}
+
+/* No zero period, timeout or backoff base, a base at most the maximum and a jitter of at most
+ * 100 % (else OWLINK_ERR_CONFIG). */
+static owlink_result_t owlink_check_config(const owlink_config_t *cfg)
+{
+  owlink_result_t result = OWLINK_ERR_CONFIG;
+
+  if ((cfg->poll_period_ms != 0U) && (cfg->start_timeout_ms != 0U) &&
+      (cfg->join_timeout_ms != 0U) && (cfg->recovery_timeout_ms != 0U) &&
+      (cfg->backoff_base_ms != 0U) && (cfg->backoff_base_ms <= cfg->backoff_max_ms) &&
+      (cfg->jitter_pct <= 100U))
+  {
+    result = OWLINK_OK;
+  }
+
+  return result;
+}
+
+/* A list (else OWLINK_ERR_NULL) of 1 to OWLINK_NETWORKS_MAX networks (else
+ * OWLINK_ERR_NETWORKS), each with credentials owlink_init() accepts (else the first bad
+ * entry's code). The count is checked before it is narrowed to the manager's uint8_t. */
+static owlink_result_t owlink_check_networks(const owlink_network_t *networks, size_t count)
+{
+  owlink_result_t result = OWLINK_OK;
+
+  if (networks == NULL)
+  {
+    result = OWLINK_ERR_NULL;
+  }
+  else if ((count == 0U) || (count > OWLINK_NETWORKS_MAX))
+  {
+    result = OWLINK_ERR_NETWORKS;
+  }
+  else
+  {
+    size_t i = 0U;
+
+    while ((result == OWLINK_OK) && (i < count))
     {
-      valid = (owlink_text_len(password, OWLINK_PASSWORD_MAX_LEN) <= OWLINK_PASSWORD_MAX_LEN);
+      result = owlink_check_credentials(networks[i].ssid, networks[i].password);
+      i++;
     }
   }
 
-  return valid;
+  return result;
 }
 
-static bool owlink_port_is_valid(const owlink_port_t *port)
+/* A manager (else OWLINK_ERR_NULL) that owlink_init() prepared (else OWLINK_ERR_NOT_INIT). */
+static owlink_result_t owlink_check_manager(const owlink_t *m)
 {
-  return (port->join != NULL) && (port->leave != NULL) && (port->link_status != NULL) &&
-         (port->radio_restart != NULL) && (port->now_ms != NULL) && (port->rand32 != NULL) &&
-         (port->info != NULL);
-}
+  owlink_result_t result = OWLINK_OK;
 
-static bool owlink_config_is_valid(const owlink_config_t *cfg)
-{
-  return (cfg->poll_period_ms != 0U) && (cfg->start_timeout_ms != 0U) &&
-         (cfg->join_timeout_ms != 0U) && (cfg->recovery_timeout_ms != 0U) &&
-         (cfg->backoff_base_ms != 0U) && (cfg->backoff_base_ms <= cfg->backoff_max_ms) &&
-         (cfg->jitter_pct <= 100U);
+  if (m == NULL)
+  {
+    result = OWLINK_ERR_NULL;
+  }
+  else if (!m->initialised)
+  {
+    result = OWLINK_ERR_NOT_INIT;
+  }
+  else
+  {
+    /* Ready. */
+  }
+
+  return result;
 }
 
 /*---------------------------------------------------------------------------------------
  * API
  *-------------------------------------------------------------------------------------*/
 
-void owlink_config_defaults(owlink_config_t *cfg)
+/* The number of owlink_result_t codes, OWLINK_OK to OWLINK_ERR_PLATFORM. */
+#define OWLINK_RESULT_COUNT 14U
+
+owlink_result_t owlink_config_defaults(owlink_config_t *cfg)
 {
+  owlink_result_t result = OWLINK_ERR_NULL;
+
   if (cfg != NULL)
   {
-    cfg->poll_period_ms = 50U;
+    cfg->poll_period_ms = OWLINK_DEFAULT_POLL_PERIOD_MS;
     cfg->start_timeout_ms = 5000U;
     cfg->join_timeout_ms = 20000U;
     cfg->recovery_timeout_ms = 20000U;
@@ -940,235 +1058,246 @@ void owlink_config_defaults(owlink_config_t *cfg)
     cfg->jitter_pct = 50U;
     cfg->restart_after_failures = 5U;
     cfg->leave_timeout_ms = 300U;
-  }
-}
-
-/* A list of 1 to OWLINK_NETWORKS_MAX networks, each with credentials owlink_init() accepts.
- * The count is checked before it is narrowed to the manager's uint8_t. */
-static bool owlink_networks_are_valid(const owlink_network_t *networks, size_t count)
-{
-  bool valid = (networks != NULL) && (count > 0U) && (count <= OWLINK_NETWORKS_MAX);
-  size_t i = 0U;
-
-  while (valid && (i < count))
-  {
-    valid = owlink_credentials_are_valid(networks[i].ssid, networks[i].password);
-    i++;
+    result = OWLINK_OK;
   }
 
-  return valid;
+  return result;
 }
 
-/* The common part of owlink_init() and owlink_init_networks(): @p single is owlink_init()'s
- * network (NULL with a list), @p networks the list (NULL with a single network). */
-static bool owlink_init_manager(owlink_t *m, const owlink_port_t *port, const owlink_config_t *cfg,
-                     const owlink_network_t *single, const owlink_network_t *networks,
-                     uint8_t count)
+/* The common part of owlink_init() and owlink_init_networks(). It checks, in order: the
+ * manager, the port, the configuration (@p cfg NULL: the defaults), then owlink_init()'s
+ * network @p single, or (@p single NULL) the list @p networks of @p count. *m is written only
+ * when every check passed. */
+static owlink_result_t owlink_init_manager(owlink_t *m, const owlink_port_t *port,
+                                           const owlink_config_t *cfg,
+                                           const owlink_network_t *single,
+                                           const owlink_network_t *networks, size_t count)
 {
-  bool ok = false;
+  owlink_result_t result = OWLINK_ERR_NULL;
   owlink_config_t config;
 
-  if ((m != NULL) && (port != NULL) && owlink_port_is_valid(port))
+  (void)owlink_config_defaults(&config);
+  if (m != NULL)
   {
-    if (cfg != NULL)
+    result = owlink_check_port(port);
+  }
+  if ((result == OWLINK_OK) && (cfg != NULL))
+  {
+    config = *cfg;
+    result = owlink_check_config(&config);
+  }
+  if (result == OWLINK_OK)
+  {
+    if (single != NULL)
     {
-      config = *cfg;
+      result = owlink_check_credentials(single->ssid, single->password);
     }
     else
     {
-      owlink_config_defaults(&config);
-    }
-
-    if (owlink_config_is_valid(&config))
-    {
-      (void)memset(m, 0, sizeof(*m));
-      m->port = *port;
-      m->cfg = config;
-      if (single != NULL)
-      {
-        m->single = *single;
-      }
-      m->networks = networks;
-      m->network_count = count;
-      m->state = OWLINK_STATE_IDLE;
-      m->tick_ms = owlink_now(m); /* the clock starts at 0, in IDLE */
-      m->initialised = true;
-      ok = true;
+      result = owlink_check_networks(networks, count);
     }
   }
 
-  return ok;
+  if (result == OWLINK_OK)
+  {
+    (void)memset(m, 0, sizeof(*m));
+    m->port = *port;
+    m->cfg = config;
+    if (single != NULL)
+    {
+      m->single = *single;
+    }
+    m->networks = networks;
+    m->network_count = (uint8_t)count;
+    m->state = OWLINK_STATE_IDLE;
+    m->tick_ms = owlink_now(m); /* the clock starts at 0, in IDLE */
+    m->initialised = true;
+  }
+
+  return result;
 }
 
-bool owlink_init(owlink_t *m, const owlink_port_t *port,
-                 const owlink_config_t *cfg, const char *ssid,
-                 const char *password)
+owlink_result_t owlink_init(owlink_t *m, const owlink_port_t *port,
+                            const owlink_config_t *cfg, const char *ssid,
+                            const char *password)
 {
-  bool ok = false;
   owlink_network_t single;
 
-  if (owlink_credentials_are_valid(ssid, password))
-  {
-    single.ssid = ssid;
-    single.password = password;
-    ok = owlink_init_manager(m, port, cfg, &single, NULL, 1U);
-  }
-
-  return ok;
+  single.ssid = ssid;
+  single.password = password;
+  return owlink_init_manager(m, port, cfg, &single, NULL, 1U);
 }
 
-bool owlink_init_networks(owlink_t *m, const owlink_port_t *port,
-                          const owlink_config_t *cfg, const owlink_network_t *networks,
-                          size_t count)
+owlink_result_t owlink_init_networks(owlink_t *m, const owlink_port_t *port,
+                                     const owlink_config_t *cfg, const owlink_network_t *networks,
+                                     size_t count)
 {
-  bool ok = false;
-
-  if (owlink_networks_are_valid(networks, count))
-  {
-    ok = owlink_init_manager(m, port, cfg, NULL, networks, (uint8_t)count);
-  }
-
-  return ok;
+  return owlink_init_manager(m, port, cfg, NULL, networks, count);
 }
 
 /* Record a change of networks: @p single (owlink_set_network()) or the list @p networks of
  * @p count (owlink_set_networks()), both validated. The last request wins. */
-static bool owlink_request_networks(owlink_t *m, const owlink_network_t *single,
-                                 const owlink_network_t *networks, uint8_t count)
+static owlink_result_t owlink_request_networks(owlink_t *m, const owlink_network_t *single,
+                                               const owlink_network_t *networks, uint8_t count)
 {
-  bool recorded = false;
+  owlink_result_t result = owlink_take(m);
 
-  if ((m != NULL) && m->initialised)
+  if (result == OWLINK_OK)
   {
-    if (owlink_lock(m))
+    if (single != NULL)
     {
-      if (single != NULL)
-      {
-        m->pending_single = *single;
-      }
-      m->pending_networks = networks;
-      m->pending_count = count;
-      m->change_pending = true;
-      (void)owlink_unlock(m); /* a failed give: the request stands */
-      recorded = true;
+      m->pending_single = *single;
     }
+    m->pending_networks = networks;
+    m->pending_count = count;
+    m->change_pending = true;
+    result = owlink_give(m, result); /* OWLINK_ERR_UNLOCK: the request stands */
   }
 
-  return recorded;
+  return result;
 }
 
-bool owlink_set_network(owlink_t *m, const char *ssid, const char *password)
+owlink_result_t owlink_set_network(owlink_t *m, const char *ssid, const char *password)
 {
-  bool recorded = false;
+  owlink_result_t result = owlink_check_manager(m);
   owlink_network_t single;
 
-  if (owlink_credentials_are_valid(ssid, password))
+  if (result == OWLINK_OK)
+  {
+    result = owlink_check_credentials(ssid, password);
+  }
+  if (result == OWLINK_OK)
   {
     single.ssid = ssid;
     single.password = password;
-    recorded = owlink_request_networks(m, &single, NULL, 1U);
+    result = owlink_request_networks(m, &single, NULL, 1U);
   }
 
-  return recorded;
+  return result;
 }
 
-bool owlink_set_networks(owlink_t *m, const owlink_network_t *networks, size_t count)
+owlink_result_t owlink_set_networks(owlink_t *m, const owlink_network_t *networks, size_t count)
 {
-  bool recorded = false;
+  owlink_result_t result = owlink_check_manager(m);
 
-  if (owlink_networks_are_valid(networks, count))
+  if (result == OWLINK_OK)
   {
-    recorded = owlink_request_networks(m, NULL, networks, (uint8_t)count);
+    result = owlink_check_networks(networks, count);
   }
-
-  return recorded;
-}
-
-void owlink_set_event_cb(owlink_t *m, owlink_event_cb_t cb, void *user)
-{
-  if ((m != NULL) && m->initialised)
+  if (result == OWLINK_OK)
   {
-    if (owlink_lock(m))
-    {
-      m->event_cb = cb;
-      m->event_user = user;
-      (void)owlink_unlock(m);
-    }
+    result = owlink_request_networks(m, NULL, networks, (uint8_t)count);
   }
+
+  return result;
 }
 
-bool owlink_set_lock(owlink_t *m, owlink_lock_fn_t fn, void *arg)
+owlink_result_t owlink_set_event_cb(owlink_t *m, owlink_event_cb_t cb, void *user)
 {
-  bool ok = false;
+  owlink_result_t result = owlink_check_manager(m);
+
+  if (result == OWLINK_OK)
+  {
+    result = owlink_take(m);
+  }
+  if (result == OWLINK_OK)
+  {
+    m->event_cb = cb;
+    m->event_user = user;
+    result = owlink_give(m, result); /* OWLINK_ERR_UNLOCK: the callback is set */
+  }
+
+  return result;
+}
+
+owlink_result_t owlink_set_lock(owlink_t *m, owlink_lock_fn_t fn, void *arg)
+{
+  owlink_result_t result = owlink_check_manager(m);
 
   /* A setup call, before other tasks use the manager: it takes no lock of its own. The new
    * hook is tried once (a take, then a give): one that fails here would leave a manager that
-   * silently does nothing, so it isn't kept, and the old setting stays. */
-  if ((m != NULL) && m->initialised)
+   * silently does nothing, so it isn't kept, and the old setting stays (OWLINK_ERR_LOCK for
+   * either failure; after a failed give the hook's own lock may still be held). */
+  if (result != OWLINK_OK)
   {
-    if (fn == NULL)
-    {
-      m->lock_fn = NULL;
-      m->lock_arg = NULL;
-      ok = true;
-    }
-    else if (fn(arg, true))
-    {
-      if (fn(arg, false))
-      {
-        m->lock_fn = fn;
-        m->lock_arg = arg;
-        ok = true;
-      }
-    }
-    else
-    {
-      /* the trial take failed: not kept */
-    }
+    /* NULL or not initialised: nothing changes. */
+  }
+  else if (fn == NULL)
+  {
+    m->lock_fn = NULL;
+    m->lock_arg = NULL;
+  }
+  else if (!fn(arg, true))
+  {
+    result = OWLINK_ERR_LOCK; /* the trial take failed: not kept */
+  }
+  else if (!fn(arg, false))
+  {
+    result = OWLINK_ERR_LOCK; /* the trial give failed: not kept */
+  }
+  else
+  {
+    m->lock_fn = fn;
+    m->lock_arg = arg;
   }
 
-  return ok;
+  return result;
 }
 
-void owlink_start(owlink_t *m)
+owlink_result_t owlink_start(owlink_t *m)
 {
-  if ((m != NULL) && m->initialised)
+  owlink_result_t result = owlink_check_manager(m);
+
+  if (result == OWLINK_OK)
   {
-    if (owlink_lock(m))
-    {
-      m->run_requested = true;
-      (void)owlink_unlock(m);
-    }
+    result = owlink_take(m);
   }
+  if (result == OWLINK_OK)
+  {
+    m->run_requested = true;
+    result = owlink_give(m, result); /* OWLINK_ERR_UNLOCK: the request stands */
+  }
+
+  return result;
 }
 
-void owlink_stop(owlink_t *m)
+owlink_result_t owlink_stop(owlink_t *m)
 {
-  if ((m != NULL) && m->initialised)
+  owlink_result_t result = owlink_check_manager(m);
+
+  if (result == OWLINK_OK)
   {
-    if (owlink_lock(m))
-    {
-      m->run_requested = false;
-      (void)owlink_unlock(m);
-    }
+    result = owlink_take(m);
   }
+  if (result == OWLINK_OK)
+  {
+    m->run_requested = false;
+    result = owlink_give(m, result); /* OWLINK_ERR_UNLOCK: the request stands */
+  }
+
+  return result;
 }
 
-void owlink_wake(owlink_t *m)
+owlink_result_t owlink_wake(owlink_t *m)
 {
-  if ((m != NULL) && m->initialised)
+  owlink_result_t result = owlink_check_manager(m);
+
+  if (result == OWLINK_OK)
   {
-    if (owlink_lock(m))
-    {
-      m->wake_requested = true;
-      (void)owlink_unlock(m);
-    }
+    result = owlink_take(m);
   }
+  if (result == OWLINK_OK)
+  {
+    m->wake_requested = true;
+    result = owlink_give(m, result); /* OWLINK_ERR_UNLOCK: the request stands */
+  }
+
+  return result;
 }
 
 uint32_t owlink_poll(owlink_t *m)
 {
-  uint32_t wait = 0U;
+  uint32_t wait = OWLINK_DEFAULT_POLL_PERIOD_MS; /* a NULL or uninitialised manager */
   uint32_t tick;
   uint32_t elapsed;
 
@@ -1217,8 +1346,9 @@ uint32_t owlink_poll(owlink_t *m)
   return wait;
 }
 
-void owlink_get_status(const owlink_t *m, owlink_status_t *out)
+owlink_result_t owlink_get_status(const owlink_t *m, owlink_status_t *out)
 {
+  owlink_result_t result = OWLINK_ERR_NULL;
   uint32_t tick_ms;
   uint64_t clock_ms;
   uint64_t state_ms;
@@ -1229,58 +1359,67 @@ void owlink_get_status(const owlink_t *m, owlink_status_t *out)
 
   if (out != NULL)
   {
+    /* Zeroed first: a call that fails before the lock leaves it so (network_count 0). */
     (void)memset(out, 0, sizeof(*out));
-    /* Without the lock *out stays zeroed: network_count 0 says it wasn't read. */
-    if ((m != NULL) && m->initialised)
+    result = owlink_check_manager(m);
+    if (result == OWLINK_OK)
     {
-      if (owlink_lock(m))
+      result = owlink_take(m);
+    }
+    if (result == OWLINK_OK)
+    {
+      out->state = m->state;
+      out->has_failure = m->has_failure;
+      out->last_reason = m->last_reason;
+      out->last_raw = m->last_raw;
+      out->counters = m->counters;
+      owlink_copy_ssid(out->ssid, owlink_network(m, m->network_index)->ssid);
+      out->network = m->network_index;
+      out->network_count = m->network_count;
+      if (m->has_failure_network)
       {
-        out->state = m->state;
-        out->has_failure = m->has_failure;
-        out->last_reason = m->last_reason;
-        out->last_raw = m->last_raw;
-        out->counters = m->counters;
-        owlink_copy_ssid(out->ssid, owlink_network(m, m->network_index)->ssid);
-        out->network = m->network_index;
-        out->network_count = m->network_count;
-        if (m->has_failure_network)
-        {
-          owlink_copy_ssid(out->failure_ssid, owlink_network(m, m->failure_network)->ssid);
-        }
-        out->network_change_pending = m->change_pending;
-        out->connection = (m->state == OWLINK_STATE_CONNECTED) ? m->connection : 0U;
-        tick_ms = m->tick_ms;
-        clock_ms = m->clock_ms;
-        state_ms = m->state_ms;
-        failure_ms = m->failure_ms;
-        backoff_ms = m->backoff_ms;
-        (void)owlink_unlock(m);
+        owlink_copy_ssid(out->failure_ssid, owlink_network(m, m->failure_network)->ssid);
+      }
+      out->network_change_pending = m->change_pending;
+      out->connection = (m->state == OWLINK_STATE_CONNECTED) ? m->connection : 0U;
+      tick_ms = m->tick_ms;
+      clock_ms = m->clock_ms;
+      state_ms = m->state_ms;
+      failure_ms = m->failure_ms;
+      backoff_ms = m->backoff_ms;
+      result = owlink_give(m, result); /* OWLINK_ERR_UNLOCK: the copy is made, filled below */
 
-        /* The clock now, from the copy: now_ms() is read after it, so the clock is never
-         * earlier than the stamps it is compared with. */
-        now = clock_ms + (uint64_t)owlink_since(owlink_now(m), tick_ms);
-        elapsed = now - state_ms;
-        out->time_in_state_ms = elapsed;
-        out->failure_age_ms = out->has_failure ? (now - failure_ms) : 0U;
-        if (out->state == OWLINK_STATE_BACKOFF)
-        {
-          out->next_retry_ms = (elapsed >= backoff_ms) ? 0U : (uint32_t)(backoff_ms - elapsed);
-        }
+      /* The clock now, from the copy: now_ms() is read after it, so the clock is never
+       * earlier than the stamps it is compared with. */
+      now = clock_ms + (uint64_t)owlink_since(owlink_now(m), tick_ms);
+      elapsed = now - state_ms;
+      out->time_in_state_ms = elapsed;
+      out->failure_age_ms = out->has_failure ? (now - failure_ms) : 0U;
+      if (out->state == OWLINK_STATE_BACKOFF)
+      {
+        out->next_retry_ms = (elapsed >= backoff_ms) ? 0U : (uint32_t)(backoff_ms - elapsed);
       }
     }
   }
+
+  return result;
 }
 
-void owlink_get_info(const owlink_t *m, owlink_info_t *out)
+owlink_result_t owlink_get_info(const owlink_t *m, owlink_info_t *out)
 {
+  owlink_result_t result = OWLINK_ERR_NULL;
+
   if (out != NULL)
   {
     (void)memset(out, 0, sizeof(*out));
-    if ((m != NULL) && m->initialised)
+    result = owlink_check_manager(m);
+    if (result == OWLINK_OK)
     {
       m->port.info(m->port.ctx, out);
     }
   }
+
+  return result;
 }
 
 bool owlink_is_connected(const owlink_t *m)
@@ -1299,36 +1438,62 @@ bool owlink_is_connected(const owlink_t *m)
   return connected;
 }
 
-/* Record a traffic report about @p connection, only while CONNECTED with it current. */
-static bool owlink_report_traffic(owlink_t *m, uint32_t connection, uint8_t kind)
+/* Record a traffic report about @p connection, only while CONNECTED (else
+ * OWLINK_ERR_NOT_CONNECTED) with it current (else OWLINK_ERR_STALE). */
+static owlink_result_t owlink_report_traffic(owlink_t *m, uint32_t connection, uint8_t kind)
 {
-  bool recorded = false;
+  owlink_result_t result = owlink_check_manager(m);
 
-  if ((m != NULL) && m->initialised)
+  if (result == OWLINK_OK)
   {
-    if (owlink_lock(m))
+    result = owlink_take(m);
+  }
+  if (result == OWLINK_OK)
+  {
+    if (m->state != OWLINK_STATE_CONNECTED)
     {
-      if ((m->state == OWLINK_STATE_CONNECTED) && (connection == m->connection))
-      {
-        m->traffic_report = kind;
-        m->traffic_report_on = connection;
-        recorded = true;
-      }
-      (void)owlink_unlock(m);
+      result = OWLINK_ERR_NOT_CONNECTED;
     }
+    else if (connection != m->connection)
+    {
+      result = OWLINK_ERR_STALE;
+    }
+    else
+    {
+      m->traffic_report = kind;
+      m->traffic_report_on = connection;
+    }
+    result = owlink_give(m, result); /* OWLINK_ERR_UNLOCK: a report made stands */
   }
 
-  return recorded;
+  return result;
 }
 
-bool owlink_report_no_traffic(owlink_t *m, uint32_t connection)
+owlink_result_t owlink_report_no_traffic(owlink_t *m, uint32_t connection)
 {
   return owlink_report_traffic(m, connection, OWLINK_TRAFFIC_NO_TRAFFIC);
 }
 
-bool owlink_report_traffic_ok(owlink_t *m, uint32_t connection)
+owlink_result_t owlink_report_traffic_ok(owlink_t *m, uint32_t connection)
 {
   return owlink_report_traffic(m, connection, OWLINK_TRAFFIC_OK);
+}
+
+const char *owlink_result_name(owlink_result_t result)
+{
+  static const char *const names[OWLINK_RESULT_COUNT] = {
+      "OK",          "ERR_NULL",  "ERR_NOT_INIT", "ERR_SSID",          "ERR_PASSWORD",
+      "ERR_NETWORKS", "ERR_CONFIG", "ERR_PORT",    "ERR_LOCK",          "ERR_UNLOCK",
+      "ERR_NOT_CONNECTED", "ERR_STALE", "ERR_UNSUPPORTED", "ERR_PLATFORM"};
+  const char *name = "?";
+
+  /* Compared unsigned: a negative value (MSVC's enums are signed) is out of range too. */
+  if ((unsigned int)result < OWLINK_RESULT_COUNT)
+  {
+    name = names[(unsigned int)result];
+  }
+
+  return name;
 }
 
 const char *owlink_state_name(owlink_state_t state)
@@ -1337,9 +1502,9 @@ const char *owlink_state_name(owlink_state_t state)
       "IDLE", "STARTING", "JOINING", "CONNECTED", "RECOVERING", "BACKOFF"};
   const char *name = "?";
 
-  if (state < OWLINK_STATE_COUNT)
+  if ((unsigned int)state < (unsigned int)OWLINK_STATE_COUNT) /* a negative value too */
   {
-    name = names[state];
+    name = names[(unsigned int)state];
   }
 
   return name;
@@ -1353,9 +1518,9 @@ const char *owlink_reason_name(owlink_reason_t reason)
       "IP_LOST",      "RECOVERY_TIMEOUT", "DRIVER_ERROR", "NO_TRAFFIC"};
   const char *name = "?";
 
-  if (reason < OWLINK_REASON_COUNT)
+  if ((unsigned int)reason < (unsigned int)OWLINK_REASON_COUNT) /* a negative value too */
   {
-    name = names[reason];
+    name = names[(unsigned int)reason];
   }
 
   return name;
@@ -1369,9 +1534,9 @@ const char *owlink_event_name(owlink_event_id_t id)
       "NETWORK_CHANGED"};
   const char *name = "?";
 
-  if (id < OWLINK_EVENT_COUNT)
+  if ((unsigned int)id < (unsigned int)OWLINK_EVENT_COUNT) /* a negative value too */
   {
-    name = names[id];
+    name = names[(unsigned int)id];
   }
 
   return name;

@@ -68,7 +68,7 @@ static void wifi_event(void *user, const owlink_event_t *event)
 
   if (event->id == OWLINK_EVENT_CONNECTED)
   {
-    owlink_get_info(&s_wifi, &info);
+    (void)owlink_get_info(&s_wifi, &info);
     printf("WiFi connected. IP: %u.%u.%u.%u\n", (unsigned int)info.ip[0],
            (unsigned int)info.ip[1], (unsigned int)info.ip[2], (unsigned int)info.ip[3]);
   }
@@ -105,13 +105,13 @@ static void wifi_task(void *arg)
     wait_ms = owlink_poll(&s_wifi);
     if (esp_timer_get_time() >= status_due_us)
     {
-      owlink_status_lines(&s_wifi, print_line, NULL);
+      (void)owlink_status_lines(&s_wifi, print_line, NULL);
       printf("\n");
       status_due_us += (int64_t)STATUS_PERIOD_MS * 1000;
     }
     if (rtosal_freertos_wait(wait_ms))
     {
-      owlink_wake(&s_wifi);
+      (void)owlink_wake(&s_wifi);
     }
   }
 }
@@ -119,6 +119,7 @@ static void wifi_task(void *arg)
 void app_main(void)
 {
   owlink_port_t port;
+  owlink_result_t result;
   bool wifi_running = false;
 
   esp_err_t ret = nvs_flash_init();
@@ -139,32 +140,33 @@ void app_main(void)
   ESP_ERROR_CHECK(esp_wifi_init(&cfg));
 
   /* Right after esp_wifi_init(): the WiFi configuration (the mode included) stays in RAM.
-   * It fails if the netif wasn't created. */
-  if (!owlink_esp_idf_port(&port))
+   * OWLINK_ERR_NOT_INIT if the netif wasn't created or esp_wifi_init() wasn't called. */
+  if ((result = owlink_esp_idf_port(&port)) != OWLINK_OK)
   {
-    printf("WiFi port init failed\n");
+    printf("owlink_esp_idf_port failed: %s\n", owlink_result_name(result));
   }
-  else if (!owlink_init(&s_wifi, &port, NULL, WIFI_SSID, WIFI_PASSWORD))
+  else if ((result = owlink_init(&s_wifi, &port, NULL, WIFI_SSID, WIFI_PASSWORD)) != OWLINK_OK)
   {
-    printf("owlink_init failed\n");
+    printf("owlink_init failed: %s\n", owlink_result_name(result));
   }
   /* The lock before the manager's task starts: app_main sets it up, that task polls, and
    * owlink_status_lines() would be safe from any other task too. OpenRTOSAL's adapter is the
    * hook itself; owlink_set_lock() tries it once (app_main runs in a task), and a NULL from
-   * rtosal_freertos_mutex_create_static() fails that try. */
-  else if (!owlink_set_lock(&s_wifi, rtosal_freertos_lock,
-                            rtosal_freertos_mutex_create_static(&s_wifi_mutex)))
+   * rtosal_freertos_mutex_create_static() fails that try: OWLINK_ERR_LOCK. */
+  else if ((result = owlink_set_lock(&s_wifi, rtosal_freertos_lock,
+                                     rtosal_freertos_mutex_create_static(&s_wifi_mutex))) !=
+           OWLINK_OK)
   {
-    printf("owlink lock failed\n");
+    printf("owlink_set_lock failed: %s\n", owlink_result_name(result));
   }
   else
   {
-    owlink_set_event_cb(&s_wifi, wifi_event, NULL);
+    (void)owlink_set_event_cb(&s_wifi, wifi_event, NULL);
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     /* The boot bring-up; after repeated failures the manager restarts the radio itself. */
     ESP_ERROR_CHECK(esp_wifi_start());
     printf("Connecting to %s ...\n", WIFI_SSID);
-    owlink_start(&s_wifi);
+    (void)owlink_start(&s_wifi);
     wifi_running = (xTaskCreate(wifi_task, "owlink", WIFI_TASK_STACK_BYTES, NULL,
                                 WIFI_TASK_PRIORITY, NULL) == pdPASS);
     if (!wifi_running)

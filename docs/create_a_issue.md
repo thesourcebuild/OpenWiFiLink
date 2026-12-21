@@ -13,10 +13,10 @@ OpenWiFiLink.
 ## Before You Open an Issue
 
 - Search existing issues first, open and closed.
-- Check the latest [README.md](../README.md), above all the notes for your port under
-  **Ports**: some behaviour is a known platform limit (for example, a UNO R4 WiFi can't
-  tell a wrong password from a missing access point, and a Pico W radio that doesn't power
-  up needs a reset).
+- Check the latest [README.md](../README.md), and above all the notes for your port in
+  [docs/ports.md](ports.md): some behaviour is a known platform limit (for example, a UNO R4
+  WiFi can't tell a wrong password from a missing access point, and a Pico W radio that
+  doesn't power up needs a reset).
 - Check [SCENARIOS.md](../SCENARIOS.md): if the manager does something a scenario row says
   it shouldn't, name the row's ID.
 - Reproduce the problem with the matching example, or the smallest sketch or program you

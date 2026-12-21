@@ -1,0 +1,297 @@
+# Changelog
+
+OpenWiFiLink's versions, newest first. From 0.6.0 on, each version has an **Upgrading** list:
+what can break, and how to fix it. Back to the [README](README.md).
+
+## 0.6.0
+
+Every public function that can fail returns `owlink_result_t`: `OWLINK_OK` (0), or the one
+`OWLINK_ERR_*` code that names the cause. A call whose lock take fails, which returned
+nothing before, now says so. The headers keep short comments; their long text moved to
+[docs/api.md](docs/api.md) and [docs/ports.md](docs/ports.md). The submodule
+`lib/OpenRTOSAL` moves to OpenRTOSAL 0.4.0.
+
+### New
+
+- **`owlink_result_t`**, in `src/owlink_result.h` (which `owlink.h` includes). The numbers are
+  fixed; a new code is added at the end.
+
+  | Code | Value | Cause |
+  |---|---|---|
+  | `OWLINK_OK` | 0 | done |
+  | `OWLINK_ERR_NULL` | 1 | a required pointer is NULL |
+  | `OWLINK_ERR_NOT_INIT` | 2 | the manager, or the port's setup step before this one, not done |
+  | `OWLINK_ERR_SSID` | 3 | an SSID NULL, empty or over `OWLINK_SSID_MAX_LEN` bytes |
+  | `OWLINK_ERR_PASSWORD` | 4 | a password over `OWLINK_PASSWORD_MAX_LEN` bytes |
+  | `OWLINK_ERR_NETWORKS` | 5 | a list count of 0 or over `OWLINK_NETWORKS_MAX` |
+  | `OWLINK_ERR_CONFIG` | 6 | an invalid configuration value |
+  | `OWLINK_ERR_PORT` | 7 | the port lacks a required function |
+  | `OWLINK_ERR_LOCK` | 8 | a failed take, or `owlink_set_lock()`'s trial: nothing changed |
+  | `OWLINK_ERR_UNLOCK` | 9 | the lock wasn't given back; the call itself ran |
+  | `OWLINK_ERR_NOT_CONNECTED` | 10 | a traffic report outside `CONNECTED` |
+  | `OWLINK_ERR_STALE` | 11 | a traffic report about a connection that isn't current |
+  | `OWLINK_ERR_UNSUPPORTED` | 12 | not in this build (the Pico W wake without lwIP's netif callback) |
+  | `OWLINK_ERR_PLATFORM` | 13 | the SDK refused a step of the port's setup |
+
+- **`owlink_result_name()`**: the code's name without `OWLINK_` (`"OK"`, `"ERR_LOCK"`, ...),
+  `"?"` for a value out of range; for logs. The examples print it when a setup step fails.
+- **`OWLINK_DEFAULT_POLL_PERIOD_MS`** (50): the default poll period, which
+  `owlink_config_defaults()` fills in and `owlink_poll()` returns for a manager it can't run.
+- **`docs/api.md`**: each public function with its results, in the order it checks them,
+  where it may be called, and the rules the headers carried (network changes and storage
+  lifetime, the traffic reports' numbering, the lock's failures, the configuration, the
+  status, the events).
+- **`docs/ports.md`**: each port's setup, contexts and limits (the README's port sections, and
+  the port headers' long comments), the port rules (`owlink_map.h`), and writing a port.
+- **`owlink_status_lines()`** prints `Status      : not initialised` for an uninitialised
+  manager.
+- **Tests:** scenario S33, the result codes: every public function with each of its failures,
+  in its order of checks.
+
+### Upgrading
+
+- **Every changed signature.** Each one returned `bool` or `void` in 0.5.2:
+
+  | Function | 0.5.2 | 0.6.0 |
+  |---|---|---|
+  | `owlink_config_defaults(cfg)` | `void` | `owlink_result_t` |
+  | `owlink_init(m, port, cfg, ssid, password)` | `bool` | `owlink_result_t` |
+  | `owlink_init_networks(m, port, cfg, networks, count)` | `bool` | `owlink_result_t` |
+  | `owlink_set_network(m, ssid, password)` | `bool` | `owlink_result_t` |
+  | `owlink_set_networks(m, networks, count)` | `bool` | `owlink_result_t` |
+  | `owlink_set_event_cb(m, cb, user)` | `void` | `owlink_result_t` |
+  | `owlink_set_lock(m, fn, arg)` | `bool` | `owlink_result_t` |
+  | `owlink_start(m)`, `owlink_stop(m)` | `void` | `owlink_result_t` |
+  | `owlink_wake(m)` | `void` | `owlink_result_t` |
+  | `owlink_get_status(m, out)` | `void` | `owlink_result_t` |
+  | `owlink_get_info(m, out)` | `void` | `owlink_result_t` |
+  | `owlink_report_no_traffic(m, connection)`, `owlink_report_traffic_ok(m, connection)` | `bool` | `owlink_result_t` |
+  | `owlink_status_lines(m, emit, ctx)` (`owlink_status.h`) | `void` | `owlink_result_t` |
+  | `owlink_pico_w_port(port)` | `void` | `owlink_result_t` |
+  | `owlink_pico_w_set_wake(fn, arg)` | `bool` | `owlink_result_t` |
+  | `owlink_esp_idf_port(port)` | `bool` | `owlink_result_t` |
+  | `owlink_arduino_port(port)` (each core) | `bool` | `owlink_result_t` |
+
+  The checks of a former `bool` function change as follows:
+
+  | 0.5.2 | 0.6.0 |
+  |---|---|
+  | `if (!owlink_init(...))` | `if (owlink_init(...) != OWLINK_OK)` |
+  | `if (owlink_set_network(...))` | `if (owlink_set_network(...) == OWLINK_OK)` |
+  | `bool ok = owlink_set_lock(...);` | `owlink_result_t result = owlink_set_lock(...);`, then compare `result` with `OWLINK_OK` |
+  | `ASSERT_TRUE(owlink_report_no_traffic(...))` | `ASSERT_EQ(owlink_report_no_traffic(...), OWLINK_OK)` |
+
+For example:
+
+```c
+owlink_result_t result = owlink_init(&wifi, &port, NULL, SSID, PASSWORD);
+
+if (result != OWLINK_OK)
+{
+  printf("Wi-Fi: %s\n", owlink_result_name(result));   /* e.g. ERR_SSID */
+}
+```
+
+- **A `bool`-style use of a former `bool` function compiles without a warning and now means
+  the opposite.** `OWLINK_OK` is 0, so `!f()`, `if (f())`, `bool b = f()`, `f() && x`,
+  `f() || x`, `f() ? a : b`, a `return f()` from a `bool` function and a test's
+  `ASSERT_TRUE(f())` are true on a failure and false on success. The compiler doesn't catch
+  it: search for every call of `owlink_init`, `owlink_init_networks`, `owlink_set_network`,
+  `owlink_set_networks`, `owlink_set_lock`, `owlink_report_no_traffic`,
+  `owlink_report_traffic_ok`, `owlink_pico_w_set_wake`, `owlink_esp_idf_port` and
+  `owlink_arduino_port`, and compare each result with `OWLINK_OK` or a code.
+- **A former `void` function's bare call still compiles and works as before.** Its result
+  can be ignored (cast it to `(void)`, as the examples do) or checked: `owlink_set_event_cb()`,
+  `owlink_start()`, `owlink_stop()`, `owlink_wake()` and `owlink_get_status()` return
+  `OWLINK_ERR_LOCK` when the lock's take fails (they change nothing, as before), and
+  `OWLINK_ERR_NULL` or `OWLINK_ERR_NOT_INIT` for a manager they can't use.
+- **A failed give of the lock now returns `OWLINK_ERR_UNLOCK`, although the call took
+  effect.** In 0.5.2 a lock hook whose give failed was ignored: the call returned `true` or
+  simply ran. Now the call still does its work (the request recorded, the callback set, the
+  status filled; a traffic report recorded only if it would have been `OWLINK_OK`), then
+  returns `OWLINK_ERR_UNLOCK`, which wins over every other code: the lock is in an unknown
+  state. A mechanical `!= OWLINK_OK` conversion reads it as "nothing happened". Where that
+  matters, tell `OWLINK_ERR_LOCK` (nothing changed) apart from `OWLINK_ERR_UNLOCK` (done).
+  `owlink_set_lock()`'s trial is the exception: a failed give there is `OWLINK_ERR_LOCK`,
+  and the hook isn't kept. The polling task's own failures stay in
+  `counters.lock_failures`.
+- **`owlink_status_lines()` keys its "unavailable" line on the result:**
+  `Status      : unavailable (lock)` comes when `owlink_get_status()` returns
+  `OWLINK_ERR_LOCK`, no longer whenever `network_count` is 0. An uninitialised manager, which
+  printed that line in 0.5.2, prints `Status      : not initialised`. A NULL manager or
+  `emit` still prints nothing, and returns `OWLINK_ERR_NULL`. Code that parses the lines for
+  "unavailable" to detect an uninitialised manager checks the result instead.
+- **`owlink_poll()` returns 50, not 0, for a NULL or uninitialised manager**
+  (`OWLINK_DEFAULT_POLL_PERIOD_MS`), so a loop that waits what it returns never spins. Code
+  that took 0 to mean "not initialised" checks `owlink_init()`'s result instead.
+- **The ports' setup results:** `owlink_esp_idf_port()` returns `OWLINK_ERR_NOT_INIT` when
+  `owlink_esp_idf_create_sta_netif()` or `esp_wifi_init()` didn't come first, and
+  `OWLINK_ERR_PLATFORM` for another refusal of `esp_wifi_set_storage()` (still logged);
+  `owlink_pico_w_set_wake()` returns `OWLINK_ERR_UNSUPPORTED` without
+  `LWIP_NETIF_EXT_STATUS_CALLBACK`; `owlink_arduino_port()` returns `OWLINK_ERR_PLATFORM` on
+  the ESP32 core when `Network.begin()` or its event handler's registration was refused.
+  Each returns `OWLINK_ERR_NULL` for a NULL `port` ([docs/ports.md](docs/ports.md)).
+- **OpenRTOSAL 0.4.0** (the submodule `lib/OpenRTOSAL`; an existing clone runs
+  `git submodule update --init` after pulling). Its
+  [CHANGELOG, 0.4.0](https://github.com/thesourcebuild/OpenRTOSAL/blob/main/CHANGELOG.md#040)
+  has the whole Upgrading list; these items touch an OpenWiFiLink build:
+  - FreeRTOS (the Pico FreeRTOS example, ESP-IDF): the adapter links FreeRTOS's event-group
+    functions. A build without FreeRTOS's `event_groups.c` defines `configUSE_EVENT_GROUPS 0`
+    in its `FreeRTOSConfig.h`.
+  - CMSIS-RTOS2: the adapter links the layer's `osTimer` and `osEventFlags` functions. A
+    CMSIS-FreeRTOS build without them defines `RTOSAL_CMSIS_NO_TIMERS` /
+    `RTOSAL_CMSIS_NO_EVENT_FLAGS` for the whole build. `RTOSAL_CMSIS_WAKE_FLAG` must be a
+    single bit below bit 31, else the build stops with an `#error`.
+  - ThreadX, Zephyr, POSIX threads and Win32: the thread records grew; recompile every file
+    that declares a thread's storage.
+  - Minimum versions for its new features: FreeRTOS V10.4.4 for timers; Zephyr 4.3 for
+    event and thread flags, 4.2 for CMSIS-RTOS2 thread flags on Zephyr's CMSIS layer, 4.5.1
+    for timers with `CONFIG_SMP`. Below them those functions aren't declared; the lock, the
+    wake and the wait OpenWiFiLink uses keep 0.3.0's requirements.
+  - ESP-IDF: OpenRTOSAL's component has `PRIV_REQUIRES esp_timer`, which ESP-IDF provides;
+    only a build that leaves `esp_timer` out has to bring it back.
+  - Its headers keep short comments too; each RTOS's details are in its `docs/<rtos>.md`.
+
+### Fixed
+
+- **A failure reason out of range from a port**, past the end of the reason enum or
+  negative (MSVC's enums are signed), was taken as a valid reason: it was stored, and
+  counted in `counters.failures_by_reason` at that index, outside the array. It is now
+  read as no reason (`CONNECT_FAILED` while joining, else `LINK_LOST`), as one past the end
+  already was.
+- `owlink_state_name()`, `owlink_reason_name()` and `owlink_event_name()` give `"?"` for a
+  negative value too, instead of reading before their tables.
+
+### Unchanged
+
+- `owlink_is_connected()`: still `bool`, a predicate (false also when it can't tell;
+  `owlink_get_status()` says why). `owlink_poll()` still returns the wait in ms, and the
+  name functions (`owlink_state_name()`, `owlink_reason_name()`, `owlink_event_name()`,
+  `owlink_reason_hint()`) their strings. `owlink_esp_idf_create_sta_netif()` still returns
+  the netif (NULL on failure), and `owlink_esp_idf_set_wake()` nothing.
+- The port contract: `owlink_port_t`'s functions keep their `bool` / `void` returns, and the
+  lock hook `owlink_lock_fn_t` stays `bool`, so OpenRTOSAL's adapters
+  (`rtosal_freertos_lock`, ...) still pass in directly.
+- MicroPython: no API change (`ValueError` for bad arguments, `True` / `False` from the
+  traffic reports).
+- The state machine, its events and reasons.
+
+## 0.5.2
+
+Nothing in OpenWiFiLink's own API changes.
+
+- **OpenRTOSAL 0.3.0** (the submodule `lib/OpenRTOSAL`; an existing clone runs
+  `git submodule update --init` after pulling). Its creation helpers say which memory they
+  use: `_create_static()` in your memory, ended by `_delete_static()`; `_create_heap()` where
+  the helper allocates, ended by `_delete_heap()`. The examples, this README and the threaded
+  test use the new names. **Code copied from 0.5.1's examples renames
+  `rtosal_freertos_mutex_init()` to `rtosal_freertos_mutex_create_static()`**; the old names
+  no longer exist (an error with GCC 14+, Clang 16+ and C++; elsewhere a warning, then a link
+  error). OpenRTOSAL's ["Changes in 0.3.0"](https://github.com/thesourcebuild/OpenRTOSAL/blob/main/CHANGELOG.md#030) maps every old name.
+- **On POSIX and Win32 the lock must now be made by `rtosal_<host>_mutex_create_static()` or
+  `_create_heap()`.** A raw `pthread_mutex_t` or `SRWLOCK`, which 0.5.1 accepted, no longer
+  works: in practice `owlink_set_lock()` then returns false, even for
+  `rtosal_win32_mutex_t m = SRWLOCK_INIT;`, which still compiles.
+- **CMSIS-RTOS2 builds:** OpenRTOSAL 0.3.0 changes what its CMSIS adapter needs from the
+  layer; see its ["Changes in 0.3.0"](https://github.com/thesourcebuild/OpenRTOSAL/blob/main/CHANGELOG.md#030).
+
+## 0.5.1
+
+Nothing in OpenWiFiLink's own API changes.
+
+- **OpenRTOSAL 0.2.0** (the submodule `lib/OpenRTOSAL`; an existing clone runs
+  `git submodule update --init` after pulling). It can now create the lock and the wake,
+  statically in your memory or from the heap. The examples, this README and the ESP-IDF
+  port's header use its helpers: `rtosal_freertos_mutex_init()` instead of
+  `xSemaphoreCreateMutexStatic()`, and `rtosal_freertos_wake_self()` instead of
+  `xTaskGetCurrentTaskHandle()`, checked for NULL before the loop. The old calls still work.
+- **OpenRTOSAL's `rtosal_pthread_wake_init()`** returns the wake's pointer, or NULL, instead
+  of `true` or `false`. In a condition it works as before; compare with `!= NULL`, not
+  `== true`.
+- **README:** where to call `owlink_set_lock()`, in plain words: from the task that polls,
+  once the kernel runs, since it tries the lock once. On ThreadX that rules out
+  `tx_application_define()`.
+
+## 0.5.0
+
+- **The RTOS adapters moved to [OpenRTOSAL](https://github.com/thesourcebuild/OpenRTOSAL)**,
+  a library of their own (the submodule `lib/OpenRTOSAL`) that any project can use; 0.4.0's
+  `extensions/` is gone. Every old name fails to compile; the new ones:
+
+  | 0.4.0 | 0.5.0 |
+  |---|---|
+  | `owlink_<rtos>_lock_enable(&wifi, mutex)` | `owlink_set_lock(&wifi, rtosal_<rtos>_lock, mutex)` |
+  | `owlink_<rtos>_lock`, `_wake`, `_wake_from_isr`, `_wait` | `rtosal_<rtos>_lock`, `_wake`, `_wake_from_isr`, `_wait` |
+  | `owlink_pthread_wake_t`, `owlink_pthread_wake_init()` | `rtosal_pthread_wake_t`, `rtosal_pthread_wake_init()` |
+  | `OWLINK_FREERTOS_NOTIFY_INDEX`, `OWLINK_CMSIS_WAKE_FLAG` | `RTOSAL_FREERTOS_NOTIFY_INDEX`, `RTOSAL_CMSIS_WAKE_FLAG` |
+  | `#include "owlink_rtos_<rtos>.h"` | `#include "rtosal_<rtos>.h"` |
+  | CMake `owlink_rtos_<name>`, `OpenWiFiLink::rtos_<name>` (`extensions/`) | `rtosal_<name>`, `OpenRTOSAL::<name>` (`add_subdirectory(lib/OpenRTOSAL rtosal)`) |
+  | ESP-IDF: the owlink component compiled the FreeRTOS adapter | add `lib/OpenRTOSAL` to `EXTRA_COMPONENT_DIRS` and `REQUIRES OpenRTOSAL` |
+
+- **The lock hook returns `bool`** (`owlink_lock_fn_t`: true when done), so OpenRTOSAL's
+  adapters pass in without a cast. A lock function of the application's own returns true.
+- **`owlink_set_lock()` tries the hook once** (a take, then a give) and refuses one that
+  fails; call it from a task with the kernel running.
+- **A failing lock is handled:** a call changes nothing it needed the lock for, a failed
+  commit in `owlink_poll()` is kept and retried alone, and the polling task's failures are
+  counted in `counters.lock_failures` (a status line when above 0). A status that couldn't be
+  read has `network_count` 0 and prints `Status      : unavailable (lock)`.
+- **Tests:** scenario S32 (a failing lock); the threaded test uses OpenRTOSAL.
+
+## 0.4.0
+
+- **No Wi-Fi port locks by itself any more; there is no compile error for this.** The
+  ESP-IDF port and the Pico W port under FreeRTOS had their own mutex. An application that
+  uses the manager from more than one task (for example, reads the status from another task)
+  now calls `owlink_freertos_lock_enable()` after `owlink_init()`, or `owlink_set_lock()`
+  with its own lock. One that never touched the lock still compiles and runs, unlocked.
+- **`owlink_port_t` loses `lock` / `unlock`.** A custom port deletes them; the application
+  sets the lock with `owlink_set_lock(&wifi, fn, arg)` (`owlink_lock_fn_t`: one function,
+  `fn(arg, true)` to take, `fn(arg, false)` to give back).
+- **`owlink_pico_w_set_wake()` / `owlink_esp_idf_set_wake()` replace
+  `owlink_pico_w_notify_task()` / `owlink_esp_idf_notify_task()`** (a compile error points
+  at the change). The hook is any function (`owlink_wake_fn_t`), so the polling task can
+  wait on a notification, an event group or a semaphore.
+- **`extensions/`:** the lock, the wake and the wait for FreeRTOS, CMSIS-RTOS2, ThreadX,
+  Zephyr, pthread and Win32 ([Locks and waking](README.md#locks-and-waking-rtos)). The ESP-IDF
+  component compiles the FreeRTOS one; the Pico FreeRTOS and ESP-IDF examples use it.
+- **The Pico W port knows no RTOS:** it no longer `#error`s on
+  `configSUPPORT_STATIC_ALLOCATION` or `LWIP_NETIF_EXT_STATUS_CALLBACK`; without the latter,
+  `owlink_pico_w_set_wake()` returns false.
+- **Tests:** the threaded test (`tests/test_owlink_threads.c`), run by ctest.
+
+## 0.3.0
+
+- **Builds from the repository root:** `CMakeLists.txt` and `CMakePresets.json` (`desktop`,
+  `sanitize`, `pico-w`, `pico2-w`, `pico-w-freertos`, `pico2-w-freertos`, `esp-idf`), with
+  the tests under ctest. The example folders still build on their own; `add_subdirectory()`
+  of the repository gives the library `OpenWiFiLink::owlink`.
+- **Pico W under FreeRTOS:** the Pico SDK port's mutex and `owlink_pico_w_notify_task()`,
+  and the example `examples/pico/freertos`, with Raspberry Pi's FreeRTOS kernel as the
+  submodule `lib/FreeRTOS-Kernel`.
+- **New:** several networks (`owlink_init_networks()`), changing the network at runtime
+  (`owlink_set_network()`, `owlink_set_networks()`, event `NETWORK_CHANGED`), the traffic
+  check (`owlink_report_no_traffic()`, `owlink_report_traffic_ok()`, reason `NO_TRAFFIC`),
+  MicroPython `run()` for asyncio, and the MicroPython example. `owlink_wake()` makes the
+  next poll run at once, and the ESP-IDF port's `owlink_esp_idf_notify_task()` wakes the
+  manager's task on Wi-Fi and IP events (the example waits with `ulTaskNotifyTake()`; its
+  `main` component now requires `esp_timer`).
+- **`owlink_status_t.ssid` is an array now** (a copy): rebuild. Code that assigns it no
+  longer compiles, and `st.ssid != NULL` warns under `-Waddress`. The status also gains
+  `network`, `network_count`, `failure_ssid`, `network_change_pending` and `connection`.
+- **`owlink_event_t` gains `ssid` and `connection`.** `OWLINK_REASON_COUNT` and
+  `OWLINK_EVENT_COUNT` grew, so `failures_by_reason` and anything sized by them changed.
+  The link reading gains `OWLINK_LINK_LEAVING` and the configuration `leave_timeout_ms`
+  (`owlink_config_defaults()` fills it; code that fills `owlink_config_t` by hand sets it).
+  A `DISCONNECTED` can now be followed by `NETWORK_CHANGED`.
+- **Credentials are checked:** `owlink_init()` rejects an SSID of 0 or more than 32 bytes
+  and a password of more than 64. NULL is the portable open network.
+- **Ports:** after a `leave()` of an association, the ports and the MicroPython links read
+  `LEAVING` until its disconnect, and the manager holds the next join meanwhile, polling, up
+  to the new `leave_timeout_ms` (300); nothing waits or blocks. The ESP ports ignore events
+  of another SSID and show the address only while associated; the Pico SDK port counts
+  another network's address only once DHCP binds it; arduino-pico passes its own copy of the
+  password.
+- **MicroPython:** SSIDs and passwords must be `str` without NUL; `wifi.ssid` is read-only
+  (`AttributeError` on assignment); a callback that unsets itself during `DISCONNECTED` no
+  longer raises.

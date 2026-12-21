@@ -5,8 +5,8 @@
  *        its own board, so all of them sit in the library's one src/ folder.
  *
  * No lock: poll the manager and read its status from loop(). The UNO R4's status is a serial
- * round trip to its WiFi module: give it a poll period of 250 ms. See README.md for each
- * core's calls, what they block on, and its limits.
+ * round trip to its WiFi module: give it a poll period of 250 ms. Each core's calls, what
+ * they block on and its limits: docs/ports.md#arduino.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -21,12 +21,9 @@
 extern "C" {
 #endif
 
-/**
- * Initialise the port for this board's core and fill @p port. Call in setup(), before
- * WiFi.mode(WIFI_STA) (the UNO R4 has no mode(): its begin() selects station mode).
- * Returns false when a step failed.
- */
-bool owlink_arduino_port(owlink_port_t *port);
+/** Set this board's core up and fill @p port, in setup() before WiFi.mode(WIFI_STA): OWLINK_OK,
+ *  OWLINK_ERR_NULL, or (ESP32) OWLINK_ERR_PLATFORM. docs/ports.md#owlink_arduino_port */
+owlink_result_t owlink_arduino_port(owlink_port_t *port);
 
 #ifdef __cplusplus
 }

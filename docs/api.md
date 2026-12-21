@@ -1,0 +1,1071 @@
+# OpenWiFiLink API
+
+Back to the [README](../README.md).
+
+Every public function of `src/owlink.h`, `src/owlink_result.h` (which `owlink.h` includes) and
+`src/owlink_status.h`: what it does, its arguments, every result it returns in the order it
+checks, where it may be called and its lock rules; then the types. The ports' setup functions
+and the types a port implements are in [docs/ports.md](ports.md), the states and the
+transition table in the README's [Transitions](../README.md#transitions), and the tested
+behaviour in [SCENARIOS.md](../SCENARIOS.md). The MicroPython twin has the same API in Python
+(`ValueError` for a bad argument, `True` / `False` from the traffic reports): see the README's
+[MicroPython](../README.md#micropython).
+
+- [Results](#results): the codes, how to check them, the order of the checks, the lock
+- [Where to call what](#where-to-call-what)
+- Setup: [`owlink_config_defaults()`](#owlink_config_defaults), [`owlink_init()`](#owlink_init),
+  [`owlink_init_networks()`](#owlink_init_networks),
+  [`owlink_set_event_cb()`](#owlink_set_event_cb), [`owlink_set_lock()`](#owlink_set_lock)
+- Running: [`owlink_start()`, `owlink_stop()`](#owlink_start), [`owlink_poll()`](#owlink_poll),
+  [`owlink_wake()`](#owlink_wake)
+- Networks: [`owlink_set_network()`](#owlink_set_network),
+  [`owlink_set_networks()`](#owlink_set_networks)
+- Reading: [`owlink_get_status()`](#owlink_get_status), [`owlink_get_info()`](#owlink_get_info),
+  [`owlink_is_connected()`](#owlink_is_connected), [`owlink_status_lines()`](#owlink_status_lines)
+- Traffic: [`owlink_report_no_traffic()`](#owlink_report_no_traffic),
+  [`owlink_report_traffic_ok()`](#owlink_report_traffic_ok)
+- Names: [`owlink_result_name()`](#owlink_result_name), [`owlink_state_name()`](#owlink_state_name),
+  [`owlink_reason_name()`](#owlink_reason_name), [`owlink_event_name()`](#owlink_event_name),
+  [`owlink_reason_hint()`](#owlink_reason_hint)
+- [Types](#types): the macros, the configuration, the status, the events and reasons
+
+## Results
+
+Every function that can fail returns an `owlink_result_t`: `OWLINK_OK`, or the one error code
+that names the cause. Three functions that can fail return something else: `owlink_poll()`
+returns the time to wait, `owlink_is_connected()` is a predicate, and the ESP-IDF port's
+`owlink_esp_idf_create_sta_netif()` returns the netif the application needs (NULL on failure,
+logged; see [docs/ports.md](ports.md#owlink_esp_idf_create_sta_netif)). The name functions and
+`owlink_reason_hint()` can't fail.
+
+| Code | Value | Meaning | Returned by |
+|---|---|---|---|
+| `OWLINK_OK` | 0 | done | every function that returns a result |
+| `OWLINK_ERR_NULL` | 1 | a required pointer is NULL | any function given a NULL manager, `port`, `networks`, `out`, `emit`, or `owlink_config_defaults()`'s `cfg` (a NULL SSID is `OWLINK_ERR_SSID`; a NULL `cfg`, `password`, `cb` or `fn` is allowed) |
+| `OWLINK_ERR_NOT_INIT` | 2 | the manager hasn't been through a successful `owlink_init()` or `owlink_init_networks()` (a static manager before it, for one); for a port's setup, the step before it wasn't done | every function that takes an initialised manager; `owlink_esp_idf_port()` ([docs/ports.md](ports.md#owlink_esp_idf_port)) |
+| `OWLINK_ERR_SSID` | 3 | an SSID NULL, empty or longer than `OWLINK_SSID_MAX_LEN` (32) bytes | `owlink_init()`, `owlink_init_networks()`, `owlink_set_network()`, `owlink_set_networks()` |
+| `OWLINK_ERR_PASSWORD` | 4 | a password longer than `OWLINK_PASSWORD_MAX_LEN` (64) bytes | the same four |
+| `OWLINK_ERR_NETWORKS` | 5 | a list of 0 networks, or more than `OWLINK_NETWORKS_MAX` (255) | `owlink_init_networks()`, `owlink_set_networks()` |
+| `OWLINK_ERR_CONFIG` | 6 | an invalid configuration value ([limits](#owlink_config_t)) | `owlink_init()`, `owlink_init_networks()` |
+| `OWLINK_ERR_PORT` | 7 | the port lacks one of its seven functions | `owlink_init()`, `owlink_init_networks()` |
+| `OWLINK_ERR_LOCK` | 8 | the lock hook's take failed: the call changed nothing; or `owlink_set_lock()`'s trial of a new hook failed: the hook isn't kept | the functions that take the lock ([the list](#a-failed-take-or-give)); `owlink_set_lock()` |
+| `OWLINK_ERR_UNLOCK` | 9 | the take worked and the call took effect, but the hook's give failed | the functions that take the lock (`owlink_set_lock()` takes none) |
+| `OWLINK_ERR_NOT_CONNECTED` | 10 | a traffic report outside `CONNECTED` | `owlink_report_no_traffic()`, `owlink_report_traffic_ok()` |
+| `OWLINK_ERR_STALE` | 11 | a traffic report about a connection that isn't the current one | the same two |
+| `OWLINK_ERR_UNSUPPORTED` | 12 | not in this build | `owlink_pico_w_set_wake()` without lwIP's netif callback ([docs/ports.md](ports.md#owlink_pico_w_set_wake)) |
+| `OWLINK_ERR_PLATFORM` | 13 | the SDK refused a step of the port's setup | `owlink_esp_idf_port()`, and `owlink_arduino_port()` on the ESP32 core ([docs/ports.md](ports.md#owlink_arduino_port)) |
+
+The values are fixed: a new code is added at the end, never inserted.
+[`owlink_result_name()`](#owlink_result_name) gives a code's name for a log.
+
+### Checking a result
+
+`OWLINK_OK` is 0, so a result is not a bool: `!f()`, `if (f())`, `bool ok = f()`, `f() && g()`,
+`f() || g()` and `f() ? a : b` compile without a warning and mean the opposite. Compare a result
+with `OWLINK_OK` (or with a code), keep it in an `owlink_result_t`, or cast an unchecked call to
+`(void)`:
+
+```c
+owlink_result_t result = owlink_init(&wifi, &port, NULL, SSID, PASSWORD);
+
+if (result != OWLINK_OK)
+{
+  printf("owlink_init failed: %s\n", owlink_result_name(result));
+}
+else if (owlink_start(&wifi) != OWLINK_OK)
+{
+  printf("owlink_start failed\n");
+}
+```
+
+```c
+(void)owlink_status_lines(&wifi, print_line, NULL);   /* nothing to do if it fails */
+```
+
+`result != OWLINK_OK` is true for `OWLINK_ERR_UNLOCK` too, although that call took effect
+([below](#a-failed-take-or-give)): code that retries on any error must not read it as "nothing
+happened".
+
+### The order of the checks
+
+Every function checks in one order, and the first check that fails gives the result:
+
+1. the manager: NULL (`OWLINK_ERR_NULL`), then not initialised (`OWLINK_ERR_NOT_INIT`);
+2. the other arguments, in parameter order;
+3. the lock: its take (`OWLINK_ERR_LOCK`);
+4. what is checked under the lock: the traffic reports' `OWLINK_ERR_NOT_CONNECTED`, then
+   `OWLINK_ERR_STALE`.
+
+The arguments are checked before any port call and before the lock. So a NULL manager with a
+bad SSID gives `OWLINK_ERR_NULL`, a port that lacks a function with a bad configuration
+`OWLINK_ERR_PORT`, and a bad SSID while the lock would fail `OWLINK_ERR_SSID`. The exceptions:
+
+- `owlink_init()` and `owlink_init_networks()` take no lock and need no initialised manager:
+  `m`, `port`, the port's functions, `cfg`, then the network or the list.
+- `owlink_get_status()` and `owlink_get_info()` check `out` first, so that they can zero it
+  before anything else.
+- `owlink_status_lines()` checks `m` and `emit` for NULL first.
+- `owlink_set_lock()` takes no lock: its trial of the new hook comes after the manager's checks.
+
+A call that fails before it takes the lock changes nothing and writes no output, except the
+zeroed `*out` of `owlink_get_status()` and `owlink_get_info()` and the one `not initialised` or
+`unavailable (lock)` line of `owlink_status_lines()`.
+
+### A failed take or give
+
+The functions that other tasks may call take the application's lock
+([`owlink_set_lock()`](#owlink_set_lock)): `owlink_set_network()`, `owlink_set_networks()`,
+`owlink_set_event_cb()`, `owlink_start()`, `owlink_stop()`, `owlink_wake()`,
+`owlink_get_status()` (and so `owlink_status_lines()`), the two traffic reports and
+`owlink_is_connected()`. Without a lock (bare metal) neither code below comes.
+
+- **`OWLINK_ERR_LOCK`:** the hook's take returned false. The call changed nothing: nothing
+  recorded, nothing read (`owlink_get_status()` leaves `*out` zeroed).
+- **`OWLINK_ERR_UNLOCK`:** the take worked, the call did its work, and the hook's give returned
+  false. Once the lock was taken, a failed give makes the result `OWLINK_ERR_UNLOCK` whatever
+  the call's own code would have been, and **the call's effect stands**: the request is
+  recorded, the callback set, the status filled; a traffic report is recorded only if it was
+  made in `CONNECTED` about the current connection. The lock is then in an unknown state (the
+  hook's own lock may still be held): treat it as a fault of the lock. A public call's failed
+  give isn't counted (the counters are written under the lock).
+- **`owlink_set_lock()`'s trial** reports a failed take and a failed give alike as
+  `OWLINK_ERR_LOCK`, since the hook isn't kept.
+- `owlink_is_connected()` returns false after a failed take and ignores a failed give.
+  `owlink_poll()` returns no result: it counts its own failures in `counters.lock_failures`
+  ([`owlink_poll()`](#owlink_poll)).
+
+```c
+owlink_result_t result = owlink_set_network(&wifi, ssid, password);
+
+if (result == OWLINK_ERR_UNLOCK)
+{
+  /* recorded, but the lock hook failed to give the lock back: report the lock's fault */
+}
+else if (result != OWLINK_OK)
+{
+  /* nothing recorded: an earlier pending change stays */
+}
+```
+
+## Where to call what
+
+`owlink_poll()` drives the state machine from one task; the other functions record a request
+or read under the lock, so other tasks can call them.
+
+| Function | Where |
+|---|---|
+| `owlink_config_defaults()`, `owlink_result_name()`, `owlink_state_name()`, `owlink_reason_name()`, `owlink_event_name()`, `owlink_reason_hint()` | anywhere: they touch no manager |
+| `owlink_init()`, `owlink_init_networks()` | setup, before any other task uses the manager |
+| `owlink_set_lock()` | setup, after `owlink_init()`, from a running task (normally the one that will poll), before any other task uses the manager |
+| `owlink_poll()` | the one task that polls (the superloop on bare metal) |
+| `owlink_set_network()`, `owlink_set_networks()`, `owlink_report_no_traffic()`, `owlink_report_traffic_ok()` | any task, a port call, the event callback |
+| `owlink_set_event_cb()`, `owlink_start()`, `owlink_stop()`, `owlink_wake()`, `owlink_get_status()`, `owlink_is_connected()` | any task, the event callback |
+| `owlink_get_info()`, `owlink_status_lines()` | any task the port's `info()` allows, the event callback |
+
+- **Never from an interrupt:** no function that takes a manager may be called from one. The
+  lock is never taken from an interrupt, and on bare metal, with no lock, an interrupt would race
+  the superloop. On bare metal, call them all from the superloop (the event callback runs inside
+  `owlink_poll()`, so there too).
+- **The callback and the port:** the manager never holds its lock while it calls the port or
+  the event callback, so the functions the table allows there take the lock without a deadlock.
+- **The port's `info()`:** the port contract asks that it work from any task. The Pico W and
+  ESP-IDF ports' `info()` does (the Pico W port reads under `cyw43_arch_lwip_begin()`, the
+  ESP-IDF port copies its record under a spinlock); the Arduino port is used from `loop()`
+  only, like everything else there. Each port's contexts: [docs/ports.md](ports.md).
+
+## `owlink_config_defaults()`
+
+```c
+owlink_result_t owlink_config_defaults(owlink_config_t *cfg);
+```
+
+Fills `*cfg` with the defaults (the table under [`owlink_config_t`](#owlink_config_t)): change
+what you need, then pass it to `owlink_init()`. A NULL configuration there gives the same
+defaults.
+
+```c
+owlink_config_t cfg;
+
+(void)owlink_config_defaults(&cfg);            /* cfg isn't NULL: OWLINK_OK */
+cfg.poll_period_ms = 250U;                     /* the UNO R4 WiFi's poll period */
+result = owlink_init(&wifi, &port, &cfg, SSID, PASSWORD);
+```
+
+**Results:** `cfg` NULL → `OWLINK_ERR_NULL` (nothing written); otherwise `OWLINK_OK`.
+
+**Where:** anywhere; no manager, no lock.
+
+## `owlink_init()`
+
+```c
+owlink_result_t owlink_init(owlink_t *m, const owlink_port_t *port,
+                            const owlink_config_t *cfg, const char *ssid,
+                            const char *password);
+```
+
+Prepares the manager `m` for one network, `ssid` with `password`, with the configuration `cfg`
+(NULL: the defaults). The manager starts in `IDLE`: [`owlink_start()`](#owlink_start) connects.
+
+- **`m`:** caller-owned, so it can be static ([`owlink_t`](#owlink_t)). A running manager must
+  not be copied.
+- **`port`:** a port its setup function filled ([docs/ports.md](ports.md)); copied into the
+  manager, so it can be a local variable. **`cfg`** is copied too.
+- **`ssid`:** 1 to `OWLINK_SSID_MAX_LEN` (32) bytes. **`password`:** NULL for an open network,
+  or at most `OWLINK_PASSWORD_MAX_LEN` (64) bytes. NULL is the spelling of an open network that
+  every port understands; an empty string is passed to the driver as it is (the Pico SDK, for
+  one, then joins with WPA2 and an empty key, which fails). The limits are there because drivers
+  copy the strings into fixed fields: the cyw43 driver copies the SSID into a 36-byte buffer
+  without checking its length.
+- **The strings are kept as pointers:** nothing is copied, so they must stay as they are while
+  the manager uses them (static strings, normally). After a change of networks, see
+  [`owlink_set_network()`](#owlink_set_network) for when they are free.
+- **On `OWLINK_OK`** it first clears the whole manager: a lock set before (set it again with
+  `owlink_set_lock()`), the event callback, the counters and the connection numbers. The
+  manager's clock starts at 0 (it reads the port's `now_ms()` once).
+- **On any error `*m` is left exactly as it was.**
+
+**Results, in order:**
+
+1. `m` NULL → `OWLINK_ERR_NULL`;
+2. `port` NULL → `OWLINK_ERR_NULL`;
+3. a port without one of its functions (`join`, `leave`, `link_status`, `radio_restart`,
+   `now_ms`, `rand32`, `info`) → `OWLINK_ERR_PORT`;
+4. `cfg` not NULL and invalid → `OWLINK_ERR_CONFIG` ([the limits](#owlink_config_t));
+5. `ssid` NULL, empty or longer than `OWLINK_SSID_MAX_LEN` bytes → `OWLINK_ERR_SSID`;
+6. `password` longer than `OWLINK_PASSWORD_MAX_LEN` bytes → `OWLINK_ERR_PASSWORD`;
+7. `OWLINK_OK`.
+
+**Where:** setup, before any other task uses the manager and before `owlink_set_lock()`. It
+takes no lock.
+
+## `owlink_init_networks()`
+
+```c
+owlink_result_t owlink_init_networks(owlink_t *m, const owlink_port_t *port,
+                                     const owlink_config_t *cfg, const owlink_network_t *networks,
+                                     size_t count);
+```
+
+Prepares the manager with a list of `count` networks to choose from; otherwise as
+[`owlink_init()`](#owlink_init) (the port and the configuration copied, `*m` written only on
+`OWLINK_OK`, a running manager not to be copied).
+
+```c
+static const owlink_network_t networks[] = {{"Home", "home-pass"}, {"Phone", "phone-pass"}};
+
+result = owlink_init_networks(&wifi, &port, NULL, networks, 2U);
+```
+
+- **The list is kept as a pointer:** nothing is copied, so the list, its entries and their
+  strings must stay as they are while the manager uses them (static data).
+- **`count`:** 1 to `OWLINK_NETWORKS_MAX` (255). It is a `size_t`, checked before it is
+  narrowed: 256 and 257 are refused, not taken as 0 and 1. Each entry is checked as
+  `owlink_init()` checks its network.
+- **Which network:** it starts with `networks[0]`. A failure in `JOINING` (a join that didn't
+  connect) and a `NO_TRAFFIC` failure move to the next network, round robin; any other failure
+  (after a connection: `LINK_LOST`, `RECOVERY_TIMEOUT`, a failure the port reported) retries the
+  same network first. `stop()` returns to `networks[0]`, and so does a change of networks. The
+  backoff and the escalation count run across the list.
+
+**Results, in order:**
+
+1. `m` NULL → `OWLINK_ERR_NULL`;
+2. `port` NULL → `OWLINK_ERR_NULL`;
+3. a port without one of its functions → `OWLINK_ERR_PORT`;
+4. `cfg` not NULL and invalid → `OWLINK_ERR_CONFIG`;
+5. `networks` NULL → `OWLINK_ERR_NULL`;
+6. `count` 0 or above `OWLINK_NETWORKS_MAX` → `OWLINK_ERR_NETWORKS`;
+7. the first bad entry, in list order (its SSID checked before its password) →
+   `OWLINK_ERR_SSID` or `OWLINK_ERR_PASSWORD`;
+8. `OWLINK_OK`.
+
+**Where:** as `owlink_init()`.
+
+## `owlink_set_network()`
+
+```c
+owlink_result_t owlink_set_network(owlink_t *m, const char *ssid, const char *password);
+```
+
+Changes the network to `ssid` with `password`, checked as `owlink_init()` checks them. The change
+is only recorded, under the lock; the next due `owlink_poll()` carries it out, and until then
+`owlink_get_status()` shows `network_change_pending` true. The last request wins: a request
+replaces one not yet carried out.
+
+**When it is carried out:** the poll's requests come first, in this order: a stop, a start, a
+change of networks. The change is made in the commit of the transition they lead to, with the
+latest request at that moment (also one made during that poll's `leave()`):
+
+- running with a `stop()` pending: `STOPPED`, the change made in its commit;
+- in `IDLE` with a `start()` pending: `STARTED`, the change made in its commit, so it starts on
+  the new network;
+- running (any state but `IDLE`) otherwise: `leave()`, `DISCONNECTED` (reason `NONE`) when it
+  was connected, then `NETWORK_CHANGED`, entering `STARTING` and joining the new network. The
+  backoff and the escalation start over; the counters stay;
+- in `IDLE` without a start: at once, with no event.
+
+A request made from any other port call (`join()`, `link_status()`) or from the event callback
+waits for the next due poll. After the change, `failure_ssid` reads "" until the next failure.
+
+**Storage:** the strings are kept as pointers. Storage that the current or a pending
+configuration still references stays borrowed and must stay as it is. Once
+`owlink_get_status()` shows `network_change_pending` false after the latest request, the
+manager references only that request's storage, and storage that request doesn't share may be
+reused. With several writers, the application coordinates which request's storage is still in
+use. The events and the status never point into the application's strings: they copy them.
+
+**Results, in order:**
+
+1. `m` NULL → `OWLINK_ERR_NULL`;
+2. not initialised → `OWLINK_ERR_NOT_INIT`;
+3. `ssid` NULL, empty or too long → `OWLINK_ERR_SSID`;
+4. `password` too long → `OWLINK_ERR_PASSWORD`;
+5. the take fails → `OWLINK_ERR_LOCK`;
+6. the give fails → `OWLINK_ERR_UNLOCK`: **recorded**;
+7. `OWLINK_OK`: recorded.
+
+Codes 1 to 5 record nothing: an earlier pending request stays.
+
+**Where:** any task, a port call, the event callback; on bare metal the superloop; never an
+interrupt. It takes the lock.
+
+## `owlink_set_networks()`
+
+```c
+owlink_result_t owlink_set_networks(owlink_t *m, const owlink_network_t *networks, size_t count);
+```
+
+Changes the list of networks, given as [`owlink_init_networks()`](#owlink_init_networks) takes
+it (kept as a pointer, 1 to `OWLINK_NETWORKS_MAX` networks, each checked); otherwise as
+[`owlink_set_network()`](#owlink_set_network): recorded, carried out by the next due poll in the
+same way (running, it joins the new list's first network), the same storage rules for the list,
+its entries and their strings, the same contexts.
+
+**Results, in order:**
+
+1. `m` NULL → `OWLINK_ERR_NULL`;
+2. not initialised → `OWLINK_ERR_NOT_INIT`;
+3. `networks` NULL → `OWLINK_ERR_NULL`;
+4. `count` 0 or above `OWLINK_NETWORKS_MAX` → `OWLINK_ERR_NETWORKS`;
+5. the first bad entry → `OWLINK_ERR_SSID` or `OWLINK_ERR_PASSWORD`;
+6. the take fails → `OWLINK_ERR_LOCK`;
+7. the give fails → `OWLINK_ERR_UNLOCK`: **recorded**;
+8. `OWLINK_OK`: recorded.
+
+Codes 1 to 6 record nothing: an earlier pending request stays.
+
+**Where:** as `owlink_set_network()`.
+
+## `owlink_set_event_cb()`
+
+```c
+owlink_result_t owlink_set_event_cb(owlink_t *m, owlink_event_cb_t cb, void *user);
+```
+
+Sets the event callback `cb` (NULL: none), with `user`, passed back to it as its first argument
+([`owlink_event_cb_t`](#owlink_event_cb_t)). It applies from the next transition: the events of
+a transition (a `DISCONNECTED` and the event after it) go to the callback that was set when the
+transition was committed.
+
+**Results, in order:**
+
+1. `m` NULL → `OWLINK_ERR_NULL` (`cb` NULL is "no callback", not an error);
+2. not initialised → `OWLINK_ERR_NOT_INIT`;
+3. the take fails → `OWLINK_ERR_LOCK`: the old callback stays;
+4. the give fails → `OWLINK_ERR_UNLOCK`: **the callback is set**;
+5. `OWLINK_OK`.
+
+**Where:** any task, the event callback; never an interrupt. It takes the lock.
+
+## `owlink_set_lock()`
+
+```c
+owlink_result_t owlink_set_lock(owlink_t *m, owlink_lock_fn_t fn, void *arg);
+```
+
+Guards the manager with the lock hook `fn`, passing it `arg`; NULL `fn`: no lock, as on bare
+metal. Under an RTOS, when more than one task uses the manager, the application sets one: the
+core and the ports know no RTOS, and a port takes no lock for the manager. Every function that
+other tasks may call takes it ([the list](#a-failed-take-or-give)), and so does `owlink_poll()`
+around the manager's own fields.
+
+**The hook** (`owlink_lock_fn_t`, `bool fn(void *arg, bool lock)`): `fn(arg, true)` takes the
+lock, waiting as long as it takes; `fn(arg, false)` gives it back; each returns true when done
+and false when it failed. `arg` is the one given here, passed first as in every hook of the
+API. The manager never nests it and never holds it across a port call or the event callback, so
+a plain (non-recursive) mutex is enough; it is never taken from an interrupt. Port writers:
+[docs/ports.md](ports.md#writing-a-port).
+
+**OpenRTOSAL** (the submodule `lib/OpenRTOSAL`) has a lock of this shape (its
+`rtosal_lock_fn_t`) for FreeRTOS, CMSIS-RTOS2, ThreadX, Zephyr, POSIX threads and Win32:
+`rtosal_<rtos>_lock` passes in directly, with a mutex from its helpers. The README's
+[Locks and waking](../README.md#locks-and-waking-rtos) has the whole setup.
+
+```c
+static rtosal_freertos_mutex_t mutex;          /* the lock, in your memory */
+owlink_result_t result = owlink_set_lock(&wifi, rtosal_freertos_lock,
+                                         rtosal_freertos_mutex_create_static(&mutex));
+
+if (result != OWLINK_OK)
+{
+  /* OWLINK_ERR_LOCK: the mutex failed its trial (NULL, or no running task yet) */
+}
+```
+
+**When:** after `owlink_init()` / `owlink_init_networks()`, which clear it, and before any other
+task uses the manager: it takes no lock of its own. From a running task, once the kernel runs,
+since an RTOS lets only a running task wait on a mutex; normally the task that will poll. Create
+the mutex wherever you like. On ThreadX, for one, `tx_application_define()` runs before any
+thread exists, so the trial take fails there (`TX_WAIT_ERROR`, so `OWLINK_ERR_LOCK`): create the
+mutex there and call `owlink_set_lock()` at the start of the polling thread.
+
+**The trial:** it tries the hook once, a take and then a give, and keeps it only when both
+succeed, so a NULL or broken mutex gives an error at once instead of a manager that does
+nothing later. On `OWLINK_ERR_LOCK` the old setting stays (the previous hook, or none after
+`owlink_init()`), and the next calls take the old hook. After a failed give the hook's own lock
+may be left held.
+
+**Results, in order:**
+
+1. `m` NULL → `OWLINK_ERR_NULL`;
+2. not initialised → `OWLINK_ERR_NOT_INIT`;
+3. `fn` NULL → `OWLINK_OK`: no lock from now on;
+4. the trial take (`fn(arg, true)`) fails → `OWLINK_ERR_LOCK` (the give isn't tried);
+5. the trial give (`fn(arg, false)`) fails → `OWLINK_ERR_LOCK`: the hook isn't kept, and its
+   lock may be left held;
+6. `OWLINK_OK`: the hook is kept.
+
+**When a take fails later,** the call changes nothing:
+
+- `owlink_set_network()`, `owlink_set_networks()`, `owlink_set_event_cb()`, `owlink_start()`,
+  `owlink_stop()`, `owlink_wake()` and the traffic reports return `OWLINK_ERR_LOCK`;
+- `owlink_get_status()` returns `OWLINK_ERR_LOCK` with `*out` zeroed (`network_count` 0);
+- `owlink_status_lines()` returns `OWLINK_ERR_LOCK` after one line,
+  `Status      : unavailable (lock)`;
+- `owlink_is_connected()` returns false;
+- `owlink_poll()` skips only what needed the lock and retries it later
+  ([`owlink_poll()`](#owlink_poll)).
+
+A failed give after a successful take is `OWLINK_ERR_UNLOCK`, and the call's effect stands
+([A failed take or give](#a-failed-take-or-give)).
+
+## `owlink_start()`
+
+```c
+owlink_result_t owlink_start(owlink_t *m);
+owlink_result_t owlink_stop(owlink_t *m);
+```
+
+`owlink_start()` requests running and `owlink_stop()` stopped. Each only records the request,
+under the lock, and the last call wins; the next due `owlink_poll()` carries it out:
+
+- **start**, from `IDLE`: `STARTED`, entering `STARTING`, which joins once the interface is up.
+  The application brings the interface up once at boot, after the port's setup and before the
+  first `owlink_start()` (the README's [Using it](../README.md#using-it));
+- **stop**, from any other state: `leave()`, a `DISCONNECTED` when it was connected, then
+  `STOPPED`, entering `IDLE`. The backoff and the escalation count start over, the next start
+  begins on the first network, and the counters stay.
+
+A pending change of networks is made in the commit of `STARTED` or `STOPPED`
+([`owlink_set_network()`](#owlink_set_network)).
+
+**Results, in order** (both functions):
+
+1. `m` NULL → `OWLINK_ERR_NULL`;
+2. not initialised → `OWLINK_ERR_NOT_INIT`;
+3. the take fails → `OWLINK_ERR_LOCK`: nothing recorded;
+4. the give fails → `OWLINK_ERR_UNLOCK`: **recorded**, carried out by the next due poll;
+5. `OWLINK_OK`: recorded.
+
+**Where:** any task, the event callback; never an interrupt. They take the lock.
+
+## `owlink_poll()`
+
+```c
+uint32_t owlink_poll(owlink_t *m);
+```
+
+Runs the state machine and returns the milliseconds until it next needs to run. It never
+waits: the caller waits that long, or calls it again sooner.
+
+- **A due poll:** the requests first (a stop, a start, a change of networks), then the state's
+  step: the link is read once (the port's `link_status()`), the transition the table gives is
+  made with its port call (`join()`, `leave()`, `radio_restart()`), and its events are raised
+  ([Transitions](../README.md#transitions)).
+- **What it returns:** at most `poll_period_ms`, less when a state's timer (the start, join or
+  recovery timeout, the backoff) ends sooner; 0 when it is due again at once. A call before that
+  time only checks the wake flag and reads `now_ms()`, and returns the remaining time, so a
+  superloop can call it on every pass. After `owlink_wake()` the next call runs at once.
+- **A NULL or uninitialised `m`:** `OWLINK_DEFAULT_POLL_PERIOD_MS` (50), so a loop that waits
+  what it returns never spins.
+- **The event callback** runs inside it ([`owlink_event_cb_t`](#owlink_event_cb_t)).
+- **Blocking:** the core never waits, but a port call can: each port says which of its SDK's
+  calls block ([docs/ports.md](ports.md)).
+- **The lock:** it takes the lock only around the manager's own fields, never across a port
+  call or the callback. When a take fails it skips only what needed it: the wake flag stays set
+  (read as not woken), a traffic report stays queued, the requests stay unread (no step this
+  poll), and a transition whose commit failed is kept and retried alone at the next due poll:
+  no `join()`, `leave()` or `radio_restart()` is repeated and no failure's reason is lost. A
+  poll that the lock cut short returns `poll_period_ms`. Its failed takes and gives are counted
+  in `counters.lock_failures`, stored at its next successful take; a change it made before a
+  failed give stands.
+
+```c
+for (;;)                                       /* the polling task, under FreeRTOS */
+{
+  if (rtosal_freertos_wait(owlink_poll(&wifi)))  /* woken early by the port's wake hook */
+  {
+    (void)owlink_wake(&wifi);
+  }
+}
+```
+
+**Where:** one task only, the one that polls (the superloop on bare metal): only
+`owlink_poll()` changes the state, and it reads its own fields without the lock. Never from the
+event callback or a port call (they run inside it), never from an interrupt.
+
+## `owlink_wake()`
+
+```c
+owlink_result_t owlink_wake(owlink_t *m);
+```
+
+Says that something changed (the port saw a Wi-Fi or address event): the next `owlink_poll()`
+runs the state machine at once instead of returning the remaining wait. Only recorded, under the
+lock.
+
+It is for an RTOS task that sleeps until the time `owlink_poll()` returned and is woken early by
+a port's wake hook: once woken, the task calls `owlink_wake()`, then `owlink_poll()` (the loop
+above). Without a hook, an event is seen at the next due poll, at most `poll_period_ms` later.
+
+**The wake hook** (`owlink_wake_fn_t`, `void fn(void *arg)`) is the application's, given to a
+port that sees Wi-Fi events: [`owlink_pico_w_set_wake()`](ports.md#owlink_pico_w_set_wake),
+[`owlink_esp_idf_set_wake()`](ports.md#owlink_esp_idf_set_wake). The port calls it in its event
+context, with the `arg` given with it. It must return at once, never block and never take the
+manager's lock, so it is never `owlink_wake()` itself: it signals the polling task (a semaphore
+or an event group), and that task then calls `owlink_wake()` and `owlink_poll()`. OpenRTOSAL's
+`rtosal_<rtos>_wake` has its shape (`rtosal_wake_fn_t`) and pairs with `rtosal_<rtos>_wait`.
+Port writers: [docs/ports.md](ports.md#writing-a-port).
+
+**Results, in order:**
+
+1. `m` NULL → `OWLINK_ERR_NULL`;
+2. not initialised → `OWLINK_ERR_NOT_INIT`;
+3. the take fails → `OWLINK_ERR_LOCK`: not recorded;
+4. the give fails → `OWLINK_ERR_UNLOCK`: **recorded**, the next `owlink_poll()` runs at once;
+5. `OWLINK_OK`: recorded.
+
+**Where:** any task, the event callback; never an interrupt, and never as the wake hook itself.
+It takes the lock.
+
+## `owlink_get_status()`
+
+```c
+owlink_result_t owlink_get_status(const owlink_t *m, owlink_status_t *out);
+```
+
+Copies the manager's status into `*out` ([`owlink_status_t`](#owlink_status_t)), in one locked
+section. The transitions change the state and the counters in one locked section too, so the
+copy never has the one without the other. The durations are worked out from the copy after the
+lock is given back (it reads the port's `now_ms()`).
+
+`*out` is zeroed first, every byte, whenever `out` isn't NULL. A status that wasn't read is all
+zero: `network_count` 0, `state` `IDLE`. So `network_count` 0 means "not read", and the result
+says why.
+
+**Results, in order:**
+
+1. `out` NULL → `OWLINK_ERR_NULL`, nothing written;
+2. `*out` is zeroed, then: `m` NULL → `OWLINK_ERR_NULL`; not initialised →
+   `OWLINK_ERR_NOT_INIT`; the take fails → `OWLINK_ERR_LOCK`. In all three `*out` stays zeroed;
+3. the give fails → `OWLINK_ERR_UNLOCK`: **`*out` is filled**, a full and consistent copy;
+4. `OWLINK_OK`: filled.
+
+```c
+owlink_status_t st;
+owlink_result_t result = owlink_get_status(&wifi, &st);
+
+if ((result == OWLINK_OK) || (result == OWLINK_ERR_UNLOCK))
+{
+  printf("%s on %s\n", owlink_state_name(st.state), st.ssid);   /* st was read */
+}
+```
+
+**Where:** any task, the event callback; never an interrupt. It takes the lock.
+
+## `owlink_get_info()`
+
+```c
+owlink_result_t owlink_get_info(const owlink_t *m, owlink_info_t *out);
+```
+
+Asks the port's `info()` for the connection details: the address, the RSSI and the channel,
+where the port has them ([`owlink_info_t`](#owlink_info_t)). They are read live, without the
+manager's lock: across a change of networks they can belong to the other network. A port shows
+the address only when its link reading would count it.
+
+**Results, in order:**
+
+1. `out` NULL → `OWLINK_ERR_NULL`, nothing written;
+2. `*out` is zeroed, then: `m` NULL → `OWLINK_ERR_NULL`;
+3. not initialised → `OWLINK_ERR_NOT_INIT`;
+4. `OWLINK_OK`: the port's `info()` filled what it has.
+
+It takes no lock, so it never returns `OWLINK_ERR_LOCK` or `OWLINK_ERR_UNLOCK`.
+
+**Where:** any task the port's `info()` allows ([Where to call what](#where-to-call-what)), the
+event callback; never an interrupt.
+
+## `owlink_is_connected()`
+
+```c
+bool owlink_is_connected(const owlink_t *m);
+```
+
+True in `CONNECTED` only. A predicate, not a result: it is false also when it can't tell (`m`
+NULL, not initialised, or the lock's take failed), and `owlink_get_status()` says which. It takes
+the lock and ignores a failed give (it returns what it read).
+
+**Where:** any task, the event callback; never an interrupt.
+
+## `owlink_report_no_traffic()`
+
+```c
+owlink_result_t owlink_report_no_traffic(owlink_t *m, uint32_t connection);
+```
+
+The application's own check (a probe of the gateway or of a host on the LAN) saw no traffic on
+connection `connection`. A link can report connected and carry no traffic (a hung driver, an
+access point that lost its own link): only the application's traffic shows it, so the
+application checks and reports, and the manager rejoins and, after repeated failures, restarts
+the radio. What to probe and how: the README's [Checking traffic](../README.md#checking-traffic).
+
+**The connection's number:** `connection` names the connection the probe ran on: the `CONNECTED`
+event's `connection`, or `owlink_status_t.connection` taken when the probe started (0 outside
+`CONNECTED`). Every entry to `CONNECTED` gets a new number, from 1; `stop()` and changes of
+networks don't restart the count, so an old number never comes back (until the count wraps,
+after 2^32 − 1 connections; 0 is never a connection's number). `owlink_init()` starts it over.
+
+**Recorded only while `CONNECTED` with that connection current:** `OWLINK_OK` means recorded,
+queued for the next due `owlink_poll()`, not carried out yet. Outside `CONNECTED` the report is
+`OWLINK_ERR_NOT_CONNECTED`. A probe that spanned a reconnect, even to the same network, is
+`OWLINK_ERR_STALE`: nothing is recorded; probe again with the new number.
+
+**Carried out** by the next due poll while the link still reads `UP`: `leave()`, `DISCONNECTED`
+and `FAILED` with `OWLINK_REASON_NO_TRAFFIC`, then the backoff and a rejoin (with a list, of the
+next network). When the link's own reading leaves `CONNECTED` first, the report ends with that
+connection. `NO_TRAFFIC` counts towards a radio restart, and a connection made after it doesn't
+reset that count until [`owlink_report_traffic_ok()`](#owlink_report_traffic_ok). The last
+report wins: a later report about the connection replaces one not yet carried out.
+
+```c
+/* In the application's own task, every 30 s or so: */
+owlink_status_t st;
+owlink_result_t result;
+
+(void)owlink_get_status(&wifi, &st);           /* not read: zeroed, so connection 0 */
+uint32_t connection = st.connection;           /* taken when the probe starts */
+bool ok = probe_gateway(5000);                 /* a request and its reply, 5 s at most */
+
+if (ok)
+{
+  result = owlink_report_traffic_ok(&wifi, connection);
+}
+else
+{
+  result = owlink_report_no_traffic(&wifi, connection);
+}
+if ((result == OWLINK_ERR_NOT_CONNECTED) || (result == OWLINK_ERR_STALE))
+{
+  /* not connected, or a new connection since: probe the current one */
+}
+```
+
+**Results, in order:**
+
+1. `m` NULL → `OWLINK_ERR_NULL`;
+2. not initialised → `OWLINK_ERR_NOT_INIT`;
+3. the take fails → `OWLINK_ERR_LOCK` (checked before the state: a failing lock outside
+   `CONNECTED` gives `OWLINK_ERR_LOCK`);
+4. not `CONNECTED` → `OWLINK_ERR_NOT_CONNECTED`;
+5. `connection` isn't the current connection's number → `OWLINK_ERR_STALE`;
+6. `OWLINK_OK`: recorded.
+
+A failed give after 4, 5 or 6 gives `OWLINK_ERR_UNLOCK`; the report is then recorded only in
+case 6.
+
+**Where:** any task, a port call, the event callback; on bare metal the superloop; never an
+interrupt. It takes the lock.
+
+## `owlink_report_traffic_ok()`
+
+```c
+owlink_result_t owlink_report_traffic_ok(owlink_t *m, uint32_t connection);
+```
+
+The application's check passed on connection `connection`: after a `NO_TRAFFIC` failure the
+escalation count starts over, as connecting normally does. Report it whenever a probe passes
+after a failed one (reporting every passing probe does no harm). The next due `owlink_poll()`
+applies it right after it reads the link (a report made during that read counts), whatever the
+reading.
+
+It is numbered, recorded and checked as
+[`owlink_report_no_traffic()`](#owlink_report_no_traffic): the same results in the same order,
+the same contexts, and the last report wins.
+
+## `owlink_status_lines()`
+
+```c
+#include "owlink_status.h"
+
+owlink_result_t owlink_status_lines(const owlink_t *m, owlink_line_fn emit,
+                                    void *ctx);
+```
+
+Passes the status of `m` to `emit`, one line per call: `emit(ctx, line)`. Each line has no line
+ending and is valid only during the call ([`owlink_line_fn`](#owlink_line_fn)); the password
+never appears. It reads the status with `owlink_get_status()` and the connection details with
+`owlink_get_info()`, and `emit` runs without the manager's lock. It formats with `snprintf()`
+into a 128-byte line buffer on the stack, in its own file: a firmware that doesn't call it
+doesn't link it. For example:
+
+```text
+State       : BACKOFF for 3 s
+SSID        : MyNetwork
+IP          : none
+Last failure: AUTH_FAILED (code 202), 3 s ago
+Hint        : check the password (a weak signal can cause this too)
+Joins       : 2 attempts, 1 connected, 1 failures
+Disconnects : 1
+Restarts    : 0 radio restarts
+Next retry  : in 1.4 s
+```
+
+| Line | When |
+|---|---|
+| `State       : <state> for <n> s` | always: the state's name and the whole seconds in it |
+| `SSID        : <ssid>` | always: the network in use or tried next; with several networks `SSID        : <ssid> (<i> of <count>)`, its place in the list from 1 |
+| `IP          : <a.b.c.d>`, or `IP          : none` | always, from the port's `info()` |
+| `RSSI        : <n> dBm` | where the port reports it |
+| `Channel     : <n>` | where the port reports it |
+| `Last failure: <REASON> (code <raw>), <n> s ago` | after a failure: its reason, the platform's code and its age; with several networks and its network known, `Last failure: <REASON> (code <raw>) on <ssid>, <n> s ago`; before any failure, `Last failure: none` |
+| `Hint        : <text>` | after a failure that has one ([`owlink_reason_hint()`](#owlink_reason_hint)) |
+| `Joins       : <a> attempts, <c> connected, <f> failures` | always |
+| `Disconnects : <n>` | always |
+| `Restarts    : <n> radio restarts` | always |
+| `Lock        : <n> failures` | when the polling task's lock failed (`counters.lock_failures` above 0) |
+| `Next retry  : in <s>.<tenths> s` | in `BACKOFF` |
+
+**Results, in order:**
+
+1. `m` or `emit` NULL → `OWLINK_ERR_NULL`, nothing emitted;
+2. otherwise the result of `owlink_get_status()`:
+   - `OWLINK_ERR_NOT_INIT`, after one line: `Status      : not initialised`;
+   - `OWLINK_ERR_LOCK`, after one line: `Status      : unavailable (lock)`;
+   - `OWLINK_ERR_UNLOCK` and `OWLINK_OK`, after every line (the status was read).
+
+`owlink_get_info()`'s own result is ignored: details it couldn't read stay zeroed (`IP` none, no
+`RSSI` or `Channel` line).
+
+**Where:** any task the port's `info()` allows ([Where to call what](#where-to-call-what)), the
+event callback; never an interrupt. It takes the lock (in `owlink_get_status()`) and calls the
+port's `info()` and `now_ms()`.
+
+## `owlink_reason_hint()`
+
+```c
+const char *owlink_reason_hint(owlink_reason_t reason);
+```
+
+What to check after a failure that needs the user, or NULL. The status lines show it as `Hint`.
+
+| Reason | Hint |
+|---|---|
+| `OWLINK_REASON_AUTH_FAILED` | check the password (a weak signal can cause this too) |
+| `OWLINK_REASON_AP_NOT_FOUND` | check that the access point is on and in range |
+| `OWLINK_REASON_CONNECT_FAILED` | check the password and the access point |
+| `OWLINK_REASON_JOIN_TIMEOUT` | check the password, the access point and the signal |
+| `OWLINK_REASON_NO_TRAFFIC` | check the router, or the address the application checks |
+
+A join timeout gets a hint because a platform that can't classify join failures (the UNO R4
+WiFi) reports them all as `JOIN_TIMEOUT`. Every other reason, a value out of range included,
+gives NULL. The strings are constants. **Where:** anywhere.
+
+## `owlink_result_name()`
+
+```c
+const char *owlink_result_name(owlink_result_t result);
+```
+
+The code's name without its prefix: `"OK"` for `OWLINK_OK`, `"ERR_NULL"` for `OWLINK_ERR_NULL`,
+and so on to `"ERR_PLATFORM"`; `"?"` for a value out of range, a negative one included. A
+constant string. **Where:** anywhere.
+
+## `owlink_state_name()`
+
+```c
+const char *owlink_state_name(owlink_state_t state);
+```
+
+The state's name without its prefix (`"IDLE"` for `OWLINK_STATE_IDLE`, `"STARTING"`, …), for
+logs and the status lines; `"?"` for a value out of range, a negative one included. **Where:**
+anywhere.
+
+## `owlink_reason_name()`
+
+```c
+const char *owlink_reason_name(owlink_reason_t reason);
+```
+
+The reason's name without its prefix (`"NONE"` for `OWLINK_REASON_NONE`, `"AUTH_FAILED"`, …);
+`"?"` for a value out of range, a negative one included. **Where:** anywhere.
+
+## `owlink_event_name()`
+
+```c
+const char *owlink_event_name(owlink_event_id_t id);
+```
+
+The event's name without its prefix (`"STARTED"` for `OWLINK_EVENT_STARTED`, `"JOINING"`, …);
+`"?"` for a value out of range, a negative one included. **Where:** anywhere.
+
+## Types
+
+### Macros
+
+| Macro | Value | Meaning |
+|---|---|---|
+| `OWLINK_DEFAULT_POLL_PERIOD_MS` | 50 | `poll_period_ms`'s default, and what `owlink_poll()` returns for a NULL or uninitialised manager |
+| `OWLINK_SSID_MAX_LEN` | 32 | the longest SSID, in bytes (IEEE 802.11); a longer one is `OWLINK_ERR_SSID`. The status's SSID fields hold `OWLINK_SSID_MAX_LEN + 1` bytes |
+| `OWLINK_PASSWORD_MAX_LEN` | 64 | the longest password, in bytes (a WPA2 key as 64 hex digits); a longer one is `OWLINK_ERR_PASSWORD` |
+| `OWLINK_NETWORKS_MAX` | 255 | the most networks a list holds; more, or none, is `OWLINK_ERR_NETWORKS` |
+
+### `owlink_config_t`
+
+`owlink_config_defaults()` fills it; a NULL configuration in `owlink_init()` gives the same.
+`owlink_init()` copies it, and an invalid value is `OWLINK_ERR_CONFIG`.
+
+| Field | Default | Meaning | Valid |
+|---|---|---|---|
+| `poll_period_ms` | 50 | how often the link is read: `owlink_poll()`'s longest wait | not 0 |
+| `start_timeout_ms` | 5000 | the longest time in `STARTING` without the interface up; then `FAILED` with `DRIVER_ERROR` | not 0 |
+| `join_timeout_ms` | 20000 | the longest time in `JOINING` without an address; then `FAILED` with `DHCP_TIMEOUT` (associated), a failure the platform still shows, or `JOIN_TIMEOUT` | not 0 |
+| `recovery_timeout_ms` | 20000 | the longest time in `RECOVERING` without the link back; then `FAILED` with `RECOVERY_TIMEOUT` | not 0 |
+| `backoff_base_ms` | 1000 | the first retry delay | not 0, at most `backoff_max_ms` |
+| `backoff_max_ms` | 30000 | the longest retry delay | at least `backoff_base_ms` |
+| `jitter_pct` | 50 | each delay is drawn uniformly from the nominal ± this % | at most 100 |
+| `restart_after_failures` | 5 | restartable failures before a radio restart | any; 0 = never |
+| `leave_timeout_ms` | 300 | the longest a join waits while the port reads `LEAVING` | any; 0 = no wait |
+
+- **Backoff:** the delay before the next attempt is drawn from nominal ± `jitter_pct` %, with
+  nominal = min(`backoff_max_ms`, `backoff_base_ms` × 2^n) and n the earlier failures since the
+  last connection, `stop()` or change of networks: 1, 2, 4, 8, 16, 30, 30 s… by default, each
+  ±50 %. A `FAILED` event carries the delay in `retry_ms`.
+- **Escalation:** `JOIN_TIMEOUT`, `ASSOC_FAILED`, `DHCP_TIMEOUT`, `RECOVERY_TIMEOUT`,
+  `DRIVER_ERROR` and `NO_TRAFFIC` count towards `restart_after_failures`; when the count reaches
+  it, the manager calls the port's `radio_restart()` after the backoff (`RADIO_RESTARTED`). The
+  count starts over on connecting (after a `NO_TRAFFIC` failure, only once traffic is reported
+  OK), after each restart, on `stop()` and on a change of networks. The rest:
+  [Transitions](../README.md#transitions).
+- **`LEAVING`:** a port reads `OWLINK_LINK_LEAVING` while its `leave()` of an association hasn't
+  finished: the driver hasn't yet handled the disassociation, whose late event would end a join
+  started now. Where a join is due (`STARTING`, and `BACKOFF` once its delay is over) the manager
+  holds the join until the reading changes or `leave_timeout_ms` has passed. The wait is a state
+  the manager polls, never a delay. The port's next `join()` ends `LEAVING`; where no join is
+  due, `LEAVING` reads as `DOWN`.
+
+### `owlink_status_t`
+
+What [`owlink_get_status()`](#owlink_get_status) copies.
+
+| Field | Meaning |
+|---|---|
+| `state` | the state ([`owlink_state_t`](#owlink_state_t)) |
+| `time_in_state_ms` | the time in that state |
+| `has_failure` | a failure has happened since `owlink_init()` |
+| `last_reason`, `last_raw` | the latest failure (the latest entry to `BACKOFF`): its reason and the platform's code |
+| `failure_age_ms` | the time since the latest failure; 0 without one |
+| `next_retry_ms` | in `BACKOFF`, the time to the next attempt (0 once due); else 0 |
+| `counters` | [`owlink_counters_t`](#owlink_counters_t) |
+| `ssid` | a copy of the network in use or tried next |
+| `network` | its index in the list, from 0 |
+| `network_count` | the networks in the list, 1 or more; 0 when the status wasn't read |
+| `failure_ssid` | a copy of the latest failure's network; "" when unknown (after a change of networks) or before any failure |
+| `network_change_pending` | a change of networks is recorded and not carried out yet ([storage](#owlink_set_network)) |
+| `connection` | in `CONNECTED`, the connection's number, which a traffic report names ([numbering](#owlink_report_no_traffic)); 0 in every other state |
+
+The durations are 64-bit, on the manager's clock: milliseconds since `owlink_init()`, made by
+adding up the differences between `now_ms()` readings, so it runs on past `now_ms()`'s 2^32 wrap
+(49.7 days) and a state can last any time. The timers use the same clock.
+
+### `owlink_counters_t`
+
+Counts since `owlink_init()`; `stop()` and changes of networks keep them.
+
+| Field | Counts |
+|---|---|
+| `join_attempts` | join attempts started (`JOINING` events) |
+| `join_successes` | `JOINING` that ended in `CONNECTED` |
+| `failures` | entries to `BACKOFF` (`FAILED` events) |
+| `disconnects` | exits from `CONNECTED` |
+| `radio_restarts` | radio restarts: code in another task that must react to one watches this |
+| `lock_failures` | the polling task's lock takes and gives that failed (the hook returned false), early calls of `owlink_poll()` included; stored at its next successful take, so a reading can lag |
+| `failures_by_reason` | failures by reason, indexed by `owlink_reason_t` (`OWLINK_REASON_COUNT` entries) |
+| `has_connected` | it has connected since `owlink_init()` |
+| `last_connect_ms` | the manager's clock at the latest entry to `CONNECTED` |
+
+### `owlink_info_t`
+
+What [`owlink_get_info()`](#owlink_get_info) reads from the port. It zeroes the structure first:
+a flag left false means the port doesn't report that detail, or has none now.
+
+| Field | Meaning |
+|---|---|
+| `has_ip`, `ip[4]` | the address, in network order: `ip[0]` is the first number |
+| `has_rssi`, `rssi_dbm` | the signal, in dBm |
+| `has_channel`, `channel` | the channel |
+
+### `owlink_network_t`
+
+One network: `ssid`, and `password` (NULL for an open network), as `owlink_init()` takes them.
+The strings are kept as pointers, so they must stay as they are while the manager uses them
+([`owlink_init_networks()`](#owlink_init_networks), [`owlink_set_network()`](#owlink_set_network)).
+
+### `owlink_state_t`
+
+| State | Meaning |
+|---|---|
+| `OWLINK_STATE_IDLE` | not started |
+| `OWLINK_STATE_STARTING` | waiting for the interface to come up (at start, and after a radio restart) |
+| `OWLINK_STATE_JOINING` | association, authentication and DHCP |
+| `OWLINK_STATE_CONNECTED` | joined with an address |
+| `OWLINK_STATE_RECOVERING` | the link was interrupted; the driver rejoins or renews the address by itself |
+| `OWLINK_STATE_BACKOFF` | waiting before the next attempt |
+
+`OWLINK_STATE_COUNT` is the number of states. The transitions:
+[Transitions](../README.md#transitions).
+
+### `owlink_reason_t`
+
+Why the manager left a state, kept apart from the state itself, with the platform's raw code
+beside it.
+
+| Reason | When | Counts towards a restart | Hint |
+|---|---|---|---|
+| `OWLINK_REASON_NONE` | no failure | | |
+| `OWLINK_REASON_AUTH_FAILED` | a wrong password, or a weak signal | no | yes |
+| `OWLINK_REASON_AP_NOT_FOUND` | no access point with the SSID | no | yes |
+| `OWLINK_REASON_ASSOC_FAILED` | the access point refused the association | yes | no |
+| `OWLINK_REASON_CONNECT_FAILED` | a join failure the platform can't classify (also a failure without a usable reason, or a link reported lost, before the join finished) | no | yes |
+| `OWLINK_REASON_DHCP_TIMEOUT` | associated, but no address within `join_timeout_ms` | yes | no |
+| `OWLINK_REASON_JOIN_TIMEOUT` | no association within `join_timeout_ms` | yes | yes |
+| `OWLINK_REASON_LINK_LOST` | an established link dropped (the link reads `DOWN`, or a failure without a usable reason); also `LINK_INTERRUPTED`'s reason when the driver rejoins | no | no |
+| `OWLINK_REASON_IP_LOST` | the address went while the link stayed: `LINK_INTERRUPTED`'s reason, DHCP renews | no | no |
+| `OWLINK_REASON_RECOVERY_TIMEOUT` | the driver's own recovery didn't finish within `recovery_timeout_ms` | yes | no |
+| `OWLINK_REASON_DRIVER_ERROR` | the driver refused a call (`join()` couldn't start), or the interface didn't come up within `start_timeout_ms` or went off | yes | no |
+| `OWLINK_REASON_NO_TRAFFIC` | the application saw no traffic on the connection ([`owlink_report_no_traffic()`](#owlink_report_no_traffic)) | yes | yes |
+
+`AUTH_FAILED`, `AP_NOT_FOUND` and `CONNECT_FAILED` never restart anything and leave the count as
+it is. `OWLINK_REASON_COUNT` is the number of reasons.
+
+### `owlink_event_t`
+
+An event, passed to the [callback](#owlink_event_cb_t): one per transition, each implying the
+state it enters; leaving `CONNECTED` also raises `DISCONNECTED` first. `CONNECTED` is the only
+event that means connected. The fields that don't apply to an event are `NONE` / 0.
+
+| Field | With | Else |
+|---|---|---|
+| `id` | the event (`owlink_event_id_t`, below) | |
+| `reason` | `FAILED`: the failure. `LINK_INTERRUPTED`: `LINK_LOST` (the driver rejoins) or `IP_LOST` (DHCP renews). `DISCONNECTED`: the reason of the event that follows (`NONE` before `STOPPED` and `NETWORK_CHANGED`) | `NONE` |
+| `raw` | `FAILED`, and the `DISCONNECTED` before it: the platform's code | 0 |
+| `retry_ms` | `FAILED`: the time until the next attempt | 0 |
+| `connection` | `CONNECTED`: the connection's number for the traffic reports, a new one on every entry | 0 |
+| `ssid` | every event, never NULL: `STARTED` and `NETWORK_CHANGED` the network they join first; every other event the network the manager was on when the transition began (`FAILED` the one that failed, `STOPPED` and a `DISCONNECTED` the one it left). A copy, valid only during the callback | |
+
+The events (`owlink_event_id_t`; `OWLINK_EVENT_COUNT` is their number):
+
+| Event | When | Enters |
+|---|---|---|
+| `OWLINK_EVENT_STARTED` | `start()` carried out, from `IDLE` | `STARTING` (the interface wait) |
+| `OWLINK_EVENT_JOINING` | a join attempt started (`join()` called; when it couldn't start, a `FAILED` with `DRIVER_ERROR` follows at once) | `JOINING` |
+| `OWLINK_EVENT_CONNECTED` | joined with an address, from `JOINING` or `RECOVERING` | `CONNECTED` |
+| `OWLINK_EVENT_LINK_INTERRUPTED` | in `CONNECTED` the link or the address went, and the driver recovers by itself: a disconnect, not a failure | `RECOVERING` |
+| `OWLINK_EVENT_FAILED` | a failure | `BACKOFF`, until `retry_ms` has passed |
+| `OWLINK_EVENT_RADIO_RESTARTED` | repeated failures restarted the radio, after the backoff (already done when the event comes) | `STARTING` |
+| `OWLINK_EVENT_INTERFACE_OFF` | the backoff ended with the interface off | `STARTING` |
+| `OWLINK_EVENT_STOPPED` | `stop()` carried out | `IDLE` |
+| `OWLINK_EVENT_DISCONNECTED` | left `CONNECTED`, the "went offline" edge: raised just before the event of the transition that left it (`LINK_INTERRUPTED`, `FAILED`, `STOPPED` or `NETWORK_CHANGED`), with its reason and raw. A `RECOVERING` that then fails raises none: the link was already down | (none of its own) |
+| `OWLINK_EVENT_NETWORK_CHANGED` | a change of networks carried out while running | `STARTING`, joining the new list's first network |
+
+### `owlink_event_cb_t`
+
+```c
+typedef void (*owlink_event_cb_t)(void *user, const owlink_event_t *event);
+```
+
+The event callback, set with [`owlink_set_event_cb()`](#owlink_set_event_cb). It is called once
+per event, from inside `owlink_poll()`, in the task that calls `owlink_poll()`, with the lock
+released and after the port call the transition makes (so on `RADIO_RESTARTED` the radio has
+already been restarted). `event`, and the string its `ssid` points to, are valid only during the
+call: copy what you keep. `user` is the one given to `owlink_set_event_cb()`.
+
+It runs in the polling task, so it only logs, sets state or calls the manager's thread-safe
+functions (the requests, the traffic reports, `owlink_get_status()`); it never drives something
+another task owns (a CLI session, a socket), and it never calls `owlink_poll()`. A request it
+makes waits for the next due poll.
+
+```c
+static void on_wifi_event(void *user, const owlink_event_t *ev)
+{
+  (void)user;
+  switch (ev->id)
+  {
+  case OWLINK_EVENT_CONNECTED:              /* online: ev->connection for the traffic reports */
+    break;
+  case OWLINK_EVENT_DISCONNECTED:           /* offline: ev->reason says why */
+    break;
+  case OWLINK_EVENT_FAILED:
+    printf("WIFI FAILED reason=%s code=%ld retry_ms=%lu ssid=%s\n",
+           owlink_reason_name(ev->reason), (long)ev->raw, (unsigned long)ev->retry_ms, ev->ssid);
+    break;
+  default:                                  /* log only */
+    break;
+  }
+}
+```
+
+### `owlink_line_fn`
+
+```c
+typedef void (*owlink_line_fn)(void *ctx, const char *line);
+```
+
+Receives one status line from [`owlink_status_lines()`](#owlink_status_lines), with the `ctx`
+given there: no line ending, valid only during the call.
+
+### `owlink_t`
+
+The manager. Caller-owned, so it can be static; its fields are private (read them with
+`owlink_get_status()`). A running manager must not be copied.
+
+### Port-facing types
+
+`owlink_port_t`, the link reading (`owlink_link_t`, `owlink_link_status_t`) and the hook types
+(`owlink_lock_fn_t`, `owlink_wake_fn_t`) are for port writers:
+[docs/ports.md](ports.md#writing-a-port), and the README's
+[Port contract](../README.md#port-contract-owlink_port_t). In short:
+
+- A port fills `owlink_port_t`: seven functions (`join`, `leave`, `link_status`,
+  `radio_restart`, `now_ms`, `rand32`, `info`) and a `ctx` passed back to each as its first
+  argument. `owlink_init()` copies it. The manager calls them from `owlink_poll()`, except
+  `now_ms()` (also from `owlink_init()` and `owlink_get_status()`) and `info()` (from
+  `owlink_get_info()`), and never with its lock held. A port knows no RTOS and takes no lock for
+  the manager.
+- `link_status()` fills an `owlink_link_status_t`: the link (`OWLINK_LINK_OFF`, `DOWN`,
+  `JOINING`, `NO_IP`, `UP`, `FAILED`, `LEAVING`), a `reason` with `FAILED` (with `JOINING`, a
+  failure the platform still shows from before, on MicroPython's ESP32, taken as the attempt's
+  result if the join times out), and `raw`, the platform's own code, which the status lines show.
+  `LEAVING`: under [`owlink_config_t`](#owlink_config_t).
+- The lock hook: [`owlink_set_lock()`](#owlink_set_lock). The wake hook:
+  [`owlink_wake()`](#owlink_wake).

@@ -198,9 +198,9 @@ static void esp32_info(void *ctx, owlink_info_t *out)
   }
 }
 
-bool owlink_arduino_port(owlink_port_t *port)
+owlink_result_t owlink_arduino_port(owlink_port_t *port)
 {
-  bool ok = false;
+  owlink_result_t result = OWLINK_ERR_NULL;
 
   if (port != NULL)
   {
@@ -234,11 +234,15 @@ bool owlink_arduino_port(owlink_port_t *port)
       port->now_ms = esp32_now_ms;
       port->rand32 = esp32_rand32;
       port->info = esp32_info;
-      ok = true;
+      result = OWLINK_OK;
+    }
+    else
+    {
+      result = OWLINK_ERR_PLATFORM; /* Network.begin() or the registration refused */
     }
   }
 
-  return ok;
+  return result;
 }
 
 #endif /* ARDUINO_ARCH_ESP32 */

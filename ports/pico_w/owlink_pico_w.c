@@ -215,9 +215,9 @@ static void pico_netif_changed(struct netif *netif, netif_nsc_reason_t reason,
 }
 #endif
 
-bool owlink_pico_w_set_wake(owlink_wake_fn_t fn, void *arg)
+owlink_result_t owlink_pico_w_set_wake(owlink_wake_fn_t fn, void *arg)
 {
-  bool ok = false;
+  owlink_result_t result = OWLINK_ERR_UNSUPPORTED;
 
 #if OWLINK_PICO_W_WAKE
   /* The hook and the registration under one hold of the core lock: added twice, the
@@ -232,17 +232,19 @@ bool owlink_pico_w_set_wake(owlink_wake_fn_t fn, void *arg)
     s_netif_cb_added = true;
   }
   cyw43_arch_lwip_end();
-  ok = true;
+  result = OWLINK_OK;
 #else
   (void)fn;
   (void)arg;
 #endif
 
-  return ok;
+  return result;
 }
 
-void owlink_pico_w_port(owlink_port_t *port)
+owlink_result_t owlink_pico_w_port(owlink_port_t *port)
 {
+  owlink_result_t result = OWLINK_ERR_NULL;
+
   if (port != NULL)
   {
     (void)memset(port, 0, sizeof(*port));
@@ -255,5 +257,8 @@ void owlink_pico_w_port(owlink_port_t *port)
     port->now_ms = pico_now_ms;
     port->rand32 = pico_rand32;
     port->info = pico_info;
+    result = OWLINK_OK;
   }
+
+  return result;
 }

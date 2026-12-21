@@ -316,9 +316,9 @@ esp_netif_t *owlink_esp_idf_create_sta_netif(void)
   return s_netif;
 }
 
-bool owlink_esp_idf_port(owlink_port_t *port)
+owlink_result_t owlink_esp_idf_port(owlink_port_t *port)
 {
-  bool ok = false;
+  owlink_result_t result = OWLINK_ERR_NULL;
   esp_err_t err = ESP_ERR_INVALID_ARG;
 
   if (port != NULL)
@@ -326,13 +326,26 @@ bool owlink_esp_idf_port(owlink_port_t *port)
     if (s_netif == NULL)
     {
       err = ESP_ERR_INVALID_STATE; /* owlink_esp_idf_create_sta_netif() first */
+      result = OWLINK_ERR_NOT_INIT;
     }
     else
     {
       err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
+      if (err == ESP_OK)
+      {
+        result = OWLINK_OK;
+      }
+      else if (err == ESP_ERR_WIFI_NOT_INIT)
+      {
+        result = OWLINK_ERR_NOT_INIT; /* esp_wifi_init() first */
+      }
+      else
+      {
+        result = OWLINK_ERR_PLATFORM;
+      }
     }
 
-    if (err == ESP_OK)
+    if (result == OWLINK_OK)
     {
       (void)memset(port, 0, sizeof(*port));
       port->ctx = NULL;
@@ -343,14 +356,13 @@ bool owlink_esp_idf_port(owlink_port_t *port)
       port->now_ms = esp_now_ms;
       port->rand32 = esp_rand32;
       port->info = esp_info;
-      ok = true;
     }
   }
 
-  if (!ok)
+  if (result != OWLINK_OK)
   {
     ESP_LOGE(TAG, "port init failed: %s", esp_err_to_name(err));
   }
 
-  return ok;
+  return result;
 }

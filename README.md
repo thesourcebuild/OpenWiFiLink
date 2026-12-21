@@ -10,9 +10,9 @@ own check sees no traffic on a link that still reports connected, it rejoins, an
 driver that keeps "connecting" still reaches the radio restart. The network can be changed
 while it runs.
 
-- **Core:** `src/owlink.{h,c}`, plain C99 with static memory (MISRA C:2012 rules 15.5
-  and 17.2: one `return` per function, no recursion). Runs from a bare-metal superloop or
-  an RTOS task.
+- **Core:** `src/owlink.{h,c}` and `src/owlink_result.h` (the result codes), plain C99 with
+  static memory (MISRA C:2012 rules 15.5 and 17.2: one `return` per function, no
+  recursion). Runs from a bare-metal superloop or an RTOS task.
 - **Port rules:** `src/owlink_map.{h,c}`, the platforms' codes and the ports' rules
   as pure functions.
 - **Status lines:** `src/owlink_status.{h,c}`, the status as text lines for a
@@ -23,6 +23,10 @@ while it runs.
   ESP32 drivers: the same states, transitions, reasons, backoff, escalation and status lines.
 - **Tests:** `tests/test_owlink.c` and `tests/test_owlink.py` implement every
   row of [SCENARIOS.md](SCENARIOS.md).
+- **Docs:** [docs/api.md](docs/api.md), each function with its results and rules;
+  [docs/ports.md](docs/ports.md), each port's setup and limits, and writing a port.
+
+What changed in each version, and how to upgrade: [CHANGELOG.md](CHANGELOG.md).
 
 It keeps the connection; it doesn't provision. The SSID and password come from the
 application, and `owlink_set_network()` hands it new ones at runtime (after provisioning,
@@ -240,16 +244,27 @@ resets.
 ```c
 static owlink_t wifi;
 owlink_port_t port;
+owlink_result_t result;
 
-owlink_pico_w_port(&port);                               /* 1. the port */
-owlink_init(&wifi, &port, NULL, SSID, PASSWORD);         /* NULL: the default config */
-owlink_set_event_cb(&wifi, on_wifi_event, NULL);         /* optional: log, notify */
-cyw43_arch_enable_sta_mode();                            /* 2. the boot bring-up */
-owlink_start(&wifi);
-for (;;)
+result = owlink_pico_w_port(&port);                      /* 1. the port */
+if (result == OWLINK_OK)
 {
-  uint32_t wait_ms = owlink_poll(&wifi);                 /* 3. bare metal: every pass */
-  /* RTOS: rtosal_<rtos>_wait(wait_ms), owlink_wake() when woken (see Locks and waking) */
+  result = owlink_init(&wifi, &port, NULL, SSID, PASSWORD); /* NULL: the default config */
+}
+if (result != OWLINK_OK)
+{
+  printf("Wi-Fi: %s\n", owlink_result_name(result));     /* e.g. ERR_SSID */
+}
+else
+{
+  (void)owlink_set_event_cb(&wifi, on_wifi_event, NULL); /* optional: log, notify */
+  cyw43_arch_enable_sta_mode();                          /* 2. the boot bring-up */
+  (void)owlink_start(&wifi);
+  for (;;)
+  {
+    uint32_t wait_ms = owlink_poll(&wifi);               /* 3. bare metal: every pass */
+    /* RTOS: rtosal_<rtos>_wait(wait_ms), owlink_wake() when woken (see Locks and waking) */
+  }
 }
 
 static void on_wifi_event(void *user, const owlink_event_t *ev)
@@ -270,6 +285,16 @@ static void on_wifi_event(void *user, const owlink_event_t *ev)
 }
 ```
 
+- **Results:** every function that can fail returns `owlink_result_t`: `OWLINK_OK` (0), or
+  the one `OWLINK_ERR_*` code that names the cause (`OWLINK_ERR_SSID`, `OWLINK_ERR_LOCK`,
+  ...); `owlink_result_name()` gives its name for a log (`ERR_SSID`). Compare a result with
+  `OWLINK_OK` or a code; never use it as a bool, since `OWLINK_OK` is 0 and `!f()` or
+  `if (f())` reads it the wrong way round. A call that fails changes nothing, except one
+  whose only failure was giving the lock back (`OWLINK_ERR_UNLOCK`: the call took effect,
+  see [Locks and waking](#locks-and-waking-rtos)). Check at least the setup:
+  `owlink_init()` and the port's own setup call. Each function's results, in the order it checks them,
+  and its rules: [docs/api.md](docs/api.md). `owlink_poll()` (the wait) and
+  `owlink_is_connected()` (a predicate) return no result.
 - **Bring-up:** the application brings the interface up once at boot, after the port is
   initialised (an event-driven port registers its handlers there) and before
   `owlink_start()`. After an escalation the port does it in `radio_restart()`.
@@ -279,7 +304,9 @@ static void on_wifi_event(void *user, const owlink_event_t *ev)
   remaining time, so a superloop can call it on every pass. After `owlink_wake()` (safe from
   any task) the next call runs at once: an RTOS task that blocks until the returned time
   calls it when the port's wake hook wakes it early on a Wi-Fi event (see
-  [Locks and waking](#locks-and-waking-rtos)).
+  [Locks and waking](#locks-and-waking-rtos)). For a NULL or uninitialised manager it
+  returns the default poll period, `OWLINK_DEFAULT_POLL_PERIOD_MS` (50), so a loop that
+  waits what it returns never spins.
 - **Requests:** `start()` / `stop()` only set one field under the lock (the application's,
   see [Locks and waking](#locks-and-waking-rtos); none on bare metal; the last call wins);
   the next due `poll()` carries it out. Safe from any task and from the callback. So are
@@ -321,8 +348,10 @@ static void on_wifi_event(void *user, const owlink_event_t *ev)
   (a copy of the network in use or tried next), its index `network` (from 0) and
   `network_count`, `failure_ssid` (the latest failure's network, "" when unknown after a
   change of networks), `network_change_pending` and `connection` (the latest connection's
-  number). `owlink_get_info()` asks the port for the address, RSSI and channel, live: across
-  a change of networks they can belong to the other one.
+  number). It zeroes the copy first, so a status it couldn't read (`OWLINK_ERR_NULL`,
+  `OWLINK_ERR_NOT_INIT`, `OWLINK_ERR_LOCK`) has `network_count` 0, and the result says why.
+  `owlink_get_info()` asks the port for the address, RSSI and channel, live: across a change
+  of networks they can belong to the other one.
 - **Status lines:** `owlink_status_lines(&wifi, emit, ctx)` passes the status to
   `emit(ctx, line)` one line at a time, without line endings (the password never appears):
 
@@ -342,12 +371,15 @@ static void on_wifi_event(void *user, const owlink_event_t *ev)
   user can act on (`owlink_reason_hint()`), Next retry only in `BACKOFF`. With several
   networks the SSID line gives the place in the list (`SSID        : Office (2 of 3)`), a
   `Lock        : n failures` line follows Restarts when the polling task's lock failed
-  (`counters.lock_failures`), and a status that couldn't be read (the lock failed) prints one
-  line, `Status      : unavailable (lock)`. With several networks
-  the failure line the network that failed (`Last failure: AUTH_FAILED (code 202) on Home,
-  3 s ago`), when it is known. It formats with `snprintf()` into a 128-byte buffer on the
-  stack (the status itself takes about 200 bytes), in its own file: a firmware that doesn't
-  call it doesn't link it. In MicroPython, `status_lines(wifi)` returns the same lines.
+  (`counters.lock_failures`). A status that couldn't be read prints one line instead: an
+  uninitialised manager `Status      : not initialised`, a failed take of the lock
+  (`OWLINK_ERR_LOCK`) `Status      : unavailable (lock)`. It returns `owlink_get_status()`'s
+  result, or `OWLINK_ERR_NULL`, with nothing printed, for a NULL manager or `emit`. With
+  several networks the failure line names the network that failed (`Last failure:
+  AUTH_FAILED (code 202) on Home, 3 s ago`), when it is known. It formats with `snprintf()`
+  into a 128-byte buffer on the stack (the status itself takes about 200 bytes), in its own
+  file: a firmware that doesn't call it doesn't link it. In MicroPython,
+  `status_lines(wifi)` returns the same lines.
 - **Clock:** the manager keeps its own 64-bit millisecond clock, adding up the differences
   between `now_ms()` readings, so time in state and failure age run on past the 2^32 wrap
   of `now_ms()` (49.7 days). The timers use the same clock.
@@ -356,11 +388,11 @@ static void on_wifi_event(void *user, const owlink_event_t *ev)
 `poll_period_ms` 50, `start_timeout_ms` 5000, `join_timeout_ms` 20000,
 `recovery_timeout_ms` 20000, `backoff_base_ms` 1000, `backoff_max_ms` 30000, `jitter_pct`
 50, `restart_after_failures` 5 (0 = never), `leave_timeout_ms` 300 (0 = no wait). `init()`
-rejects a zero period, timeout or
-base, a base above the maximum, and a jitter above 100 %. It also rejects an SSID of 0 or
-more than 32 bytes and a password of more than 64 (`OWLINK_SSID_MAX_LEN`,
-`OWLINK_PASSWORD_MAX_LEN`): drivers copy them into fixed fields, the cyw43 driver without
-checking the SSID's length. A NULL password is an open network, the spelling every port
+returns `OWLINK_ERR_CONFIG` for a zero period, timeout or base, a base above the maximum,
+or a jitter above 100 %. It returns `OWLINK_ERR_SSID` for an SSID that is NULL or of 0 or
+more than 32 bytes, and `OWLINK_ERR_PASSWORD` for a password of more than 64
+(`OWLINK_SSID_MAX_LEN`, `OWLINK_PASSWORD_MAX_LEN`): drivers copy them into fixed fields, the
+cyw43 driver without checking the SSID's length. A NULL password is an open network, the spelling every port
 understands; an empty string is passed to the driver as it is (the Pico SDK then joins with
 WPA2 and an empty key, which fails).
 
@@ -373,20 +405,26 @@ reports; the manager rejoins and, after repeated failures, restarts the radio.
 ```c
 /* In the application's own task, every 30 s or so, while connected: */
 owlink_status_t st;
-owlink_get_status(&wifi, &st);
+(void)owlink_get_status(&wifi, &st);           /* zeroed if it can't be read: connection 0 */
 uint32_t connection = st.connection;           /* taken when the probe starts; 0: not connected */
 bool ok = probe_gateway(5000);                 /* a request and its reply, 5 s at most */
-bool recorded = ok ? owlink_report_traffic_ok(&wifi, connection)
-                   : owlink_report_no_traffic(&wifi, connection);
-if (!recorded) { /* not connected, or a new connection since: probe the current one */ }
+owlink_result_t result = ok ? owlink_report_traffic_ok(&wifi, connection)
+                            : owlink_report_no_traffic(&wifi, connection);
+if ((result == OWLINK_ERR_NOT_CONNECTED) || (result == OWLINK_ERR_STALE))
+{
+  /* not connected, or a new connection since: probe the current one */
+}
 ```
 
-- A report is recorded only while `CONNECTED` and only for the current connection: a probe
-  that spans a reconnect, even to the same network, changes nothing (the call returns
-  false; probe again with the new number, from the status or the `CONNECTED` event). True
-  means recorded: queued for the next due `poll()`, which applies an OK right after it reads
-  the link (a report made during that read counts). The status shows `connection` 0 outside
-  `CONNECTED`; the numbers keep counting across `stop()` and changes of networks.
+- A report is recorded only while `CONNECTED` and only for the current connection. Outside
+  `CONNECTED` it returns `OWLINK_ERR_NOT_CONNECTED`; a probe that spans a reconnect, even to
+  the same network, returns `OWLINK_ERR_STALE`: both change nothing (probe again with the new
+  number, from the status or the `CONNECTED` event). `OWLINK_OK` means recorded: queued for
+  the next due `poll()`, which applies an OK right after it reads the link (a report made
+  during that read counts). When the lock hook fails to give the lock back, a report
+  returns `OWLINK_ERR_UNLOCK`, and is recorded only if it would have been `OWLINK_OK`
+  ([docs/api.md](docs/api.md#owlink_report_no_traffic)). The status shows `connection` 0
+  outside `CONNECTED`; the numbers keep counting across `stop()` and changes of networks.
 - Make the check a request and its reply (an HTTP `HEAD`, a DNS query), with a timeout: a
   socket that becomes writable doesn't prove traffic, as a failed connect can be writable.
 - No traffic: at the next due `poll()`, `leave()`, `DISCONNECTED` and `FAILED NO_TRAFFIC`,
@@ -404,14 +442,15 @@ if (!recorded) { /* not connected, or a new connection since: probe the current 
 
 ```c
 static const owlink_network_t networks[] = {{"Home", "home-pass"}, {"Phone", "phone-pass"}};
-owlink_init_networks(&wifi, &port, NULL, networks, 2U);
+owlink_result_t result = owlink_init_networks(&wifi, &port, NULL, networks, 2U);
 ```
 
 The list is kept as a pointer, like `owlink_init()`'s strings: it, its entries and their
 strings stay as they are while the manager uses them (static data). It holds 1 to 255
-networks (`OWLINK_NETWORKS_MAX`; the count is a `size_t`, checked before it is narrowed). It
-starts with the first network; how it moves on is under **Networks** above. A manager must
-not be copied while it runs.
+networks (`OWLINK_NETWORKS_MAX`; the count is a `size_t`, checked before it is narrowed):
+another count returns `OWLINK_ERR_NETWORKS`, a NULL list `OWLINK_ERR_NULL`, and the first
+bad entry `OWLINK_ERR_SSID` or `OWLINK_ERR_PASSWORD`. It starts with the first network; how
+it moves on is under **Networks** above. A manager must not be copied while it runs.
 
 ### Changing the network
 
@@ -422,8 +461,10 @@ escalation start over, the counters stay. In `IDLE` the change is made with no e
 `stop()` or `start()` requested with it is carried out first. A request counts when that
 poll's requests branch commits (also one made during that branch's `leave()`); one made
 from any other port call (`join()`, `link_status()`) or a callback waits for the next due
-poll. An invalid network returns false and changes nothing (an earlier pending change
-stays).
+poll. An invalid network returns `OWLINK_ERR_SSID` or `OWLINK_ERR_PASSWORD` (a list also
+`OWLINK_ERR_NULL` or `OWLINK_ERR_NETWORKS`) and changes nothing: an earlier pending change
+stays. So does a failed take of the lock (`OWLINK_ERR_LOCK`). `OWLINK_OK` means recorded;
+so does `OWLINK_ERR_UNLOCK` (see [Locks and waking](#locks-and-waking-rtos)).
 
 The strings are kept as pointers. Storage that the current or a pending configuration still
 references stays borrowed and must stay as it is. Once `owlink_get_status()` shows
@@ -467,9 +508,9 @@ asyncio.create_task(owlink.run(wifi))              # the only poller from here o
   ends in `JOIN_TIMEOUT` and is retried.
 - MicroPython 1.24 or later is recommended. On the Pico W its `wlan.ipconfig()` shows
   whether DHCP has bound the address, which `Cyw43Link` uses after a switch of networks
-  (`NO_IP` until bound, as the Pico W port). Before 1.24 a switch can show a stale
-  `CONNECTED`, then either `IP_LOST` or a silent change of address; when the new network's
-  DHCP never answers, the stale address stays.
+  (`NO_IP` until bound, as [the Pico W port](docs/ports.md#pico-w)). Before 1.24 a switch can
+  show a stale `CONNECTED`, then either `IP_LOST` or a silent change of address; when the
+  new network's DHCP never answers, the stale address stays.
 - SSIDs and passwords can't hold a NUL (a C string can't), and `None` is the open network.
 
 ## Locks and waking (RTOS)
@@ -480,33 +521,44 @@ else is needed. Under an RTOS:
 - **The lock:** the application guards the manager with `owlink_set_lock(&wifi, fn, arg)`,
   after `owlink_init()` (which clears it) and before another task uses the manager.
   `owlink_set_lock()` tests the lock once, locking and unlocking it straight away, and keeps
-  it only when both work: a NULL or broken mutex makes it return false at once instead of
-  leaving the manager unprotected. **Call it from the task that will poll, once the kernel
-  is running:** an RTOS only lets a running task wait on a mutex. Create the mutex wherever
-  you like. On ThreadX, for one, the usual setup function `tx_application_define()` runs
-  before any thread exists, so the test lock fails there (`TX_WAIT_ERROR`) and
-  `owlink_set_lock()` returns false: create the mutex there, and call `owlink_set_lock()` at
-  the start of the polling thread. `fn(arg, true)` takes the lock, waiting as long as it takes; `fn(arg, false)` gives it
+  it only when both work: a NULL or broken mutex makes it return `OWLINK_ERR_LOCK` at once
+  instead of leaving the manager unprotected (the lock it had stays; none after init).
+  **Call it from a task, once the kernel is running** (normally the task that will poll;
+  the ESP-IDF example calls it in `app_main`, which is a task too): an RTOS only lets a
+  running task wait on a mutex. Create the mutex wherever you like. On ThreadX, for one, the
+  usual setup function `tx_application_define()` runs before any thread exists, so the test
+  lock fails there (`TX_WAIT_ERROR`) and `owlink_set_lock()` returns `OWLINK_ERR_LOCK`:
+  create the mutex there, and call `owlink_set_lock()` at the start of the polling thread.
+  `fn(arg, true)` takes the lock, waiting as long as it takes; `fn(arg, false)` gives it
   back; each returns true when done. The manager never nests it and never holds it across a
   port call or the event callback, so a plain mutex is enough; it is never taken from an
   interrupt.
 - **The wake:** a port that sees Wi-Fi events calls a wake hook, `fn(arg)`, when something
   changed: `owlink_pico_w_set_wake()`, `owlink_esp_idf_set_wake()`. The hook signals the
-  polling task (a task notification, a semaphore, a queue, an event group: the application
-  chooses); it must return at once, never block and never take the manager's lock (so it
-  isn't `owlink_wake()` itself). The woken task calls `owlink_wake()`, and its next
+  polling task (OpenRTOSAL's wake, a semaphore or an event group: the application chooses);
+  it must return at once, never block and never take the manager's lock (so it isn't
+  `owlink_wake()` itself). The woken task calls `owlink_wake()`, and its next
   `owlink_poll()` runs at once instead of waiting out the poll period. Without a hook, an
   event is seen at the next poll, at most `poll_period_ms` later.
-- **A lock that fails** (the hook returns false) changes nothing the call needed it for:
-  `owlink_set_network(s)` and the traffic reports return false; `owlink_set_event_cb()`,
-  `owlink_start()`, `owlink_stop()` and `owlink_wake()` do nothing; `owlink_get_status()`
-  gives a zeroed status (`network_count` 0, "not read"); `owlink_is_connected()` is false.
-  In `owlink_poll()` each locked step skips only its own effect (the wake flag stays set, a
-  traffic report stays queued, the requests wait for the next poll, which then waits a poll
-  period), and a transition whose commit failed is kept and retried alone at the next due
-  poll: no `join()`, `leave()` or `radio_restart()` is repeated and no failure's reason is
-  lost. The polling task's failures are counted in `counters.lock_failures`. (A later
-  version turns these into result codes.)
+- **A take that fails** (the hook returns false when taking) changes nothing, and the call
+  returns `OWLINK_ERR_LOCK`: `owlink_set_network(s)`, `owlink_set_event_cb()`,
+  `owlink_start()`, `owlink_stop()`, `owlink_wake()` and the traffic reports record nothing;
+  `owlink_get_status()` gives a zeroed status (`network_count` 0, "not read");
+  `owlink_status_lines()` prints `Status      : unavailable (lock)`; `owlink_is_connected()`
+  is false.
+- **A give that fails** (the hook returns false when giving the lock back) comes after the
+  call has done its work, which stands: the request is recorded, the callback set, the
+  status filled (a traffic report is recorded only if it would have been `OWLINK_OK`). The
+  call returns `OWLINK_ERR_UNLOCK`, which wins over every other code: the lock is in an
+  unknown state. So `OWLINK_ERR_UNLOCK` doesn't mean "nothing happened"; `owlink_set_lock()`'s
+  own trial is the exception, and reports a failed give as `OWLINK_ERR_LOCK`, the hook not
+  kept (its lock may be left held).
+- **The polling task's failures** are counted in `counters.lock_failures` (`owlink_poll()`
+  returns the wait, not a result). In `owlink_poll()` each locked step skips only its own
+  effect (the wake flag stays set, a traffic report stays queued, the requests wait for the
+  next poll, which then waits a poll period), and a transition whose commit failed is kept
+  and retried alone at the next due poll: no `join()`, `leave()` or `radio_restart()` is
+  repeated and no failure's reason is lost.
 
 [OpenRTOSAL](https://github.com/thesourcebuild/OpenRTOSAL), the submodule `lib/OpenRTOSAL`,
 has the adapters for six RTOSes: FreeRTOS, CMSIS-RTOS2, ThreadX, Zephyr, pthread and Win32.
@@ -516,34 +568,47 @@ they pass in directly, and each has a wait for the polling task. With FreeRTOS o
 ```c
 static rtosal_freertos_mutex_t mutex;          /* the lock, in your memory */
 TaskHandle_t self = rtosal_freertos_wake_self();  /* this task: it waits below */
+owlink_result_t result;
 
-owlink_init(&wifi, &port, NULL, SSID, PASSWORD);
-owlink_set_lock(&wifi, rtosal_freertos_lock, rtosal_freertos_mutex_create_static(&mutex));
-if (self != NULL)                              /* NULL before the scheduler runs */
+result = owlink_init(&wifi, &port, NULL, SSID, PASSWORD);
+if (result == OWLINK_OK)                       /* from this task: the kernel runs */
 {
-  owlink_pico_w_set_wake(rtosal_freertos_wake, self);
+  result = owlink_set_lock(&wifi, rtosal_freertos_lock,
+                           rtosal_freertos_mutex_create_static(&mutex));
 }
-owlink_start(&wifi);
-for (;;)                                       /* the task that polls */
+if (result != OWLINK_OK)
 {
-  uint32_t ms = owlink_poll(&wifi);
-  /* ... the task's own work ... */
-  if (rtosal_freertos_wait(ms))                /* woken by the port's hook */
+  printf("Wi-Fi: %s\n", owlink_result_name(result));  /* ERR_LOCK: no mutex, or no kernel */
+}
+else
+{
+  if (self != NULL)                            /* NULL before the scheduler runs */
   {
-    owlink_wake(&wifi);
+    (void)owlink_pico_w_set_wake(rtosal_freertos_wake, self);  /* ERR_UNSUPPORTED: polled only */
+  }
+  (void)owlink_start(&wifi);
+  for (;;)                                     /* the task that polls */
+  {
+    uint32_t ms = owlink_poll(&wifi);
+    /* ... the task's own work ... */
+    if (rtosal_freertos_wait(ms))              /* woken by the port's hook */
+    {
+      (void)owlink_wake(&wifi);
+    }
   }
 }
 ```
 
 OpenRTOSAL's helpers make the mutex: `rtosal_freertos_mutex_create_static()` in your memory, or
 `rtosal_freertos_mutex_create_heap()` from FreeRTOS's heap. Either returns NULL if it fails, and
-then `owlink_set_lock()`'s trial lock fails too, so it returns false. The other RTOSes use
-the same loop with their adapters and helpers (OpenRTOSAL's `CREATING_OBJECTS.md` has the
-tables, and each header a usage block). **On POSIX and Win32 the lock must be a mutex made by
-OpenRTOSAL's helpers** (`rtosal_<host>_mutex_create_static()` / `_create_heap()`); a raw
-`pthread_mutex_t` or `SRWLOCK` no longer works. Where the wait takes an object (ThreadX, Zephyr, POSIX, Win32), check
-the wake isn't NULL before the loop: a wait on NULL returns at once, and the loop would
-spin. **Building:** CMake adds `lib/OpenRTOSAL` and links
+then `owlink_set_lock()`'s trial lock fails too, so it returns `OWLINK_ERR_LOCK`. The other
+RTOSes use the same loop with their adapters and helpers (OpenRTOSAL's `CREATING_OBJECTS.md`
+has the tables, and its [`docs/<rtos>.md`](https://github.com/thesourcebuild/OpenRTOSAL/tree/main/docs)
+each RTOS's setup, lock, wake and wait). **On POSIX and Win32 the lock must be a mutex made
+by OpenRTOSAL's helpers** (`rtosal_<host>_mutex_create_static()` / `_create_heap()`); a raw
+`pthread_mutex_t` or `SRWLOCK` doesn't work. Where the wait takes an object (ThreadX,
+Zephyr, POSIX, Win32), check the wake isn't NULL before the loop: a wait on NULL returns at
+once, and the loop would spin. **Building:** CMake adds `lib/OpenRTOSAL` and links
 `rtosal_<name>` from one compiled target (INTERFACE libraries: the adapter compiles in your
 target with your RTOS's configuration); ESP-IDF adds `lib/OpenRTOSAL` to
 `EXTRA_COMPONENT_DIRS` and `REQUIRES OpenRTOSAL`; elsewhere add
@@ -551,18 +616,20 @@ target with your RTOS's configuration); ESP-IDF adds `lib/OpenRTOSAL` to
 PlatformIO package don't use it.
 
 **Where a hook runs** is the port's to say: the ESP-IDF port calls it in ESP-IDF's
-event-loop task (`rtosal_freertos_wake`); the Pico W port, by its cyw43 arch mode (see
-the Pico W port).
+event-loop task (`rtosal_freertos_wake`, see
+[the ESP-IDF port](docs/ports.md#owlink_esp_idf_set_wake)); the Pico W port, by its cyw43
+arch mode (see [the Pico W port](docs/ports.md#owlink_pico_w_set_wake)).
 
 ## Port contract (`owlink_port_t`)
 
-Function pointers plus a context passed back to each:
+Function pointers plus a context passed back to each. The full contract, with the link
+reading and the lock and wake hooks: [Writing a port](docs/ports.md#writing-a-port).
 
 | Function | Contract |
 |---|---|
 | `join(ssid, password)` | start a join; false when it could not start. Clears what the port kept from the last attempt. Never keeps the `ssid` / `password` pointers after it returns: copy them if the driver needs them later (the manager's strings can change with the network) |
 | `leave()` | leave the network (also an attempt in progress); clears what the port kept |
-| `link_status(&out)` | `OFF`, `DOWN`, `JOINING` (also the driver's own rejoin), `NO_IP`, `UP`, or `FAILED` with a reason and raw code. `LEAVING` while its `leave()` of an association hasn't finished (where it can see that); its next `join()` ends it. After an explicit `join()`, the previous association or address must not count as this join's; what a port can't tell apart, it documents (see each port) |
+| `link_status(&out)` | `OFF`, `DOWN`, `JOINING` (also the driver's own rejoin), `NO_IP`, `UP`, or `FAILED` with a reason and raw code. `LEAVING` while its `leave()` of an association hasn't finished (where it can see that); its next `join()` ends it. After an explicit `join()`, the previous association or address must not count as this join's; what a port can't tell apart, it documents (see each port in [docs/ports.md](docs/ports.md)) |
 | `radio_restart()` | power-cycle the radio, or the closest the platform offers, and bring the station interface up again |
 | `now_ms()` | milliseconds that wrap only at 2^32 |
 | `rand32()` | 32 random bits (the backoff jitter) |
@@ -584,221 +651,17 @@ renumbers fails the build instead of mapping wrongly.
 
 ## Ports
 
-### `ports/pico_w` (Pico SDK, Pico W / Pico 2 W)
+| Port | Platform | Setup call | Details |
+|---|---|---|---|
+| `ports/pico_w` | the Pico SDK on the Pico W / Pico 2 W, bare metal or under FreeRTOS | `owlink_pico_w_port()`; under an RTOS also `owlink_pico_w_set_wake()` | [Pico W](docs/ports.md#pico-w) |
+| `ports/esp_idf` | ESP-IDF v6.1 (FreeRTOS) | `owlink_esp_idf_create_sta_netif()`, `owlink_esp_idf_port()`, `owlink_esp_idf_set_wake()` | [ESP-IDF](docs/ports.md#esp-idf) |
+| `src/owlink_arduino*` | the Arduino ESP32 core 3.0 or later, arduino-pico (Pico W / Pico 2 W), the UNO R4 WiFi | `owlink_arduino_port()` | [Arduino](docs/ports.md#arduino) |
 
-Bare metal: built and tested with `pico_cyw43_arch_lwip_threadsafe_background`, from a
-superloop; no lock. Under an RTOS: the same port, with the application's lock and the
-port's wake hook (**RTOS** below). `ports/pico_w/CMakeLists.txt` defines the INTERFACE library `owlink_pico_w`
-(the core, the port rules, the status lines and this port; it links `pico_rand`). The
-application links a `pico_cyw43_arch_lwip_*` library and provides its `lwipopts.h`.
-
-- `join` = `cyw43_arch_wifi_connect_async()` (WPA2 AES); `leave` = `cyw43_wifi_leave()`;
-- link from `cyw43_tcpip_link_status()` (reports `DOWN`, never `OFF`). From the port's own
-  `join()` until `UP`, `DOWN` means the attempt ended without a code (after a bad password
-  the driver disassociates and resets its join state): `FAILED` with `CONNECT_FAILED`;
-- **before a join, the previous association's end:** `leave()` of an association (the netif
-  link up) owes a `CYW43_EV_DISASSOC`, which resets the driver's join state; had it come
-  after the next join started, it would end that join. So the link reads `LEAVING` until
-  the code falls to `DOWN` (the event handled), and the manager holds the join meanwhile, on
-  its own clock (`leave_timeout_ms`). In the poll mode the events are handled when the
-  application calls `cyw43_arch_poll()` in its loop. When the join comes, a link still
-  flagged up is taken down first (`netif_set_link_down()`, as the driver does on the event),
-  so only this join's link-up counts, also after a same-SSID change of password. An event
-  later than `leave_timeout_ms` can still end the new join: a spurious `CONNECT_FAILED`,
-  then the usual backoff and retry;
-- **after a join of another SSID than the address was bound on**, the address counts once
-  DHCP has bound it. lwIP keeps the netif's address across a link-down and asks for it again
-  at each link-up, so `cyw43_tcpip_link_status()` would report `UP` with the previous
-  network's address; until DHCP binds it on the new network, 3 reads `NO_IP`. A join of
-  another SSID ends the old network's claim at once, so A, then B (never seen `UP`), then A
-  again checks A's join too. Same-SSID rejoins, the driver's own included, count at once as
-  before; with DHCP off (a static address) nothing changes. The rule is pure
-  (`owlink_cyw43_link()` in `owlink_map.c`), host-tested;
-- `radio_restart` = `cyw43_deinit()` (the chip powered off, the driver reset) +
-  `cyw43_arch_enable_sta_mode()` (powered up, firmware reloaded). lwIP stays up: the netif
-  is removed and re-added, connections bound to the old address end, a listen PCB on any
-  address survives. The LED on the Pico W is a CYW43 pin, so it goes off too: an
-  application that uses it writes it again on `RADIO_RESTARTED`;
-- **a chip that doesn't power up** fails the next `join()` (`DRIVER_ERROR`), but the cyw43
-  driver (1.1.0, pico-sdk 2.3.0) keeps the SPI bus it claimed for the failed bring-up: each
-  later bring-up claims one more PIO state machine and two more DMA channels, and a Debug
-  build asserts. So such a chip doesn't recover without a reset. Upstream:
-  [georgerobotics/cyw43-driver#181](https://github.com/georgerobotics/cyw43-driver/issues/181);
-- `now_ms` = `to_ms_since_boot()`, `rand32` = `get_rand_32()`; RSSI from
-  `cyw43_wifi_get_rssi()`, the address read under `cyw43_arch_lwip_begin()` (shown only when
-  it counts, as above); no channel;
-- **blocking:** `radio_restart()`, while the chip powers up and loads its firmware (the
-  SDK's calls).
-
-**RTOS** (example [examples/pico/freertos](examples/pico/freertos), FreeRTOS):
-
-- **lock:** the application's, with `owlink_set_lock()` or an extension
-  (`owlink_set_lock(&wifi, rtosal_freertos_lock, mutex)`). The port's join tracker is read and changed only under
-  `cyw43_arch_lwip_begin()`, so `info()` (the status lines) is safe from another task too;
-- **`owlink_pico_w_set_wake(fn, arg)`:** the port calls `fn(arg)` from lwIP's netif
-  callback on each change of the station's link or address: link up or down (the old
-  network's disassociation too, which ends `LEAVING`), the DHCP bind (also of the same
-  address as before), and the netif removed and added by a radio restart. A failed join
-  (wrong password, no network) doesn't touch the netif: the next poll, at most
-  `poll_period_ms` later, sees it. It needs `#define LWIP_NETIF_EXT_STATUS_CALLBACK 1` in
-  `lwipopts.h` (without it, it returns false and does nothing), and `cyw43_arch_init()`
-  before it;
-- **where the hook runs**, always with lwIP's lock held. In every mode also inside the
-  port's own calls, on the polling task (`join()`, `radio_restart()`,
-  `cyw43_arch_enable_sta_mode()`): a wake of the polling task by itself only costs one
-  extra check. Beyond that, by the cyw43 arch library:
-  - `pico_cyw43_arch_lwip_sys_freertos`: tasks only, so `rtosal_freertos_wake`. **The mode
-    for a FreeRTOS application**, as the SDK's docs say;
-  - `pico_cyw43_arch_lwip_threadsafe_background`: the async context's low-priority
-    interrupt **or** any task that releases the outermost cyw43 lock, so the hook can't
-    know its context. Fine on bare metal (set a flag); under FreeRTOS no adapter of the
-    extension fits: poll without a wake, or write a hook that checks the context
-    (`portCHECK_IF_IN_ISR()`);
-  - `pico_cyw43_arch_lwip_poll`: inside `cyw43_arch_poll()`, wherever the application
-    calls it;
-- `cyw43_arch_init()` runs in a task under FreeRTOS (the SDK needs the scheduler), then
-  `owlink_pico_w_port()`. The port waits for nothing; `radio_restart()` blocks in the SDK's
-  calls, as above.
-
-### `ports/esp_idf` (ESP-IDF v6.1, FreeRTOS)
-
-The manager runs in its own task, which blocks until the time `owlink_poll()` returns or
-until the port's wake hook signals an event. `owlink_esp_idf_set_wake(fn, arg)` has the
-port call `fn(arg)` on each of the station's Wi-Fi events (start, stop, connected,
-disconnected) and IP events (got or lost the address), in ESP-IDF's event-loop task. With
-OpenRTOSAL's FreeRTOS adapter (its component, `lib/OpenRTOSAL`, `REQUIRES OpenRTOSAL`):
-
-```c
-static rtosal_freertos_mutex_t mutex;
-TaskHandle_t self = rtosal_freertos_wake_self();   /* in the task that waits */
-
-owlink_set_lock(&wifi, rtosal_freertos_lock, rtosal_freertos_mutex_create_static(&mutex));
-if (self != NULL)
-{
-  owlink_esp_idf_set_wake(rtosal_freertos_wake, self);
-}
-for (;;)
-{
-  if (rtosal_freertos_wait(owlink_poll(&wifi)))
-  {
-    owlink_wake(&wifi);
-  }
-}
-```
-
-The port takes no lock of its own: an application that uses the manager from more than one
-task enables one, as above. The FreeRTOS wake uses the task's notification
-`RTOSAL_FREERTOS_NOTIFY_INDEX` (0 by default; another index for the whole build with
-`idf_build_set_property(COMPILE_DEFINITIONS "RTOSAL_FREERTOS_NOTIFY_INDEX=1" APPEND)` in
-the project's `CMakeLists.txt`). The example prints its status lines from the same task, on
-`esp_timer`'s clock, checked on each pass. Create the station netif with
-`owlink_esp_idf_create_sta_netif()` instead of `esp_netif_create_default_wifi_sta()`
-(after `esp_netif_init()` and `esp_event_loop_create_default()`), then call
-`owlink_esp_idf_port()` right after `esp_wifi_init()`, before `esp_wifi_set_mode()`
-and `esp_wifi_start()`.
-
-- **Build:** the component is `ports/esp_idf/owlink/` (named after its folder): the
-  core, the port rules, the status lines and this port (the lock and the wake come from
-  OpenRTOSAL's own component). Its folder holds only its
-  `CMakeLists.txt`: ESP-IDF counts every file under a component's folder as the
-  component's, so the other ports, the tests and the examples stay out of it.
-- **No NVS:** the port sets `esp_wifi_set_storage(WIFI_STORAGE_RAM)`, so the configuration
-  (the mode included) stays in RAM and no join writes flash. `nvs_flash_init()` stays in
-  the application: with the default sdkconfig the driver itself uses NVS.
-- **Events:** `owlink_esp_idf_create_sta_netif()` registers the handler (for
-  `WIFI_EVENT`, any id) before it creates the netif, whose own handlers come after it.
-  ESP-IDF runs an event's handlers in registration order (its event loop docs, "Handler
-  Registration and Handler Dispatch Order"), so the port records "not associated" before
-  the netif's disconnect handler clears the address, and never reads "associated, no
-  address" in between (which would be a false `IP_LOST`). The handler only records, under a
-  spinlock: `STA_START` / `STA_STOP`, `STA_CONNECTED`, and `STA_DISCONNECTED` with its
-  reason. A reason 8 never replaces a kept failure. The port's own `join()` and `leave()`
-  record "not associated" and clear a kept failure before the driver call, and `join()`
-  records the SSID it joins: a `STA_CONNECTED` or `STA_DISCONNECTED` naming another SSID (a
-  late event of the previous network, or any after `leave()`) changes nothing; one without a
-  usable SSID (none, or longer than 32 bytes) is taken, so a real failure is never dropped
-  for it. A `leave()` of an association is pending until a `STA_DISCONNECTED` (or the next
-  `join()`) comes, and the link reads `LEAVING` meanwhile: the manager holds the next join,
-  polling, up to `leave_timeout_ms`, so the previous session's late events can't reach it.
-  One that comes later than that and names the same SSID (a same-SSID change of password,
-  or A, B and A again) can't be told from the new join's: it can make the join look
-  connected for a moment, or fail it once.
-- **Address:** read live with `esp_netif_get_ip_info()` (the lwIP netif's own address), and
-  shown by `info()` only while associated. `IP_EVENT_STA_LOST_IP` isn't used: ESP-IDF posts
-  it only after its lost-IP timer, while lwIP removes the address the moment a lease expires.
-- `join` = `esp_wifi_set_config()` + `esp_wifi_connect()`; `leave` =
-  `esp_wifi_disconnect()`; `radio_restart` = `esp_wifi_stop()` + `esp_wifi_start()`,
-  recording `OFF` first so a stale "up" can't be read before the new `STA_START`;
-- `now_ms` = `esp_timer_get_time() / 1000` (not the tick count, which jumps at its wrap
-  unless the tick is 1 ms), `rand32` = `esp_random()`; RSSI and channel from
-  `esp_wifi_sta_get_ap_info()`;
-- **blocking:** `esp_wifi_stop()` / `esp_wifi_start()` in `radio_restart()`, in the manager's
-  task (the SDK's calls);
-- a Wi-Fi disconnect clears the netif's address, which aborts the TCP connections bound to
-  it: on ESP32 a TCP connection ends at any drop.
-
-### Arduino port (`src/owlink_arduino*`: Arduino ESP32 core 3.0+, arduino-pico, UNO R4 WiFi)
-
-One file per core, each built only on its own board (`ARDUINO_ARCH_ESP32`,
-`ARDUINO_ARCH_RP2040` without mbed, `ARDUINO_UNOWIFIR4`), so all of them sit in `src/`.
-`owlink_arduino_port()` sets the core up: call it in `setup()` before
-`WiFi.mode(WIFI_STA)`. No lock: poll the manager and read its status from `loop()`.
-
-- **ESP32 core (3.0 or later, `#error` before):** `setAutoReconnect(false)`, so the manager
-  owns the joins, except one retry the core makes by itself on the first disconnect after
-  boot, whatever that setting says (the manager's `leave()` cancels it and forgets its
-  association, and an 8 never replaces a kept failure). `persistent(false)`: the
-  configuration stays in RAM, as `WiFi.STA.connect()` sets it on every join. The handler is
-  registered on ESP-IDF's default loop for `WIFI_EVENT` with `ESP_EVENT_ANY_ID` right after
-  `Network.begin()` creates that loop, before `WiFi.mode()` creates the netif, so it runs
-  before the netif's disconnect handler (registration order, as in the ESP-IDF port); not with
-  `WiFi.onEvent()`, whose callbacks come later from the core's queue. The rules are the
-  ESP-IDF port's, the SSID filter and the `LEAVING` reading until a left association's
-  `STA_DISCONNECTED` included. `join` =
-  `WiFi.STA.connect()` (it reports
-  whether the join started; `WiFi.begin()` returns a status that can be the last attempt's;
-  it copies the credentials), `leave` = `WiFi.disconnect()` (waits up to 100 ms while
-  associated), `radio_restart` = `WiFi.mode(WIFI_OFF)` + `WiFi.mode(WIFI_STA)` (not
-  `WiFi.disconnect(true)`, which skips the radio when the disconnect fails), the address
-  live from `WiFi.localIP()` (shown by `info()` only while associated).
-- **arduino-pico:** `WiFi.setTimeout(0)`, so the core's join code makes no retries of its
-  own. `join` = `WiFi.beginNoBlock()`: `WL_IDLE_STATUS` means the core couldn't start the
-  join, and the chip's link code then still shows the previous attempt, so it can't decide.
-  On an open network the core waits for the attempt and also returns `WL_IDLE_STATUS` when it
-  failed: a code that changed during the call is the attempt's, an unchanged one counts as
-  not started (`DRIVER_ERROR`, so a chip that can't start joins still escalates). The core
-  copies the SSID but hands its CYW43 shim the caller's password pointer, which the shim
-  keeps (arduino-pico 6.5.0), so the port passes its own copy (NULL stays NULL: the core
-  joins an open network by a NULL password). `beginNoBlock()` ends and begins the interface
-  each time, and `LwipIntfDev::begin()` zeroes the address before DHCP, so a previous
-  network's address never shows. `leave` = `WiFi.disconnect()`, and while the chip's link
-  code still shows the left association (its disassociation not handled), the link reads
-  `LEAVING`, as in the Pico SDK port; the link from
-  `cyw43_wifi_link_status()` and `WiFi.localIP()` (the core's `WiFi.status()` folds the
-  failure codes into one). `JOIN` without an address is `JOINING`, so a DHCP failure is
-  `JOIN_TIMEOUT`, and a drop is `DOWN` (the core's link-down hook clears the join state: a
-  fresh join each time). `radio_restart` =
-  `WiFi.powerOff()` + `WiFi.powerOn(false)` (the chip power-cycled, lwIP up). The Pico W's
-  LED is a chip pin: a sketch that uses it sets it again after a restart. Blocking:
-  `beginNoBlock()` can wait for one join attempt, `radio_restart()` for the firmware load.
-- **UNO R4 WiFi (WiFiS3):** every call is a serial exchange with the board's ESP32-S3,
-  which runs Arduino's bridge firmware (0.6.1, on Arduino-ESP32 2.0.9); use a 250 ms poll
-  period. The firmware's status is a cached value: 3 on association, 0 after any
-  disconnect whatever the reason, so a failed join can't be classified and ends as
-  `JOIN_TIMEOUT` (a wrong password or a missing access point escalates to
-  `+SOFTRESETWIFI` every five; the status lines' hint covers it). `UP` needs 3 and an
-  address (`+IPSTA`, read live). Before each join the port sends the firmware's
-  `+RECONNECT=0` through WiFiS3's modem transport (WiFiS3 defines the command but has no
-  call for it), so the module doesn't reconnect by itself; a module that doesn't answer it
-  fails the join. `WiFi.begin()` with `setTimeout(0)` returns at once. `radio_restart` =
-  `WiFi.end()` (`+SOFTRESETWIFI`: every socket on the module deleted, then a disconnect;
-  nothing is powered off, but `+RESET` would restart the board's USB-serial bridge too). A
-  sketch with a server ends its server object and begins it again after a restart.
-  `rand32` uses the RA4M1's TRNG through `random(n)` (no `randomSeed()`, which would switch
-  it to `rand()`). If the module stops answering, each call waits WiFiS3's 10 s timeout.
-  WiFiS3 has no TCP keepalive, so a vanished TCP client is noticed only when output to it
-  fails. Whether the firmware's cached 3 or its address survive `disconnect()` into the next
-  `begin()` of another network (the stale-association rule) is checked on the board.
+Each port's page gives its setup and the order of its calls, which of its SDK's calls block,
+where its wake hook runs, and what it can't tell apart. The setup calls return
+`owlink_result_t`, except `owlink_esp_idf_create_sta_netif()` (the netif, or NULL) and
+`owlink_esp_idf_set_wake()` (which can't fail). The rules the ports share
+(`src/owlink_map.{h,c}`) are under [Port rules](docs/ports.md#port-rules).
 
 ## Code mapping
 
@@ -809,10 +672,12 @@ One file per core, each built only on its own board (`ARDUINO_ARCH_ESP32`,
 | UNO R4 status (bridge firmware 0.6.1) | — | 1 | — | 5 | 0, 6 and the rest |
 
 cyw43 1 is `JOINING`, 2 `NO_IP`, 3 `UP` (`NO_IP` after a join of another SSID until DHCP
-binds the address, see the Pico W port); from the port's own `join()` until `UP`, 0 is
-`FAILED` with `CONNECT_FAILED` (the attempt ended without a code, see the Pico W port). The
-UNO R4's 3 is `UP` with an address and `NO_IP` without, 4 is `CONNECT_FAILED` and 255
-`DRIVER_ERROR`. While `JOINING`, the core reads a `LINK_LOST` as `CONNECT_FAILED`.
+binds the address, see [the cyw43 join tracker](docs/ports.md#cyw43-join-tracker)); from
+the port's own `join()` until `UP`, 0 is `FAILED` with `CONNECT_FAILED` (the attempt ended
+without a code, see [the Pico W port](docs/ports.md#pico-w-link-and-radio)). The UNO R4's 3
+is `UP` with an address and `NO_IP` without, 4 is `CONNECT_FAILED` and 255 `DRIVER_ERROR`
+([UNO R4 status](docs/ports.md#uno-r4-status)). While `JOINING`, the core reads a
+`LINK_LOST` as `CONNECT_FAILED`.
 
 ## Tests
 

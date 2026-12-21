@@ -5,7 +5,7 @@
  *        the cyw43 join tracker and the UNO R4 status read.
  *
  * The numbers are the platforms' own; each port checks at compile time that its SDK's
- * names still have them (see README.md).
+ * names still have them. The rules in full: docs/ports.md#port-rules.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -59,20 +59,8 @@ extern "C" {
  *  FAILED with the table's reason (reasons not in the table are LINK_LOST). */
 void owlink_map_esp_reason(uint32_t reason, owlink_link_status_t *out);
 
-/**
- * The ESP32 link record: what the event handlers saw, kept under the port's spinlock.
- * Rules: an 8 never replaces a kept failure; while OFF only STA_START changes anything; UP
- * needs an association and an address. The port's own join() and leave() mark the record
- * not associated and clear the kept failure at once. A CONNECTED or DISCONNECTED event that
- * names another SSID than the port's latest join (a late event of the previous network, or
- * any after leave()) changes nothing; one without a usable SSID (none, or longer than
- * OWLINK_SSID_MAX_LEN) is taken, so a real failure is never dropped for it. A leave() of an
- * association expects that association's DISCONNECTED: until any DISCONNECTED (or the next
- * join) comes, the leave is pending and the link reads LEAVING, so the manager holds the
- * next join (without blocking, up to its leave_timeout_ms) and the previous session's late
- * events can't reach it. A same-SSID event that comes after that time can't be told from
- * the new join's.
- */
+/** The ESP32 link record: what the event handlers saw, kept under the port's spinlock. Its
+ *  rules (kept failures, the SSID filter, a pending leave): docs/ports.md#esp32-link-record */
 typedef struct
 {
   bool started;
@@ -109,25 +97,8 @@ bool owlink_esp_leave_pending(const owlink_esp_record_t *rec);
 void owlink_esp_link(const owlink_esp_record_t *rec, bool has_address,
                      owlink_link_status_t *out);
 
-/**
- * The cyw43 join tracker. cyw43_wifi_join() sets the join state before it returns, but an
- * attempt can end back at 0 without a failure code staying visible (after a bad password
- * the driver disassociates). So from the port's own join() until UP, DOWN means the
- * attempt ended: FAILED with CONNECT_FAILED. After UP, DOWN is DOWN.
- *
- * It also keeps a previous network's address from counting as a new one's. lwIP keeps the
- * netif's address across a link-down, and each link-up asks DHCP for that address again, so
- * cyw43_tcpip_link_status() reports UP as soon as the link is up. After a join of another SSID
- * than the address was last counted on, code 3 counts as UP only once DHCP has bound the
- * address (when DHCP runs on the netif); until then it reads NO_IP. A join of another SSID
- * also ends that ownership at once, so after A, B (never seen UP) and A again, A's join is
- * checked too. Same-SSID rejoins count at once, as before.
- *
- * A leave() of an association owes a disassociation event, which resets the driver's join
- * state: had it come after the next join started, it would end that join. Until the code
- * falls to DOWN (the event handled), the tracker reads LEAVING, so the manager holds the next
- * join without blocking; the port's next arm() ends it.
- */
+/** The cyw43 join tracker: an attempt that ends without a code, a previous network's address
+ *  and a pending leave, told apart. docs/ports.md#cyw43-join-tracker */
 typedef struct
 {
   bool armed;
@@ -137,13 +108,13 @@ typedef struct
   char bound_ssid[OWLINK_SSID_MAX_LEN + 1U]; /* the SSID the address last counted on */
 } owlink_cyw43_join_t;
 
-/** The port's join(), before the driver call: armed, and @p ssid (at most
- *  OWLINK_SSID_MAX_LEN bytes are kept) is the SSID joined. Another SSID than the address
- *  last counted on distrusts the address, and no network owns it any more. */
+/** The port's join(), before the driver call: armed, @p ssid (at most OWLINK_SSID_MAX_LEN
+ *  bytes kept) the SSID joined; another SSID than the address's distrusts the address. */
 void owlink_cyw43_arm(owlink_cyw43_join_t *join, const char *ssid);
-void owlink_cyw43_disarm(owlink_cyw43_join_t *join); /* restart: no event follows */
-/** The port's leave(): disarmed, and @p associated (the link was up, so a disassociation
- *  event will come) makes the tracker read LEAVING until the code falls to DOWN. */
+/** Disarmed: the port's radio restart, after which no event follows. */
+void owlink_cyw43_disarm(owlink_cyw43_join_t *join);
+/** The port's leave(): disarmed; @p associated (a disassociation event will come) makes the
+ *  tracker read LEAVING until the code falls to DOWN. */
 void owlink_cyw43_leave(owlink_cyw43_join_t *join, bool associated);
 /** True after a join of another SSID than the address last counted on, until it counts. */
 bool owlink_cyw43_distrusts(const owlink_cyw43_join_t *join);
@@ -151,18 +122,13 @@ bool owlink_cyw43_distrusts(const owlink_cyw43_join_t *join);
  *  Changes nothing (for the port's info()). */
 bool owlink_cyw43_counts_up(const owlink_cyw43_join_t *join, int32_t code,
                             bool dhcp_running, bool dhcp_bound);
-/** A cyw43 link code as a link reading (codes outside -3..3 are DOWN). @p dhcp_running: DHCP
- *  runs on the station netif; @p dhcp_bound: it has bound the address (a port whose stack
- *  clears the address itself passes false, false). Code 3 that doesn't count is NO_IP, and
- *  the tracker stays armed. While leaving: LEAVING until the code is DOWN, which ends it. */
+/** A cyw43 link code as a link reading (outside -3..3: DOWN); @p dhcp_running / @p dhcp_bound:
+ *  DHCP runs on / has bound the station netif. docs/ports.md#cyw43-join-tracker */
 void owlink_cyw43_link(owlink_cyw43_join_t *join, int32_t code, bool dhcp_running,
                        bool dhcp_bound, owlink_link_status_t *out);
 
-/**
- * A UNO R4 status (the bridge firmware's cached value) and the live address as a link
- * reading: 3 is UP with an address, NO_IP without; 1 AP_NOT_FOUND, 4 CONNECT_FAILED,
- * 5 LINK_LOST, 255 DRIVER_ERROR (all FAILED); 0, 6 and the rest are DOWN.
- */
+/** A UNO R4 status (the bridge firmware's cached value) and the live address as a link
+ *  reading: 3 UP or NO_IP, 1/4/5/255 FAILED, the rest DOWN. docs/ports.md#uno-r4-status */
 void owlink_wl_link(int32_t status, bool has_address, owlink_link_status_t *out);
 
 #ifdef __cplusplus

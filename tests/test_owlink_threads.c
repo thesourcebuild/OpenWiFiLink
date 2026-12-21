@@ -131,7 +131,7 @@ static bool ext_lock_init(void)
 }
 
 /* The adapter itself as the manager's lock hook (no cast): kept, after its trial take. */
-static bool ext_lock_enable(owlink_t *m)
+static owlink_result_t ext_lock_enable(owlink_t *m)
 {
   return owlink_set_lock(m, rtosal_win32_lock, s_mgr_lock);
 }
@@ -229,7 +229,7 @@ static bool ext_lock_init(void)
 }
 
 /* The adapter itself as the manager's lock hook (no cast): kept, after its trial take. */
-static bool ext_lock_enable(owlink_t *m)
+static owlink_result_t ext_lock_enable(owlink_t *m)
 {
   return owlink_set_lock(m, rtosal_pthread_lock, s_mgr_lock);
 }
@@ -483,7 +483,7 @@ static void fresh_manager(void)
   port.now_ms = fp_now_ms;
   port.rand32 = fp_rand32;
   port.info = fp_info;
-  owlink_config_defaults(&cfg);
+  CHECK(owlink_config_defaults(&cfg) == OWLINK_OK);
   cfg.poll_period_ms = POLL_PERIOD_MS;
 
   set_link(OWLINK_LINK_DOWN);
@@ -492,10 +492,10 @@ static void fresh_manager(void)
   s_stop = false;
   test_lock_give();
 
-  CHECK(owlink_init(&s_wifi, &port, &cfg, "TestNet", "secret-pass"));
-  CHECK(ext_lock_enable(&s_wifi)); /* the adapter passes in as the hook */
-  CHECK(owlink_set_lock(&s_wifi, test_lock, ext_lock_object()));
-  owlink_set_event_cb(&s_wifi, on_event, NULL);
+  CHECK(owlink_init(&s_wifi, &port, &cfg, "TestNet", "secret-pass") == OWLINK_OK);
+  CHECK(ext_lock_enable(&s_wifi) == OWLINK_OK); /* the adapter passes in as the hook */
+  CHECK(owlink_set_lock(&s_wifi, test_lock, ext_lock_object()) == OWLINK_OK);
+  CHECK(owlink_set_event_cb(&s_wifi, on_event, NULL) == OWLINK_OK);
 }
 
 /* ------------------------------------------------------------------------------------- */
@@ -514,7 +514,7 @@ static void poller(void)
     test_lock_give();
     if (ext_wait(ms))
     {
-      owlink_wake(&s_wifi);
+      CHECK(owlink_wake(&s_wifi) == OWLINK_OK);
     }
   }
 }
@@ -528,11 +528,12 @@ static bool known_ssid(const char *ssid)
 static void status_reader(void)
 {
   owlink_status_t st;
+  owlink_result_t result;
 
   while (!stop_requested())
   {
-    owlink_get_status(&s_wifi, &st);
-    if ((st.network_count == 0U) || (st.network >= st.network_count) ||
+    result = owlink_get_status(&s_wifi, &st);
+    if ((result != OWLINK_OK) || (st.network_count == 0U) || (st.network >= st.network_count) ||
         (st.state >= OWLINK_STATE_COUNT) || !known_ssid(st.ssid))
     {
       test_lock_take();
@@ -551,38 +552,39 @@ static void requester(void)
 
   while (!stop_requested())
   {
-    owlink_get_status(&s_wifi, &st);
+    CHECK(owlink_get_status(&s_wifi, &st) == OWLINK_OK);
     switch (i % 8U)
     {
     case 0U:
+      /* OK, or the connection already gone (NOT_CONNECTED, STALE): a race, not an error */
       (void)owlink_report_no_traffic(&s_wifi, st.connection);
       break;
     case 1U:
       (void)owlink_report_traffic_ok(&s_wifi, st.connection);
       break;
     case 2U:
-      (void)owlink_set_network(&s_wifi, "NetC", "pass-c");
+      CHECK(owlink_set_network(&s_wifi, "NetC", "pass-c") == OWLINK_OK);
       break;
     case 3U:
-      (void)owlink_set_networks(&s_wifi, list, 2U);
+      CHECK(owlink_set_networks(&s_wifi, list, 2U) == OWLINK_OK);
       break;
     case 4U:
-      owlink_wake(&s_wifi);
+      CHECK(owlink_wake(&s_wifi) == OWLINK_OK);
       break;
     case 5U:
-      owlink_stop(&s_wifi);
+      CHECK(owlink_stop(&s_wifi) == OWLINK_OK);
       break;
     case 6U:
-      owlink_start(&s_wifi);
+      CHECK(owlink_start(&s_wifi) == OWLINK_OK);
       break;
     default:
-      (void)owlink_set_network(&s_wifi, "TestNet", "secret-pass");
+      CHECK(owlink_set_network(&s_wifi, "TestNet", "secret-pass") == OWLINK_OK);
       break;
     }
     i++;
     host_sleep(2U);
   }
-  owlink_start(&s_wifi);
+  CHECK(owlink_start(&s_wifi) == OWLINK_OK);
 }
 
 /* The driver's side: the link flips, and the port's hook wakes the poller each time. */
@@ -659,7 +661,7 @@ static bool wait_for_state(owlink_state_t state, uint32_t limit_ms)
 
   while (!seen && ((host_ms() - start) < limit_ms))
   {
-    owlink_get_status(&s_wifi, &st);
+    CHECK(owlink_get_status(&s_wifi, &st) == OWLINK_OK);
     seen = (st.state == state);
     if (!seen)
     {
@@ -683,7 +685,7 @@ static void test_T01_wake_latency(void)
   printf("T01 the wake reaches the manager before its poll period\n");
   fresh_manager();
   CHECK(thread_start(&poll_thread));
-  owlink_start(&s_wifi);
+  CHECK(owlink_start(&s_wifi) == OWLINK_OK);
   ext_wake();
   CHECK(wait_for_state(OWLINK_STATE_JOINING, 5000U));
 
@@ -724,7 +726,7 @@ static void test_T02_stress(void)
   s_lock_takes = 0;
   s_polls = 0;
   test_lock_give();
-  owlink_start(&s_wifi);
+  CHECK(owlink_start(&s_wifi) == OWLINK_OK);
   for (i = 0; i < 4; i++)
   {
     if (thread_start(&threads[i]))

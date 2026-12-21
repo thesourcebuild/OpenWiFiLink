@@ -166,9 +166,9 @@ static void rp2040_info(void *ctx, owlink_info_t *out)
   }
 }
 
-bool owlink_arduino_port(owlink_port_t *port)
+owlink_result_t owlink_arduino_port(owlink_port_t *port)
 {
-  bool ok = false;
+  owlink_result_t result = OWLINK_ERR_NULL;
 
   if (port != NULL)
   {
@@ -185,10 +185,10 @@ bool owlink_arduino_port(owlink_port_t *port)
     port->now_ms = rp2040_now_ms;
     port->rand32 = rp2040_rand32;
     port->info = rp2040_info;
-    ok = true;
+    result = OWLINK_OK;
   }
 
-  return ok;
+  return result;
 }
 
 #endif /* ARDUINO_ARCH_RP2040 && !ARDUINO_ARCH_MBED */
