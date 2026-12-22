@@ -555,11 +555,14 @@ else is needed. Under an RTOS:
   unknown state. So `OWLINK_ERR_UNLOCK` doesn't mean "nothing happened"; `owlink_set_lock()`'s
   own trial is the exception, and reports a failed give as `OWLINK_ERR_LOCK`, the hook not
   kept (its lock may be left held).
-- **The polling task** takes the lock once per poll (the wake flag, the clock and the
-  requests), once more in `CONNECTED` for a traffic report, and once per transition. Its
-  failures are counted in `counters.lock_failures` (`owlink_poll()` returns the wait, not a
-  result). When the poll's take fails there is no step and the wake flag stays set, and a due
-  poll waits a poll period; when the report's take fails, the report stays queued. A
+- **The polling task** takes the lock once per poll (the wake flag and the requests), before
+  it reads the time, so a take that blocks never makes it decide on an old time; once more in
+  `CONNECTED` for a traffic report; once more on a due poll in `IDLE` without a start when a
+  change of networks is pending; and once per transition. Its failures are counted in
+  `counters.lock_failures` (`owlink_poll()` returns the wait, not a result). When the poll's
+  take fails there is no step and the wake flag stays set, and a due poll waits a poll period;
+  when the report's take fails, the report stays queued; when the `IDLE` change's take fails,
+  the change stays pending for the next due poll. A
   transition whose commit failed is kept and retried alone at the next due poll: no `join()`,
   `leave()` or `radio_restart()` is repeated and no failure's reason is lost.
 

@@ -1,6 +1,6 @@
 {
   "name": "OpenWiFiLink",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "Keeps a Wi-Fi station connected: joins, backoff with jitter, recovery and radio restarts, with a list of networks, network changes at runtime and the application's traffic check. Plain C99 with static memory. ESP32 (Arduino ESP32 core 3.0 or later), Pico W / Pico 2 W (arduino-pico) and UNO R4 WiFi.",
   "keywords": [
     "wifi",

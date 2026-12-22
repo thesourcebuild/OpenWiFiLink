@@ -125,9 +125,9 @@ static uint32_t owlink_since(uint32_t now, uint32_t then)
 
 /* Bring the manager's clock up to the now_ms() reading @p tick and return it. The clock
  * adds up the differences between readings, so it runs on past the 2^32 wrap of now_ms()
- * (49.7 days): a state can last any time. The poller reads now_ms() at least once per poll
- * period, far more often than the wrap. The caller holds the lock (owlink_get_status()
- * reads the clock). */
+ * (49.7 days): a state can last any time. The poll's take stores it up to the previous due
+ * poll, so owlink_get_status() adds two polls' time: polls must come under 2^31 ms apart. The
+ * caller holds the lock (owlink_get_status() reads the clock). */
 static uint64_t owlink_clock_locked(owlink_t *m, uint32_t tick)
 {
   m->clock_ms += (uint64_t)owlink_since(tick, m->tick_ms);
@@ -790,8 +790,8 @@ static bool owlink_step_backoff(owlink_t *m, uint64_t now)
 /* The requests first, in this order: stop, start, a change of networks (@p run and @p change,
  * read in the poll's take); then the state's step. A change of networks is carried out in the
  * commit of STOPPED, STARTED or NETWORK_CHANGED (the latest request, also one made during this
- * poll's leave()), or in the poll's take in IDLE without a start, with no event. True unless
- * a commit failed. */
+ * poll's leave()), or here in IDLE without a start, under the lock, with no event (a failed
+ * take leaves it pending for the next due poll). True unless a commit failed. */
 static bool owlink_step(owlink_t *m, uint64_t now, bool run, bool change, bool *join_deferred)
 {
   if (!run && (m->state != OWLINK_STATE_IDLE))
@@ -828,7 +828,12 @@ static bool owlink_step(owlink_t *m, uint64_t now, bool run, bool change, bool *
       *join_deferred = owlink_step_backoff(m, now);
       break;
     default:
-      /* IDLE: nothing to do until a start request. */
+      /* IDLE without a start: only a pending change of networks to make. */
+      if (change && owlink_poller_lock(m))
+      {
+        owlink_swap_networks_locked(m);
+        owlink_poller_unlock(m);
+      }
       break;
     }
   }
@@ -1291,8 +1296,7 @@ uint32_t owlink_poll(owlink_t *m)
 
   if ((m != NULL) && m->initialised)
   {
-    /* Read before the take: now_ms() is a port call, never made with the lock held. */
-    uint32_t tick = owlink_now(m);
+    uint32_t tick;
     bool woken = false;
     bool read = false;
     bool run = false;
@@ -1300,11 +1304,12 @@ uint32_t owlink_poll(owlink_t *m)
     bool join_deferred = false;
     bool done = false;
     bool due;
-    uint64_t now = 0U;
 
-    /* One take: the wake flag, then on a due poll the clock and the requests. While a commit
-     * is pending only that commit is retried and the flag isn't read; when the take fails
-     * the flag reads as not woken and stays set. */
+    /* One take: the wake flag and the requests, and the clock stored up to the previous
+     * poll's reading. The time is read after it: the take can block, and now_ms() is a port
+     * call, never made with the lock held. While a commit is pending only that commit is
+     * retried and the take isn't made; when the take fails the flag reads as not woken and
+     * stays set. */
     if (!m->commit_pending)
     {
       read = owlink_poller_lock(m);
@@ -1312,23 +1317,17 @@ uint32_t owlink_poll(owlink_t *m)
       {
         woken = m->wake_requested;
         m->wake_requested = false;
-      }
-    }
-    due = !m->polled || woken || (owlink_since(tick, m->poll_ms) >= m->wait_ms);
-    if (read)
-    {
-      if (due)
-      {
-        now = owlink_clock_locked(m, tick);
-        run = m->run_requested;
-        if (!run && (m->state == OWLINK_STATE_IDLE))
+        if (m->polled)
         {
-          owlink_swap_networks_locked(m);
+          (void)owlink_clock_locked(m, m->poll_ms);
         }
+        run = m->run_requested;
         change = m->change_pending;
+        owlink_poller_unlock(m);
       }
-      owlink_poller_unlock(m);
     }
+    tick = owlink_now(m);
+    due = !m->polled || woken || (owlink_since(tick, m->poll_ms) >= m->wait_ms);
 
     if (!due)
     {
@@ -1342,7 +1341,7 @@ uint32_t owlink_poll(owlink_t *m)
       }
       else if (read)
       {
-        done = owlink_step(m, now, run, change, &join_deferred);
+        done = owlink_step(m, owlink_clock_now(m, tick), run, change, &join_deferred);
       }
       else
       {

@@ -507,12 +507,16 @@ waits: the caller waits that long, or calls it again sooner.
 - **Blocking:** the core never waits, but a port call can: each port says which of its SDK's
   calls block ([docs/ports.md](ports.md)).
 - **The lock:** it takes the lock only around the manager's own fields, never across a port
-  call or the callback: once per poll, for the wake flag and, on a due poll, the clock and the
-  requests; once more in `CONNECTED`, for a traffic report, right after the link read; and once
-  per transition, for its commit. An early poll takes it once.
+  call or the callback: once per poll, for the wake flag and the requests, before it reads the
+  time (a take can block, so the time read after it decides whether the poll is due and drives
+  the step); once more in `CONNECTED`, for a traffic report, right after the link read; once
+  more on a due poll in `IDLE` without a start when a change of networks is pending, to make it
+  (with a start pending, `STARTED`'s commit makes it); and once per transition, for its commit.
+  An early poll takes it once, and none while a failed commit is kept.
 - **A failed take:** when the poll's take fails there is no step and the wake flag stays set
   (read as not woken); a due poll returns `poll_period_ms`, an early one the remaining wait.
-  When the report's take fails, the report stays queued and the step goes on. A transition
+  When the report's take fails, the report stays queued and the step goes on. When the `IDLE`
+  change's take fails, the change stays pending and is made at the next due poll. A transition
   whose commit failed is kept and retried alone at the next due poll: no `join()`, `leave()`
   or `radio_restart()` is repeated and no failure's reason is lost. Its failed takes and gives
   are counted in `counters.lock_failures`, stored at its next successful take; a change it made
@@ -904,7 +908,10 @@ What [`owlink_get_status()`](#owlink_get_status) copies.
 
 The durations are 64-bit, on the manager's clock: milliseconds since `owlink_init()`, made by
 adding up the differences between `now_ms()` readings, so it runs on past `now_ms()`'s 2^32 wrap
-(49.7 days) and a state can last any time. The timers use the same clock.
+(49.7 days) and a state can last any time. The timers use the same clock. Between polls,
+`owlink_get_status()` adds the time since the due poll before the latest one, so polls must come
+less than 24.8 days (2^31 ms) apart: keep the poll period, the timeouts and the largest backoff
+with its jitter below that.
 
 ### `owlink_counters_t`
 

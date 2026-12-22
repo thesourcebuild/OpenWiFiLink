@@ -103,6 +103,7 @@ static int s_lock_take_seq;         /* takes since fail_take_at() */
 static bool s_lock_fail_after_port; /* the first take after the next join(), leave() or
                                      * radio_restart() fails: a transition's commit */
 static bool s_lock_fail_next;
+static uint32_t s_take_blocks_ms; /* S35: the next successful take lasts this long */
 static int s_calls_join;
 static int s_calls_leave;
 static int s_calls_restart;
@@ -274,6 +275,8 @@ static bool fp_lock(void *arg, bool lock)
       }
       s_locked = true;
       s_lock_calls++;
+      s_clock += s_take_blocks_ms; /* a take that had to wait for the lock */
+      s_take_blocks_ms = 0U;
     }
   }
   else
@@ -432,6 +435,7 @@ static void reset_at(const owlink_config_t *cfg, uint32_t clock)
   s_lock_take_seq = 0;
   s_lock_fail_after_port = false;
   s_lock_fail_next = false;
+  s_take_blocks_ms = 0U;
   s_calls_join = 0;
   s_calls_leave = 0;
   s_calls_restart = 0;
@@ -1073,6 +1077,15 @@ static void test_S23_long_states(void)
   const uint64_t days60 = 60ULL * 86400000ULL;
   uint64_t before;
   uint64_t age;
+
+  /* The first poll, 30 ms after owlink_init(), and the next one 70 ms later. */
+  reset(NULL);
+  s_clock += 30U;
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(status().time_in_state_ms, 30U);
+  s_clock += 70U;
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(status().time_in_state_ms, 100U);
 
   reset_at(NULL, UINT32_MAX - 5000U);
   connect_now();
@@ -2700,6 +2713,46 @@ static void test_S32_failing_lock(void)
   ASSERT_EQ(state(), OWLINK_STATE_JOINING);
   ASSERT_EQ(takes, 1); /* JOINING, no transition */
 
+  /* IDLE: a due poll makes one take, and one more with a change of networks pending (the
+   * swap, no event); an early poll doesn't swap. */
+  reset(NULL);
+  (void)owlink_poll(&s_mgr);
+  s_clock += 50U;
+  takes = s_lock_take_seq;
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(s_lock_take_seq - takes, 1);
+  ASSERT_EQ(owlink_set_network(&s_mgr, "NetB", "pass-b"), OWLINK_OK);
+  s_clock += 10U;
+  takes = s_lock_take_seq;
+  (void)owlink_poll(&s_mgr);
+  takes = s_lock_take_seq - takes;
+  ASSERT_EQ(takes, 1);
+  ASSERT_TRUE(status().network_change_pending);
+  s_clock += 40U;
+  takes = s_lock_take_seq;
+  (void)owlink_poll(&s_mgr);
+  takes = s_lock_take_seq - takes;
+  ASSERT_EQ(takes, 2);
+  ASSERT_FALSE(status().network_change_pending);
+  ASSERT_TRUE(strcmp(status().ssid, "NetB") == 0);
+  ASSERT_EQ(s_event_count, 0);
+
+  /* IDLE, the swap's take fails: the change stays pending, the poll waits a poll period, and
+   * the next due poll stores the failure and makes the change. */
+  reset(NULL);
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(owlink_set_network(&s_mgr, "NetB", "pass-b"), OWLINK_OK);
+  s_clock += 50U;
+  fail_take_at(2);
+  ASSERT_EQ(owlink_poll(&s_mgr), 50U);
+  ASSERT_TRUE(status().network_change_pending);
+  s_clock += 50U;
+  (void)owlink_poll(&s_mgr);
+  ASSERT_FALSE(status().network_change_pending);
+  ASSERT_EQ(status().counters.lock_failures, 1U);
+  ASSERT_EQ(s_event_count, 0);
+  ASSERT_LOCKING();
+
   /* A failed commit is kept and retried alone: at the restart threshold, one radio_restart()
    * and one RADIO_RESTARTED. */
   ASSERT_EQ(owlink_config_defaults(&cfg), OWLINK_OK);
@@ -3356,6 +3409,43 @@ static void test_S34_port_without_open_networks(void)
   ASSERT_EQ(s_calls_join, 0);
 }
 
+/* S35: a take of the lock that blocks while the clock moves on: the poll decides on the time
+ * read after it. */
+static void test_S35_blocking_take(void)
+{
+  owlink_config_t cfg;
+  uint32_t wait;
+  uint64_t in_state;
+  int link_reads;
+
+  /* 10 ms before the poll is due, the take lasts 15 ms: the poll is due, and runs. */
+  reset(NULL);
+  connect_now();
+  s_clock += 40U;
+  link_reads = s_calls_link;
+  s_take_blocks_ms = 15U;
+  wait = owlink_poll(&s_mgr);
+  ASSERT_EQ(s_calls_link, link_reads + 1);
+  ASSERT_EQ(wait, 50U); /* a full period from after the step, not the 10 ms left before */
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_LOCKING();
+
+  /* 10 ms before the join timeout, the take lasts 15 ms: the timeout is reached at this poll. */
+  ASSERT_EQ(owlink_config_defaults(&cfg), OWLINK_OK);
+  cfg.join_timeout_ms = 1000U;
+  reset(&cfg);
+  join_now();
+  set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 1);
+  in_state = status().time_in_state_ms;
+  ASSERT_TRUE(in_state < 990U);
+  s_clock += 990U - (uint32_t)in_state; /* 990 ms in JOINING */
+  s_take_blocks_ms = 15U;
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(state(), OWLINK_STATE_BACKOFF);
+  ASSERT_EQ(last_event()->reason, OWLINK_REASON_JOIN_TIMEOUT);
+  ASSERT_LOCKING();
+}
+
 int main(void)
 {
   printf("OpenWiFiLink host tests\n");
@@ -3393,6 +3483,7 @@ int main(void)
   RUN(test_S32_failing_lock);
   RUN(test_S33_result_codes);
   RUN(test_S34_port_without_open_networks);
+  RUN(test_S35_blocking_take);
   RUN(test_M01_esp_reasons);
   RUN(test_M02_esp_record);
   RUN(test_M03_arduino_esp32_one_time_retry);

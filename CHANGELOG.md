@@ -3,6 +3,43 @@
 OpenWiFiLink's versions, newest first. From 0.6.0 on, each version has an **Upgrading** list:
 what can break, and how to fix it. Back to the [README](README.md).
 
+## 0.7.2
+
+A fix to 0.7.1's poll under a lock that blocks.
+
+### Fixed
+
+- **A poll whose lock take blocked decided on the time from before the take.** 0.7.1 read
+  `now_ms()` and then took the lock; a take that waited for another task could carry the poll
+  past its deadline, and the poll still returned the wait left before it, or ran its step on
+  the old time (a timeout reached during the take waited for the next poll). The poll now
+  takes the lock first and reads the time after it, as 0.7.0 did, so both the decision whether
+  it is due and the step's timeouts use the time after the take. `now_ms()` is still never
+  called with the lock held.
+- To read the time after the take, that take no longer stores the clock with it: it stores the
+  clock up to the previous poll's reading, and the step works the current time out from it.
+  The change of networks in `IDLE` without a start, which needs a due poll, takes the lock in
+  the step, only when one is pending.
+
+### Upgrading
+
+- Nothing to change in code: the API and the results are the same. Takes per due poll stay at
+  2 in `CONNECTED` and 1 in the other states, plus 1 per transition. A due poll in `IDLE` with
+  a change of networks pending goes from 1 take to 2; a failed second take leaves the change
+  pending for the next due poll.
+- Polls must now come less than 24.8 days (2^31 ms) apart for `owlink_get_status()`'s times to
+  be right (49.7 days before): keep the poll period, the timeouts and the largest backoff with
+  its jitter below that.
+
+### Tests
+
+- S35: a take that blocks while the fake clock moves on. A poll 10 ms before it is due whose
+  take lasts 15 ms runs and returns a full period; 990 ms into a 1000 ms join timeout, it
+  fails with `JOIN_TIMEOUT` at that poll. Both fail on 0.7.1 and pass on 0.7.0.
+- S32: the takes of a due poll in `IDLE` (1, and 2 with a change of networks pending; an early
+  poll doesn't make the change), and a failed take for that change. S23: the time in state
+  from the first poll on.
+
 ## 0.7.1
 
 The polling task takes the lock fewer times: a due poll takes it at most twice, plus once per
