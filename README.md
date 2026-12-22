@@ -516,10 +516,14 @@ asyncio.create_task(owlink.run(wifi))              # the only poller from here o
   can't be told from it and ends so too; the status still shows the code
   (`JOIN_TIMEOUT (code 202)`).
 - MicroPython 1.24 or later is recommended. On the Pico W its `wlan.ipconfig()` shows
-  whether DHCP has bound the address, which `Cyw43Link` uses after a switch of networks
-  (`NO_IP` until bound, as [the Pico W port](docs/ports.md#pico-w)). Before 1.24 a switch can
-  show a stale `CONNECTED`, then either `IP_LOST` or a silent change of address; when the
-  new network's DHCP never answers, the stale address stays.
+  whether DHCP has bound the address, which `Cyw43Link` uses after every join and rejoin
+  (`NO_IP` until bound, as [the Pico W port](docs/ports.md#pico-w)). Before 1.24 a join or
+  rejoin can show a stale `CONNECTED`, then either `IP_LOST` or a silent change of address;
+  when DHCP never answers, the stale address stays.
+- A static address on the Pico W (set with `wlan.ipconfig()` or `wlan.ifconfig()`) is gone
+  after a radio restart: `deinit()`, then `active(True)`, bring the interface up again with
+  DHCP running, as in [the Pico W port](docs/ports.md#pico-w). Set it again on
+  `RADIO_RESTARTED`.
 - SSIDs and passwords can't hold a NUL (a C string can't), and `None` is the open network.
 
 ## Locks and waking (RTOS)

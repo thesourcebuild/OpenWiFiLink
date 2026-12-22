@@ -121,6 +121,14 @@ else
   removed and re-added, connections bound to the old address end, a listen PCB on any address
   survives. The LED on the Pico W is a CYW43 pin, so it goes off too: an application that
   uses it writes it again on `RADIO_RESTARTED`.
+- **A static address.** Each time the driver brings the station interface up
+  (`cyw43_cb_tcpip_init()`: in `cyw43_arch_enable_sta_mode()` at boot, and in the radio
+  restart above), it adds the netif with no address and starts DHCP. So an application with a
+  static address sets it after `cyw43_arch_enable_sta_mode()`, and again on
+  `RADIO_RESTARTED`: under `cyw43_arch_lwip_begin()`, `dhcp_release_and_stop()` then
+  `netif_set_addr()`. With DHCP off, code 3 counts as `UP` at once. Not set again after a
+  restart, DHCP runs: the link reads `NO_IP` until a lease binds, and with no DHCP server the
+  attempt times out.
 - **A chip that doesn't power up** fails the next `join()` (`DRIVER_ERROR`), but the cyw43
   driver (1.1.0, pico-sdk 2.3.0) keeps the SPI bus it claimed for the failed bring-up: each
   later bring-up claims one more PIO state machine and two more DMA channels, and a Debug
