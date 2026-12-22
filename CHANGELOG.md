@@ -3,6 +3,33 @@
 OpenWiFiLink's versions, newest first. From 0.6.0 on, each version has an **Upgrading** list:
 what can break, and how to fix it. Back to the [README](README.md).
 
+## 0.7.3
+
+A fix to 0.7.2's clock for `owlink_get_status()`.
+
+### Fixed
+
+- **`owlink_get_status()`'s times could wrap after a failed lock take, well inside 0.7.2's
+  limit.** To read the time after its lock take, 0.7.2's poll stored the clock only up to the
+  previous due poll, and a poll whose take failed stored nothing; the status then added the
+  time since an older reading. Polls on days 0 and 20 and a failed take on day 40 made the
+  status on day 50 read about 7 hours in the state instead of 50 days. The poll now reads
+  `now_ms()` just before its take and stores the clock up to that reading, as 0.7.1 did; the
+  time read after the take still decides whether the poll is due and drives the step, so
+  0.7.2's fix stands. `now_ms()` is still never called with the lock held.
+
+### Upgrading
+
+- Nothing to change in code: the API, the results and the lock takes are the same.
+  `owlink_get_status()` needs only the poll's successful takes to come less than 49.7 days
+  apart again (0.7.2 asked for 24.8 days, and that wasn't enough).
+- A poll reads `now_ms()` once more: twice for an early poll, before its take and after it.
+
+### Tests
+
+- S23: polls on days 0 and 20, a failed take on day 40, the status on day 50 reads 50 days
+  (fails on 0.7.2, passes on 0.7.1). S18 and S32 count two `now_ms()` reads for an early poll.
+
 ## 0.7.2
 
 A fix to 0.7.1's poll under a lock that blocks.

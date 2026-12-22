@@ -909,9 +909,9 @@ What [`owlink_get_status()`](#owlink_get_status) copies.
 The durations are 64-bit, on the manager's clock: milliseconds since `owlink_init()`, made by
 adding up the differences between `now_ms()` readings, so it runs on past `now_ms()`'s 2^32 wrap
 (49.7 days) and a state can last any time. The timers use the same clock. Between polls,
-`owlink_get_status()` adds the time since the due poll before the latest one, so polls must come
-less than 24.8 days (2^31 ms) apart: keep the poll period, the timeouts and the largest backoff
-with its jitter below that.
+`owlink_get_status()` adds the time since the poll's latest successful take of the lock, which
+stores the clock up to a `now_ms()` reading made just before it: so that time must stay under
+49.7 days.
 
 ### `owlink_counters_t`
 

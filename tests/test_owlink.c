@@ -1014,7 +1014,7 @@ static void test_S18_poll_rate(void)
   s_clock += 10U;
   wait = owlink_poll(&s_mgr);
   ASSERT_EQ(s_calls_link, link_calls);
-  ASSERT_EQ(s_calls_now, now_calls + 1);
+  ASSERT_EQ(s_calls_now, now_calls + 2); /* before the take (the clock) and after it */
   ASSERT_EQ(wait, 40); /* the remaining time */
 
   /* owlink_wake(): the next poll runs at once (the link read), and only that one; the link
@@ -1086,6 +1086,20 @@ static void test_S23_long_states(void)
   s_clock += 70U;
   (void)owlink_poll(&s_mgr);
   ASSERT_EQ(status().time_in_state_ms, 100U);
+
+  /* Polls on days 0 and 20, the poll's take fails on day 40: on day 50 the status still
+   * reads 50 days in IDLE (the clock was stored at day 20's poll, 30 days before). */
+  reset(NULL);
+  (void)owlink_poll(&s_mgr);
+  before = status().time_in_state_ms;
+  s_clock += 20U * 86400000U;
+  (void)owlink_poll(&s_mgr);
+  s_clock += 20U * 86400000U;
+  fail_take_at(1);
+  (void)owlink_poll(&s_mgr);
+  s_clock += 10U * 86400000U;
+  ASSERT_EQ(status().time_in_state_ms, before + 50ULL * 86400000ULL);
+  ASSERT_LOCKING();
 
   reset_at(NULL, UINT32_MAX - 5000U);
   connect_now();
@@ -2626,7 +2640,7 @@ static void test_S32_failing_lock(void)
     wait = owlink_poll(&s_mgr);
     ASSERT_EQ(wait, 40U);
     ASSERT_EQ(s_lock_take_seq - takes, 1);
-    ASSERT_EQ(s_calls_now - now_reads, 1);
+    ASSERT_EQ(s_calls_now - now_reads, 2); /* before the take and after it */
     ASSERT_EQ(s_calls_link, link_reads);
   }
   ASSERT_EQ(s_calls_leave, 0);

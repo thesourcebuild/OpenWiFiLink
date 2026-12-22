@@ -125,9 +125,9 @@ static uint32_t owlink_since(uint32_t now, uint32_t then)
 
 /* Bring the manager's clock up to the now_ms() reading @p tick and return it. The clock
  * adds up the differences between readings, so it runs on past the 2^32 wrap of now_ms()
- * (49.7 days): a state can last any time. The poll's take stores it up to the previous due
- * poll, so owlink_get_status() adds two polls' time: polls must come under 2^31 ms apart. The
- * caller holds the lock (owlink_get_status() reads the clock). */
+ * (49.7 days): a state can last any time. The poll's take stores it up to a reading made just
+ * before that take, far more often than the wrap. The caller holds the lock
+ * (owlink_get_status() reads the clock). */
 static uint64_t owlink_clock_locked(owlink_t *m, uint32_t tick)
 {
   m->clock_ms += (uint64_t)owlink_since(tick, m->tick_ms);
@@ -1305,22 +1305,21 @@ uint32_t owlink_poll(owlink_t *m)
     bool done = false;
     bool due;
 
-    /* One take: the wake flag and the requests, and the clock stored up to the previous
-     * poll's reading. The time is read after it: the take can block, and now_ms() is a port
-     * call, never made with the lock held. While a commit is pending only that commit is
-     * retried and the take isn't made; when the take fails the flag reads as not woken and
-     * stays set. */
+    /* One take: the wake flag and the requests, and the clock stored up to a reading made
+     * just before it. The time that decides is read after it: the take can block, and
+     * now_ms() is a port call, never made with the lock held. While a commit is pending only
+     * that commit is retried and the take isn't made; when the take fails the flag reads as
+     * not woken and stays set. */
     if (!m->commit_pending)
     {
+      uint32_t before = owlink_now(m);
+
       read = owlink_poller_lock(m);
       if (read)
       {
         woken = m->wake_requested;
         m->wake_requested = false;
-        if (m->polled)
-        {
-          (void)owlink_clock_locked(m, m->poll_ms);
-        }
+        (void)owlink_clock_locked(m, before);
         run = m->run_requested;
         change = m->change_pending;
         owlink_poller_unlock(m);
