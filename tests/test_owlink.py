@@ -2100,9 +2100,15 @@ def test_P11_asyncio_probe_socket_errors():
     sys.path.append(_HERE + "/../examples/micropython")
     import asyncio_basic as example
 
-    # The probe address: worked out once at startup, from an IPv4 address only
+    # The probe address: worked out once at startup, from an IPv4 address only. CPython and
+    # the boards' lwIP give it as (ip, port), MicroPython's unix port as sockaddr bytes (the
+    # port at offset 2 and the address at 4, on Linux and macOS alike)
     target = example.probe_target("192.168.1.23", 80)
-    assert target[-1] == ("192.168.1.23", 80)
+    addr = target[-1]
+    if isinstance(addr, (bytes, bytearray)):
+        assert bytes(addr[2:8]) == bytes([0, 80, 192, 168, 1, 23]), addr
+    else:
+        assert addr == ("192.168.1.23", 80)
     for bad in ("router.lan", "192.168.1", "192.168.1.256", "192.168.1.x", "1.2.3.4.5", ""):
         try:
             example.probe_target(bad, 80)
