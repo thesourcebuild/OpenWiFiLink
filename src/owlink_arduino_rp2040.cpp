@@ -69,7 +69,7 @@ static bool rp2040_join(void *ctx, const char *ssid, const char *password)
   }
   if (started)
   {
-    owlink_cyw43_arm(&s_join, ssid);
+    owlink_cyw43_arm(&s_join);
   }
   else
   {
@@ -104,8 +104,8 @@ static void rp2040_link_status(void *ctx, owlink_link_status_t *out)
                                                           : (int32_t)CYW43_LINK_JOIN;
   }
   /* No DHCP check: beginNoBlock() always ends and begins the interface again, and
-   * LwipIntfDev::begin() zeroes the address before it starts DHCP (LwipIntfDev.h), so a
-   * previous network's address never shows. */
+   * LwipIntfDev::begin() zeroes the address before it starts DHCP (LwipIntfDev.h), so an
+   * address shows only once DHCP has granted it. */
   owlink_cyw43_link(&s_join, code, false, false, out);
 }
 

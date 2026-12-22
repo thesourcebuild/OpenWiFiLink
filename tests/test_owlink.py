@@ -1942,7 +1942,7 @@ def bound_on_neta(wlan):
     return link
 
 
-def test_P09_rp2_address_of_another_network():
+def test_P09_rp2_address_until_dhcp_confirms():
     # leave() of the association, its disassociation not handled yet: LINK_LEAVING (raw: the
     # code) and no address, until the code falls to 0; then DOWN. Nothing waits in the link
     wlan = FakeRp2WlanDhcp()
@@ -2008,7 +2008,9 @@ def test_P09_rp2_address_of_another_network():
         assert link.read()[0] == w.LINK_JOINING
         wlan.code = 3
         wlan.dhcp_bound = False
-        assert link.read()[0] == w.LINK_UP  # same SSID, DHCP may still be renewing
+        assert link.read()[0] == w.LINK_NO_IP  # the held address, until DHCP confirms it
+        wlan.dhcp_bound = True
+        assert link.read()[0] == w.LINK_UP
 
     # No association to leave (the link already down): never LEAVING
     wlan = FakeRp2WlanDhcp()
@@ -2017,26 +2019,31 @@ def test_P09_rp2_address_of_another_network():
     link.leave()
     assert link.read()[0] == w.LINK_DOWN
 
-    # The same SSID: 3 counts at once, even while DHCP renews
+    # The same SSID: the address held from before is NO_IP until DHCP confirms it
     wlan = FakeRp2WlanDhcp()
     link = bound_on_neta(wlan)
     link.leave()
     wlan.dhcp_bound = False
     assert link.join("NetA", "pass-a")
     wlan.code = 3
+    assert link.read()[0] == w.LINK_NO_IP
+    assert link.info()["ip"] is None
+    wlan.dhcp_bound = True
     assert link.read()[0] == w.LINK_UP
+    assert link.info()["ip"] == "192.168.1.23"
 
-    # NetA, then NetB never seen UP, then NetA again: the address is nobody's, so NetA's
-    # join is checked too (lwIP may hold NetB's lease)
+    # The driver's own rejoin after a drop (no join of ours): the same, and a refused
+    # address (2) stays NO_IP until a new lease binds
     wlan = FakeRp2WlanDhcp()
     link = bound_on_neta(wlan)
-    link.leave()
-    assert link.join("NetB", "pass-b")
-    link.leave()  # a change back to NetA before NetB was seen UP
-    assert link.join("NetA", "pass-a")
+    wlan.code = 1
+    assert link.read()[0] == w.LINK_JOINING
     wlan.code = 3
     wlan.dhcp_bound = False
     assert link.read()[0] == w.LINK_NO_IP
+    wlan.code = 2
+    assert link.read()[0] == w.LINK_NO_IP
+    wlan.code = 3
     wlan.dhcp_bound = True
     assert link.read()[0] == w.LINK_UP
 

@@ -200,20 +200,10 @@ void owlink_esp_link(const owlink_esp_record_t *rec, bool has_address,
  * cyw43 (Pico SDK and arduino-pico ports)
  *-------------------------------------------------------------------------------------*/
 
-void owlink_cyw43_arm(owlink_cyw43_join_t *join, const char *ssid)
+void owlink_cyw43_arm(owlink_cyw43_join_t *join)
 {
-  size_t n = map_copy_ssid(join->join_ssid, ssid);
-
-  join->join_ssid[n] = '\0';
   join->armed = true;
   join->leaving = false; /* the join supersedes a leave still pending */
-  join->distrust = (strcmp(join->join_ssid, join->bound_ssid) != 0);
-  if (join->distrust)
-  {
-    /* Another network is tried: whatever lease lwIP holds from here on, the previous one's
-     * or this one's, is not known to be the previous network's any more. */
-    join->bound_ssid[0] = '\0';
-  }
 }
 
 void owlink_cyw43_disarm(owlink_cyw43_join_t *join)
@@ -228,16 +218,10 @@ void owlink_cyw43_leave(owlink_cyw43_join_t *join, bool associated)
   join->leaving = join->leaving || associated;
 }
 
-bool owlink_cyw43_distrusts(const owlink_cyw43_join_t *join)
-{
-  return join->distrust;
-}
-
 bool owlink_cyw43_counts_up(const owlink_cyw43_join_t *join, int32_t code,
                             bool dhcp_running, bool dhcp_bound)
 {
-  return !join->leaving && (code == OWLINK_CYW43_LINK_UP) &&
-         !(join->distrust && dhcp_running && !dhcp_bound);
+  return !join->leaving && (code == OWLINK_CYW43_LINK_UP) && (!dhcp_running || dhcp_bound);
 }
 
 void owlink_cyw43_link(owlink_cyw43_join_t *join, int32_t code, bool dhcp_running,
@@ -260,15 +244,13 @@ void owlink_cyw43_link(owlink_cyw43_join_t *join, int32_t code, bool dhcp_runnin
     case OWLINK_CYW43_LINK_UP:
       if (owlink_cyw43_counts_up(join, code, dhcp_running, dhcp_bound))
       {
-        /* The address counts: it is now this SSID's. */
+        /* The address counts: DHCP has bound it (or DHCP is off). */
         join->armed = false;
-        join->distrust = false;
-        (void)memcpy(join->bound_ssid, join->join_ssid, sizeof(join->bound_ssid));
         map_set(out, OWLINK_LINK_UP, OWLINK_REASON_NONE, code);
       }
       else
       {
-        /* Another network's address until DHCP binds it here: NO_IP, still armed. */
+        /* The address held from before, until DHCP confirms it: NO_IP, still armed. */
         map_set(out, OWLINK_LINK_NO_IP, OWLINK_REASON_NONE, code);
       }
       break;

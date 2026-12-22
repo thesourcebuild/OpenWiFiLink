@@ -97,28 +97,23 @@ bool owlink_esp_leave_pending(const owlink_esp_record_t *rec);
 void owlink_esp_link(const owlink_esp_record_t *rec, bool has_address,
                      owlink_link_status_t *out);
 
-/** The cyw43 join tracker: an attempt that ends without a code, a previous network's address
- *  and a pending leave, told apart. docs/ports.md#cyw43-join-tracker */
+/** The cyw43 join tracker: an attempt that ends without a code and a pending leave, told
+ *  apart. docs/ports.md#cyw43-join-tracker */
 typedef struct
 {
   bool armed;
-  bool leaving;                              /* leave() of an association, not yet DOWN */
-  bool distrust;                             /* join_ssid differs from bound_ssid */
-  char join_ssid[OWLINK_SSID_MAX_LEN + 1U];  /* the SSID of the port's latest join */
-  char bound_ssid[OWLINK_SSID_MAX_LEN + 1U]; /* the SSID the address last counted on */
+  bool leaving; /* leave() of an association, not yet DOWN */
 } owlink_cyw43_join_t;
 
-/** The port's join(), before the driver call: armed, @p ssid (at most OWLINK_SSID_MAX_LEN
- *  bytes kept) the SSID joined; another SSID than the address's distrusts the address. */
-void owlink_cyw43_arm(owlink_cyw43_join_t *join, const char *ssid);
+/** The port's join(), before the driver call: armed. */
+void owlink_cyw43_arm(owlink_cyw43_join_t *join);
 /** Disarmed: the port's radio restart, after which no event follows. */
 void owlink_cyw43_disarm(owlink_cyw43_join_t *join);
 /** The port's leave(): disarmed; @p associated (a disassociation event will come) makes the
  *  tracker read LEAVING until the code falls to DOWN. */
 void owlink_cyw43_leave(owlink_cyw43_join_t *join, bool associated);
-/** True after a join of another SSID than the address last counted on, until it counts. */
-bool owlink_cyw43_distrusts(const owlink_cyw43_join_t *join);
-/** Whether code 3 counts as UP: not while distrusted with DHCP running and not yet bound.
+/** Whether code 3 counts as UP: not while leaving, nor while DHCP runs without having bound
+ *  the address (lwIP keeps it across a link-down and confirms it again at each link-up).
  *  Changes nothing (for the port's info()). */
 bool owlink_cyw43_counts_up(const owlink_cyw43_join_t *join, int32_t code,
                             bool dhcp_running, bool dhcp_bound);

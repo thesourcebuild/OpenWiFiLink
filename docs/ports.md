@@ -107,14 +107,15 @@ else
   this join's link-up counts, also after a same-SSID change of password. An event later than
   `leave_timeout_ms` can still end the new join: a spurious `CONNECT_FAILED`, then the usual
   backoff and retry.
-- **After a join of another SSID than the address was bound on**, the address counts once
-  DHCP has bound it. lwIP keeps the netif's address across a link-down and asks for it again
-  at each link-up, so `cyw43_tcpip_link_status()` would report `UP` with the previous
-  network's address; until DHCP binds it on the new network, 3 reads `NO_IP`. A join of
-  another SSID ends the old network's claim at once, so A, then B (never seen `UP`), then A
-  again checks A's join too. Same-SSID rejoins, the driver's own included, count at once;
-  with DHCP off (a static address) nothing changes. The rule is pure (`owlink_cyw43_link()`
-  in `owlink_map.c`) and host-tested.
+- **The address counts once DHCP has confirmed it, after every join and rejoin**, the
+  driver's own included. lwIP keeps the netif's address across a link-down and asks for it
+  again at each link-up, so `cyw43_tcpip_link_status()` reports `UP` with the address held
+  from before as soon as the link is up. Until DHCP has bound it (the router's ACK; a router
+  that refuses it makes lwIP remove it, and a new lease then binds), 3 reads `NO_IP`, so
+  `CONNECTED` never comes with an address the network may still refuse. With lwIP's address
+  conflict check on (`LWIP_DHCP_DOES_ACD_CHECK`), the bind waits for that check too. With
+  DHCP off (a static address) nothing changes. The rule is pure (`owlink_cyw43_link()` in
+  `owlink_map.c`) and host-tested.
 - `radio_restart` = `cyw43_deinit()` (the chip powered off, the driver reset) +
   `cyw43_arch_enable_sta_mode()` (powered up, firmware reloaded). lwIP stays up: the netif is
   removed and re-added, connections bound to the old address end, a listen PCB on any address
@@ -610,27 +611,23 @@ reading, with the address the port reads live.
 ### cyw43 join tracker
 
 `owlink_cyw43_join_t`, used by the Pico SDK port and the arduino-pico port. The port's
-`join()` arms it (`owlink_cyw43_arm()`, before the driver call, with the SSID joined: at most
-`OWLINK_SSID_MAX_LEN` bytes are kept); a radio restart, or a join that didn't start, disarms
-it (`owlink_cyw43_disarm()`: no event of the old driver follows); the port's `leave()` calls
-`owlink_cyw43_leave()`; `owlink_cyw43_link()` turns a cyw43 link code into a link reading
-(codes outside -3..3 are `DOWN`). It tells three things apart.
+`join()` arms it (`owlink_cyw43_arm()`, before the driver call); a radio restart, or a join
+that didn't start, disarms it (`owlink_cyw43_disarm()`: no event of the old driver follows);
+the port's `leave()` calls `owlink_cyw43_leave()`; `owlink_cyw43_link()` turns a cyw43 link
+code into a link reading (codes outside -3..3 are `DOWN`). It tells three things apart.
 
 - **An attempt that ends without a code.** `cyw43_wifi_join()` sets the join state before it
   returns, but an attempt can end back at 0 without a failure code staying visible (after a
   bad password the driver disassociates). So from the port's own `join()` until `UP`, `DOWN`
   means the attempt ended: `FAILED` with `CONNECT_FAILED`. After `UP`, `DOWN` is `DOWN`.
-- **A previous network's address.** lwIP keeps the netif's address across a link-down, and
-  each link-up asks DHCP for that address again, so `cyw43_tcpip_link_status()` reports `UP`
-  as soon as the link is up. After a join of another SSID than the address was last counted
-  on (`owlink_cyw43_distrusts()` is then true), code 3 counts as `UP` only once DHCP has
-  bound the address (when DHCP runs on the netif); until then it reads `NO_IP`, and the
-  tracker stays armed. A join of another SSID also ends that ownership at once (no network
-  owns the address any more), so after A, B (never seen `UP`) and A again, A's join is
-  checked too. Same-SSID rejoins count at once. `owlink_cyw43_link()` takes `dhcp_running`
-  (DHCP runs on the station netif) and `dhcp_bound` (it has bound the address); a port whose
-  stack clears the address itself passes `false, false` (arduino-pico does).
-  `owlink_cyw43_counts_up()` answers whether code 3 counts as `UP` without changing
+- **An address DHCP hasn't confirmed.** lwIP keeps the netif's address across a link-down,
+  and each link-up asks DHCP for that address again, so `cyw43_tcpip_link_status()` reports
+  `UP` as soon as the link is up. So code 3 counts as `UP` only once DHCP has bound the
+  address (when DHCP runs on the netif), after every join and every rejoin of the driver's;
+  until then it reads `NO_IP`, and an armed tracker stays armed. `owlink_cyw43_link()` takes
+  `dhcp_running` (DHCP runs on the station netif) and `dhcp_bound` (it has bound the
+  address); a port whose stack clears the address itself passes `false, false` (arduino-pico
+  does). `owlink_cyw43_counts_up()` answers whether code 3 counts as `UP` without changing
   anything, for the port's `info()`.
 - **A pending leave.** A `leave()` of an association owes a disassociation event, which
   resets the driver's join state: had it come after the next join started, it would end that

@@ -2371,57 +2371,41 @@ static owlink_link_status_t cyw43_read_dhcp(owlink_cyw43_join_t *join, int32_t c
   return out;
 }
 
-static void test_M08_cyw43_address_of_another_network(void)
+static void test_M08_cyw43_address_until_dhcp_confirms(void)
 {
   owlink_cyw43_join_t join = {false};
 
-  /* The first join: DHCP binds the address on NetA, and it counts. */
-  owlink_cyw43_arm(&join, "NetA");
-  ASSERT_TRUE(owlink_cyw43_distrusts(&join));
+  /* A join: no address (2), then the address lwIP holds (3, DHCP running, not bound) is NO_IP
+   * and leaves the tracker armed, so a drop before the bind is FAILED CONNECT_FAILED. */
+  owlink_cyw43_arm(&join);
   ASSERT_EQ(cyw43_read_dhcp(&join, 2, true, false).link, OWLINK_LINK_NO_IP);
-  ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, true).link, OWLINK_LINK_UP);
-  ASSERT_FALSE(owlink_cyw43_distrusts(&join));
-
-  /* NetB: NetA's address (code 3, DHCP running but not bound here) is NO_IP and leaves the
-   * tracker armed, so a drop before the bind is FAILED CONNECT_FAILED. */
-  owlink_cyw43_disarm(&join);
-  owlink_cyw43_arm(&join, "NetB");
-  ASSERT_TRUE(owlink_cyw43_distrusts(&join));
   ASSERT_FALSE(owlink_cyw43_counts_up(&join, 3, true, false));
   ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, false).link, OWLINK_LINK_NO_IP);
   ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, false).raw, 3);
-  ASSERT_TRUE(owlink_cyw43_distrusts(&join)); /* counts_up and the NO_IP changed nothing */
   ASSERT_EQ(cyw43_read_dhcp(&join, 0, true, false).link, OWLINK_LINK_FAILED);
   ASSERT_EQ(cyw43_read_dhcp(&join, 0, true, false).reason, OWLINK_REASON_CONNECT_FAILED);
 
-  /* NetB again: UP once bound, and NetB is then the address's network. */
-  owlink_cyw43_arm(&join, "NetB");
+  /* The join again: UP once DHCP has bound the address, which disarms (DOWN is then DOWN). */
+  owlink_cyw43_arm(&join);
   ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, false).link, OWLINK_LINK_NO_IP);
   ASSERT_TRUE(owlink_cyw43_counts_up(&join, 3, true, true));
   ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, true).link, OWLINK_LINK_UP);
-  ASSERT_TRUE(strcmp(join.bound_ssid, "NetB") == 0);
+  ASSERT_EQ(cyw43_read_dhcp(&join, 0, true, true).link, OWLINK_LINK_DOWN);
 
-  /* The same SSID again: code 3 counts at once, even while DHCP renews. */
-  owlink_cyw43_disarm(&join);
-  owlink_cyw43_arm(&join, "NetB");
-  ASSERT_FALSE(owlink_cyw43_distrusts(&join));
-  ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, false).link, OWLINK_LINK_UP);
-
-  /* A, then B (its join never seen UP), then A again: no network owns the address any
-   * more, so A's join is checked too (lwIP may hold B's lease). */
-  owlink_cyw43_disarm(&join);
-  owlink_cyw43_arm(&join, "NetA");
-  ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, true).link, OWLINK_LINK_UP);
-  ASSERT_TRUE(strcmp(join.bound_ssid, "NetA") == 0);
-  owlink_cyw43_disarm(&join);
-  owlink_cyw43_arm(&join, "NetB");
-  ASSERT_TRUE(strcmp(join.bound_ssid, "") == 0);
-  owlink_cyw43_disarm(&join); /* a change back to NetA before NetB was seen UP */
-  owlink_cyw43_arm(&join, "NetA");
-  ASSERT_TRUE(owlink_cyw43_distrusts(&join));
+  /* The driver's own rejoin: lwIP asks DHCP for the held address again, so 3 is NO_IP until
+   * DHCP confirms it. */
+  ASSERT_EQ(cyw43_read_dhcp(&join, 1, true, true).link, OWLINK_LINK_JOINING);
   ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, false).link, OWLINK_LINK_NO_IP);
   ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, true).link, OWLINK_LINK_UP);
-  ASSERT_TRUE(strcmp(join.bound_ssid, "NetA") == 0);
+
+  /* The port's rejoin of the same network: the same. */
+  owlink_cyw43_arm(&join);
+  ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, false).link, OWLINK_LINK_NO_IP);
+  ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, true).link, OWLINK_LINK_UP);
+
+  /* The router refuses the held address: lwIP removes it (2) until a new lease binds. */
+  ASSERT_EQ(cyw43_read_dhcp(&join, 2, true, false).link, OWLINK_LINK_NO_IP);
+  ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, true).link, OWLINK_LINK_UP);
 
   /* leave() of an association: LEAVING (any code but DOWN, 3 doesn't count) until the
    * code falls to DOWN, which ends it; a leave() that wasn't associated, or the next arm(),
@@ -2437,15 +2421,14 @@ static void test_M08_cyw43_address_of_another_network(void)
   owlink_cyw43_leave(&join, false);
   ASSERT_EQ(cyw43_read_dhcp(&join, 3, true, true).link, OWLINK_LINK_UP);
   owlink_cyw43_leave(&join, true);
-  owlink_cyw43_arm(&join, "NetB"); /* the join supersedes it */
+  owlink_cyw43_arm(&join); /* the join supersedes it */
   ASSERT_EQ(cyw43_read_dhcp(&join, 1, true, false).link, OWLINK_LINK_JOINING);
   owlink_cyw43_leave(&join, true);
   owlink_cyw43_disarm(&join);
   ASSERT_EQ(cyw43_read_dhcp(&join, 0, true, false).link, OWLINK_LINK_DOWN);
 
-  /* DHCP off (a static address): code 3 counts at once, even after an SSID change. */
-  owlink_cyw43_arm(&join, "NetC");
-  ASSERT_TRUE(owlink_cyw43_distrusts(&join));
+  /* DHCP off (a static address): code 3 counts at once. */
+  owlink_cyw43_arm(&join);
   ASSERT_TRUE(owlink_cyw43_counts_up(&join, 3, false, false));
   ASSERT_EQ(cyw43_read_dhcp(&join, 3, false, false).link, OWLINK_LINK_UP);
   ASSERT_FALSE(owlink_cyw43_counts_up(&join, 2, false, false));
@@ -2474,14 +2457,14 @@ static void test_M05_cyw43_join_tracker(void)
 {
   owlink_cyw43_join_t join = {false};
 
-  owlink_cyw43_arm(&join, "TestNet");
+  owlink_cyw43_arm(&join);
   ASSERT_EQ(cyw43_read(&join, 1).link, OWLINK_LINK_JOINING);
   ASSERT_EQ(cyw43_read(&join, 0).link, OWLINK_LINK_FAILED);
   ASSERT_EQ(cyw43_read(&join, 0).reason, OWLINK_REASON_CONNECT_FAILED);
   ASSERT_EQ(cyw43_read(&join, 0).raw, 0);
   owlink_cyw43_disarm(&join);
   ASSERT_EQ(cyw43_read(&join, 0).link, OWLINK_LINK_DOWN);
-  owlink_cyw43_arm(&join, "TestNet");
+  owlink_cyw43_arm(&join);
   ASSERT_EQ(cyw43_read(&join, 3).link, OWLINK_LINK_UP);
   ASSERT_EQ(cyw43_read(&join, 0).link, OWLINK_LINK_DOWN);
 }
@@ -3505,7 +3488,7 @@ int main(void)
   RUN(test_M05_cyw43_join_tracker);
   RUN(test_M06_uno_r4_status);
   RUN(test_M07_esp_events_of_another_network);
-  RUN(test_M08_cyw43_address_of_another_network);
+  RUN(test_M08_cyw43_address_until_dhcp_confirms);
   RUN(test_M09_esp_leave_pending);
   RUN(test_C01_status_connected);
   RUN(test_C02_status_backoff);

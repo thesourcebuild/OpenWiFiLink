@@ -34,10 +34,9 @@ _Static_assert(CYW43_LINK_NONET == OWLINK_CYW43_LINK_NONET, "cyw43 link codes ch
 _Static_assert(CYW43_LINK_BADAUTH == OWLINK_CYW43_LINK_BADAUTH,
                "cyw43 link codes changed");
 
-/* Armed by join(): a fall back to DOWN before UP means the attempt ended. It also keeps a
- * previous network's address from counting as a new one's (owlink_map.h). Read and changed
- * only under cyw43_arch_lwip_begin(), since info() may run in any task under an RTOS (and
- * owlink_pico_w_port() runs before the manager polls). */
+/* Armed by join(): a fall back to DOWN before UP means the attempt ended (owlink_map.h). Read
+ * and changed only under cyw43_arch_lwip_begin(), since info() may run in any task under an
+ * RTOS (and owlink_pico_w_port() runs before the manager polls). */
 static owlink_cyw43_join_t s_join;
 
 #if OWLINK_PICO_W_WAKE
@@ -51,7 +50,7 @@ static bool s_netif_cb_added = false;
 
 /* Under cyw43_arch_lwip_begin(): the station's link code, and whether DHCP runs on its
  * netif and has bound the address. lwIP keeps the address across a link-down and asks for
- * it again at each link-up, so only a bound lease shows the address is this network's. */
+ * it again at each link-up, so only a bound lease shows the network has confirmed it. */
 static int32_t pico_read_locked(bool *dhcp_running, bool *dhcp_bound)
 {
 #if LWIP_DHCP
@@ -84,7 +83,7 @@ static bool pico_join(void *ctx, const char *ssid, const char *password)
    * link and its lease as UP (also after a same-SSID change of password). A removed netif has
    * its flags cleared, so this skips it. */
   cyw43_arch_lwip_begin();
-  owlink_cyw43_arm(&s_join, ssid);
+  owlink_cyw43_arm(&s_join);
   if (netif_is_link_up(netif))
   {
     netif_set_link_down(netif);
@@ -169,7 +168,7 @@ static void pico_info(void *ctx, owlink_info_t *out)
   (void)ctx;
   cyw43_arch_lwip_begin();
   /* UP checks the netif and its address; a removed netif may still hold the old one. The
-   * address shows only when it counts as this network's, as for the link status. */
+   * address shows only once DHCP has confirmed it, as for the link status. */
   code = pico_read_locked(&dhcp_running, &dhcp_bound);
   if (owlink_cyw43_counts_up(&s_join, code, dhcp_running, dhcp_bound))
   {
@@ -194,9 +193,9 @@ static void pico_info(void *ctx, owlink_info_t *out)
  * cyw43 arch mode (owlink_pico_w.h), and also inside the port's own calls. lwIP combines the
  * reasons in one call, so they are tested as bits. LWIP_NSC_IPV4_ADDR_VALID matters: a DHCP
  * bind of the same address as before reports only that one, and it is what ends NO_IP after
- * a join of another network. The old network's disassociation is a link change, so the end
- * of LEAVING wakes the task too. A failed join (wrong password, no network) leaves the netif
- * alone: the next poll, at most poll_period_ms later, sees it. */
+ * a rejoin. The old network's disassociation is a link change, so the end of LEAVING wakes
+ * the task too. A failed join (wrong password, no network) leaves the netif alone: the next
+ * poll, at most poll_period_ms later, sees it. */
 static void pico_netif_changed(struct netif *netif, netif_nsc_reason_t reason,
                                const netif_ext_callback_args_t *args)
 {

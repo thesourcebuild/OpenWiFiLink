@@ -687,8 +687,8 @@ where its wake hook runs, and what it can't tell apart. The setup calls return
 | cyw43 link code | −3 | −2 | −1 | `DOWN` while connected | 0 with no join of the port's armed |
 | UNO R4 status (bridge firmware 0.6.1) | — | 1 | — | 5 | 0, 6 and the rest |
 
-cyw43 1 is `JOINING`, 2 `NO_IP`, 3 `UP` (`NO_IP` after a join of another SSID until DHCP
-binds the address, see [the cyw43 join tracker](docs/ports.md#cyw43-join-tracker)); from
+cyw43 1 is `JOINING`, 2 `NO_IP`, 3 `UP` (`NO_IP` after any join or rejoin until DHCP has
+confirmed the address, see [the cyw43 join tracker](docs/ports.md#cyw43-join-tracker)); from
 the port's own `join()` until `UP`, 0 is `FAILED` with `CONNECT_FAILED` (the attempt ended
 without a code, see [the Pico W port](docs/ports.md#pico-w-link-and-radio)). The UNO R4's 3
 is `UP` with an address and `NO_IP` without, 4 is `CONNECT_FAILED` and 255 `DRIVER_ERROR`

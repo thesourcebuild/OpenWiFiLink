@@ -3,6 +3,38 @@
 OpenWiFiLink's versions, newest first. From 0.6.0 on, each version has an **Upgrading** list:
 what can break, and how to fix it. Back to the [README](README.md).
 
+## 0.8.0
+
+The Pico W reports `CONNECTED` only once DHCP has confirmed the address.
+
+### Fixed
+
+- **After a rejoin, the Pico W reported `CONNECTED` before DHCP had confirmed the address.**
+  lwIP keeps the station's address across a link drop and asks the router to confirm it at
+  each link-up, but the cyw43 driver reports the link up as soon as it rejoins, with that
+  address still held. On a rejoin of the same SSID, the driver's own included, the address
+  counted at once. So a router that refused it (one that restarted and lost its leases, for
+  one) gave `CONNECTED`, then `DISCONNECTED` with `IP_LOST` when lwIP removed the address,
+  then `CONNECTED` again with the new lease. Now the address counts only once DHCP has bound
+  it, after every join and rejoin, as on ESP32, where a disconnect clears the address; until
+  then the link reads `NO_IP`. A lease renewal doesn't interrupt `CONNECTED`. In the Pico SDK
+  port and MicroPython's `Cyw43Link` (MicroPython 1.24 or later, whose `ipconfig()` shows the
+  DHCP state); the arduino-pico port already cleared the address at each join.
+
+### Upgrading
+
+- A custom cyw43 port: `owlink_cyw43_arm()` takes no SSID any more, and
+  `owlink_cyw43_distrusts()` and the tracker's SSID fields are gone (`owlink_map.h`).
+- After a drop, `CONNECTED` comes once DHCP has confirmed the address: one DHCP exchange
+  later, usually milliseconds on a LAN, plus lwIP's address conflict check when
+  `LWIP_DHCP_DOES_ACD_CHECK` is on. A DHCP server that doesn't answer after a rejoin now ends
+  in the usual timeouts (`RECOVERY_TIMEOUT`, or `DHCP_TIMEOUT` after a join), as on ESP32.
+
+### Tests
+
+- M08 and P09 cover the driver's own rejoin, a rejoin of the same network and a refused
+  address: `NO_IP` until DHCP has bound the address, then `UP`.
+
 ## 0.7.4
 
 Fixes for the Arduino ESP32 core 3.0, MicroPython's ESP32 link and the asyncio example.

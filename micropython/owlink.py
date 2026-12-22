@@ -245,17 +245,13 @@ class Cyw43Link:
     An explicit join only counts an association once the old link has been seen down,
     including when the SSID stays the same. Before that, it reads JOINING.
     lwIP keeps the address across a link-down and asks DHCP for it again at each link-up.
-    After joining a different SSID, 3 counts as UP only if DHCP is off or has bound the
-    address, where ipconfig() shows the DHCP state (MicroPython 1.24 or later). Until then
-    it reads NO_IP. Joining another SSID ends the old address's ownership at once
-    (A, B never seen UP, then A is checked too)."""
+    So 3 counts as UP only if DHCP is off or has bound the address, after every join and
+    rejoin; ipconfig() shows the DHCP state (MicroPython 1.24 or later; before it, 3 counts
+    at once). Until then it reads NO_IP."""
 
     def __init__(self, wlan):
         self._wlan = wlan
         self._armed = False          # a join of ours, until UP
-        self._join_ssid = None       # the SSID of our latest join
-        self._bound_ssid = None      # the SSID the address last counted on
-        self._distrust = False       # _join_ssid differs from _bound_ssid
         self._await_new_link = False  # previous association still visible at our join
         self._leave_pending = False  # leave() of an association: its disassociation to come
 
@@ -268,10 +264,6 @@ class Cyw43Link:
             self._armed = False
             return False
         self._armed = True
-        self._join_ssid = ssid
-        self._distrust = ssid != self._bound_ssid
-        if self._distrust:
-            self._bound_ssid = None  # another network tried: the address is nobody's now
         self._await_new_link = old_link_up and self._wlan.status() in _CYW43_ASSOCIATED
         return True
 
@@ -294,7 +286,7 @@ class Cyw43Link:
 
     def _counts_up(self):
         """Whether 3 counts as UP (changes nothing, for info())."""
-        return not self._await_new_link and (not self._distrust or self._dhcp_off_or_bound())
+        return not self._await_new_link and self._dhcp_off_or_bound()
 
     def read(self):
         if not self._wlan.active():
@@ -311,12 +303,10 @@ class Cyw43Link:
             self._await_new_link = False
         if code == _CYW43_UP:
             if not self._counts_up():
-                # This join's association, awaiting its own address: NO_IP, still armed
+                # The address held from before, until DHCP confirms it: NO_IP, still armed
                 return LINK_NO_IP, NONE, code
-            # The address counts: it is now this SSID's
+            # The address counts: DHCP has bound it (or DHCP is off)
             self._armed = False
-            self._distrust = False
-            self._bound_ssid = self._join_ssid
         link, reason = map_cyw43(code, self._armed)
         return link, reason, code
 
