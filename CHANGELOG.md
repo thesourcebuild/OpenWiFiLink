@@ -3,6 +3,46 @@
 OpenWiFiLink's versions, newest first. From 0.6.0 on, each version has an **Upgrading** list:
 what can break, and how to fix it. Back to the [README](README.md).
 
+## 0.7.1
+
+The polling task takes the lock fewer times: a due poll takes it at most twice, plus once per
+transition, where it took it up to six times. Nothing else changes.
+
+### Changed
+
+- **One take at the start of each poll** covers the wake flag and, on a due poll, the clock
+  and the stop, start and network requests (three takes before). The time is read before it,
+  since `now_ms()` is a port call.
+- **No take for the next wait:** the polling task works the clock out from its own fields,
+  which only it writes.
+- **One take for the traffic report** in `CONNECTED`, right after the link read (one for an
+  OK report and another for a no-traffic report before). A no-traffic report on a link that
+  isn't `UP` is dropped at that poll: the driver's row wins, as before, and the next connection
+  gets a new number, so the report could never have matched again.
+- Takes per due poll: `CONNECTED` 6 → 2, the other states 4 → 1, plus 1 per transition; an
+  early poll stays at 1.
+
+### Upgrading
+
+- Nothing to change in code: the API, the results and the state machine are the same.
+- With a lock that fails, `counters.lock_failures` grows more slowly (one failure per poll for
+  the start, instead of up to three), and the separate wake-flag, clock and requests failures
+  are one: no step, the wake flag kept, and a due poll waits a poll period.
+
+### Unchanged
+
+- The public calls (one take each) and their results, the transition commits and their
+  retry, and the rule that the lock is never held across a port call or the event callback.
+- The MicroPython twin (it has no lock).
+
+### Tests
+
+- S32 counts the takes per poll, and its wake-flag and requests cases are one case, the poll's
+  take; the clock's case is gone.
+- T02 (`tests/test_owlink_threads.c`) checks each thread's progress (polls, status reads,
+  requests, link flips) instead of a total of lock takes, which the host's timer resolution
+  decided.
+
 ## 0.7.0
 
 A port can say that it can't join an open network, and the manager then refuses one when it

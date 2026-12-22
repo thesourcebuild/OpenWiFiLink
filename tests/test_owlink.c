@@ -2594,8 +2594,8 @@ static void test_S32_failing_lock(void)
   ASSERT_LOCKING();
 
   /* A lock that fails every take: each due poll returns the poll period, reads no link and
-   * makes no other port call; an early call makes one take (the wake flag), then reads only
-   * the clock. Counted once the lock works again. */
+   * makes no other port call; an early call reads the clock, then makes one take (the
+   * poll's). Counted once the lock works again. */
   reset(NULL);
   connect_now();
   set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
@@ -2620,11 +2620,12 @@ static void test_S32_failing_lock(void)
   s_lock_fail_all = false;
   advance(100U);
   ASSERT_EQ(state(), OWLINK_STATE_BACKOFF); /* the drop, once the lock works */
-  ASSERT_TRUE(status().counters.lock_failures >= 12U);
+  ASSERT_TRUE(status().counters.lock_failures >= 6U); /* one per poll, due or early */
   ASSERT_EQ(status_lines(&s_mgr, collect_line), OWLINK_OK);
   ASSERT_OUT("Lock        : ");
 
-  /* The wake flag's take fails: read as not woken; the flag stays for the next poll. */
+  /* The poll's take fails on an early poll: read as not woken; the flag stays for the next
+   * poll, which runs. */
   reset(NULL);
   connect_now();
   ASSERT_EQ(owlink_wake(&s_mgr), OWLINK_OK);
@@ -2636,21 +2637,12 @@ static void test_S32_failing_lock(void)
   (void)owlink_poll(&s_mgr);
   ASSERT_EQ(s_calls_link, link_reads + 1);
 
-  /* The clock's take fails: the step runs on the clock worked out without the lock. */
-  reset(NULL);
-  join_now();
-  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
-  s_clock += 50U;
-  fail_take_at(2);
-  (void)owlink_poll(&s_mgr);
-  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
-
-  /* The requests' take fails: no step this poll, a poll period's wait; the next poll steps. */
+  /* The poll's take fails on a due poll: no step, a poll period's wait; the next poll steps. */
   reset(NULL);
   connect_now();
   set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
   s_clock += 50U;
-  fail_take_at(3);
+  fail_take_at(1);
   link_reads = s_calls_link;
   wait = owlink_poll(&s_mgr);
   ASSERT_EQ(wait, 50U);
@@ -2664,11 +2656,49 @@ static void test_S32_failing_lock(void)
   connect_now();
   ASSERT_EQ(owlink_report_no_traffic(&s_mgr, status().connection), OWLINK_OK);
   s_clock += 50U;
-  fail_take_at(5); /* wake flag, clock, requests, the OK report, the NO_TRAFFIC report */
+  fail_take_at(2); /* the poll's take, the report's */
   (void)owlink_poll(&s_mgr);
   ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
   advance(60U);
   check_event(last_event(), OWLINK_EVENT_FAILED, OWLINK_REASON_NO_TRAFFIC, 0, 500U);
+
+  /* The takes per poll: one for the wake flag, the clock and the requests; one more in
+   * CONNECTED, for the traffic report; one per transition, for its commit. Counted right
+   * after the poll (state() takes the lock too). */
+  reset(NULL);
+  connect_now();
+  s_clock += 50U;
+  takes = s_lock_take_seq;
+  (void)owlink_poll(&s_mgr);
+  takes = s_lock_take_seq - takes;
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(takes, 2); /* CONNECTED, link UP, no report */
+  s_clock += 10U;
+  takes = s_lock_take_seq;
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(s_lock_take_seq - takes, 1); /* an early poll */
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  s_clock += 40U;
+  takes = s_lock_take_seq;
+  (void)owlink_poll(&s_mgr);
+  takes = s_lock_take_seq - takes;
+  ASSERT_EQ(state(), OWLINK_STATE_BACKOFF);
+  ASSERT_EQ(takes, 3); /* the poll's, the report's, FAILED's commit */
+  s_clock += 50U;
+  takes = s_lock_take_seq;
+  (void)owlink_poll(&s_mgr);
+  takes = s_lock_take_seq - takes;
+  ASSERT_EQ(state(), OWLINK_STATE_BACKOFF);
+  ASSERT_EQ(takes, 1); /* BACKOFF before its delay ends */
+  reset(NULL);
+  join_now();
+  set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 1);
+  s_clock += 50U;
+  takes = s_lock_take_seq;
+  (void)owlink_poll(&s_mgr);
+  takes = s_lock_take_seq - takes;
+  ASSERT_EQ(state(), OWLINK_STATE_JOINING);
+  ASSERT_EQ(takes, 1); /* JOINING, no transition */
 
   /* A failed commit is kept and retried alone: at the restart threshold, one radio_restart()
    * and one RADIO_RESTARTED. */

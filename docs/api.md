@@ -507,13 +507,16 @@ waits: the caller waits that long, or calls it again sooner.
 - **Blocking:** the core never waits, but a port call can: each port says which of its SDK's
   calls block ([docs/ports.md](ports.md)).
 - **The lock:** it takes the lock only around the manager's own fields, never across a port
-  call or the callback. When a take fails it skips only what needed it: the wake flag stays set
-  (read as not woken), a traffic report stays queued, the requests stay unread (no step this
-  poll), and a transition whose commit failed is kept and retried alone at the next due poll:
-  no `join()`, `leave()` or `radio_restart()` is repeated and no failure's reason is lost. A
-  poll that the lock cut short returns `poll_period_ms`. Its failed takes and gives are counted
-  in `counters.lock_failures`, stored at its next successful take; a change it made before a
-  failed give stands.
+  call or the callback: once per poll, for the wake flag and, on a due poll, the clock and the
+  requests; once more in `CONNECTED`, for a traffic report, right after the link read; and once
+  per transition, for its commit. An early poll takes it once.
+- **A failed take:** when the poll's take fails there is no step and the wake flag stays set
+  (read as not woken); a due poll returns `poll_period_ms`, an early one the remaining wait.
+  When the report's take fails, the report stays queued and the step goes on. A transition
+  whose commit failed is kept and retried alone at the next due poll: no `join()`, `leave()`
+  or `radio_restart()` is repeated and no failure's reason is lost. Its failed takes and gives
+  are counted in `counters.lock_failures`, stored at its next successful take; a change it made
+  before a failed give stands.
 
 ```c
 for (;;)                                       /* the polling task, under FreeRTOS */

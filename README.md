@@ -555,12 +555,13 @@ else is needed. Under an RTOS:
   unknown state. So `OWLINK_ERR_UNLOCK` doesn't mean "nothing happened"; `owlink_set_lock()`'s
   own trial is the exception, and reports a failed give as `OWLINK_ERR_LOCK`, the hook not
   kept (its lock may be left held).
-- **The polling task's failures** are counted in `counters.lock_failures` (`owlink_poll()`
-  returns the wait, not a result). In `owlink_poll()` each locked step skips only its own
-  effect (the wake flag stays set, a traffic report stays queued, the requests wait for the
-  next poll, which then waits a poll period), and a transition whose commit failed is kept
-  and retried alone at the next due poll: no `join()`, `leave()` or `radio_restart()` is
-  repeated and no failure's reason is lost.
+- **The polling task** takes the lock once per poll (the wake flag, the clock and the
+  requests), once more in `CONNECTED` for a traffic report, and once per transition. Its
+  failures are counted in `counters.lock_failures` (`owlink_poll()` returns the wait, not a
+  result). When the poll's take fails there is no step and the wake flag stays set, and a due
+  poll waits a poll period; when the report's take fails, the report stays queued. A
+  transition whose commit failed is kept and retried alone at the next due poll: no `join()`,
+  `leave()` or `radio_restart()` is repeated and no failure's reason is lost.
 
 [OpenRTOSAL](https://github.com/thesourcebuild/OpenRTOSAL), the submodule `lib/OpenRTOSAL`,
 has the adapters for six RTOSes: FreeRTOS, CMSIS-RTOS2, ThreadX, Zephyr, pthread and Win32.

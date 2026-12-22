@@ -6,16 +6,17 @@
  * The manager's lock is the adapter's, wrapped by test_lock(), which records the thread
  * that holds it. Every port call and the event callback check that the calling thread
  * doesn't hold it (the manager never holds its lock across them), and a nested take is
- * counted and refused (OpenRTOSAL's host mutex would return false). A global "locked" flag wouldn't do:
- * another thread may hold the lock legitimately. The test's own state sits behind one small
- * lock of its own, always taken last.
+ * counted and refused (OpenRTOSAL's host mutex would return false). A global "locked" flag
+ * wouldn't do: another thread may hold the lock legitimately. The test's own state sits
+ * behind one small lock of its own, always taken last.
  *
  * T01, the wake: only the polling thread and this one. With a poll period of 1000 ms, a
  * change of the fake link followed by the adapter's wake must reach the manager within
  * 500 ms (without the wake it would wait out the period).
  * T02, the stress: the poller plus threads calling the requests, the reports, the status
- * and the wake while the fake link flips, for a few seconds. Only invariants: no nesting,
- * nothing under the lock, a consistent status.
+ * and the wake while the fake link flips, for a few seconds. Only invariants (no nesting,
+ * nothing under the lock, a consistent status) and each thread's progress: no total, which
+ * the host's timer resolution would decide.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -268,6 +269,9 @@ static int s_under_lock;   /* port calls and callbacks made while holding it */
 static int s_lock_takes;
 static int s_status_bad;
 static int s_polls;
+static int s_status_reads; /* T02: owlink_get_status() calls by status_reader */
+static int s_requests;     /* T02: requests made by requester */
+static int s_flips;        /* T02: link changes made by flipper */
 
 static owlink_link_t s_link; /* the fake port's link reading */
 static uint32_t s_rand;
@@ -533,13 +537,14 @@ static void status_reader(void)
   while (!stop_requested())
   {
     result = owlink_get_status(&s_wifi, &st);
+    test_lock_take();
+    s_status_reads++;
     if ((result != OWLINK_OK) || (st.network_count == 0U) || (st.network >= st.network_count) ||
         (st.state >= OWLINK_STATE_COUNT) || !known_ssid(st.ssid))
     {
-      test_lock_take();
       s_status_bad++;
-      test_lock_give();
     }
+    test_lock_give();
     host_sleep(1U);
   }
 }
@@ -581,6 +586,9 @@ static void requester(void)
       CHECK(owlink_set_network(&s_wifi, "TestNet", "secret-pass") == OWLINK_OK);
       break;
     }
+    test_lock_take();
+    s_requests++;
+    test_lock_give();
     i++;
     host_sleep(2U);
   }
@@ -598,6 +606,9 @@ static void flipper(void)
   {
     set_link(links[i % 4U]);
     ext_wake();
+    test_lock_take();
+    s_flips++;
+    test_lock_give();
     i++;
     host_sleep(7U);
   }
@@ -719,12 +730,18 @@ static void test_T02_stress(void)
   int i;
   int takes;
   int polls;
+  int status_reads;
+  int requests;
+  int flips;
 
   printf("T02 the lock under requests, reports, status reads and wakes from four threads\n");
   fresh_manager();
   test_lock_take();
   s_lock_takes = 0;
   s_polls = 0;
+  s_status_reads = 0;
+  s_requests = 0;
+  s_flips = 0;
   test_lock_give();
   CHECK(owlink_start(&s_wifi) == OWLINK_OK);
   for (i = 0; i < 4; i++)
@@ -741,10 +758,17 @@ static void test_T02_stress(void)
   test_lock_take();
   takes = s_lock_takes;
   polls = s_polls;
+  status_reads = s_status_reads;
+  requests = s_requests;
+  flips = s_flips;
   test_lock_give();
-  printf("  %d lock takes, %d polls, %d events\n", takes, polls, event_count());
-  CHECK(takes > 1000);
+  printf("  %d lock takes, %d polls, %d status reads, %d requests, %d flips, %d events\n",
+         takes, polls, status_reads, requests, flips, event_count());
+  /* Each thread worked through the manager: every request kind once, every link twice. */
   CHECK(polls > 10);
+  CHECK(status_reads > 10);
+  CHECK(requests >= 8);
+  CHECK(flips >= 8);
   CHECK(event_count() > 10);
 }
 
