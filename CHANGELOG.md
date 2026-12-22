@@ -3,6 +3,97 @@
 OpenWiFiLink's versions, newest first. From 0.6.0 on, each version has an **Upgrading** list:
 what can break, and how to fix it. Back to the [README](README.md).
 
+## 0.7.0
+
+A port can say that it can't join an open network, and the manager then refuses one when it
+is configured, instead of failing every join. The arduino-pico port does, because its core
+can't join an open network safely. The MicroPython twin's timers stay right at the largest
+backoff and allocate nothing per poll, and the asyncio example tells a probe it couldn't make
+from a link without traffic.
+
+### New
+
+- **`owlink_port_t.no_open_networks`**: `true` when the port can't join an open network (a
+  NULL password). `owlink_init()`, `owlink_init_networks()`, `owlink_set_network()` and
+  `owlink_set_networks()` then return `OWLINK_ERR_UNSUPPORTED` for one, after the SSID and
+  password checks and before the lock, and change nothing. The field is the last one, so a
+  zero-filled `owlink_port_t`, as every port builds it, keeps it `false`: open networks
+  allowed.
+- **asyncio example: `probe_target(ip, port)`** works the probe's address out once at startup
+  and raises `ValueError` unless `PROBE_IP` is an IPv4 address.
+- **Tests:** scenario S34 (a port without open networks); S19 (MicroPython: the largest
+  backoff with +100 % jitter, with and without a leave to wait for); P11 reworked for the
+  example's probe.
+
+### Upgrading
+
+- **arduino-pico:** an open network is refused with `OWLINK_ERR_UNSUPPORTED` when it is
+  configured. In 0.6.1 the port passed the NULL password to the core, whose CYW43 shim
+  (`CYW43shim.cpp`, 6.5.0 and its master branch) calls `strlen()` on it, which is undefined.
+  Use a secured network until an arduino-pico release fixes the shim; the port will then accept
+  open networks from that version on.
+- **A port of your own:** nothing to change if it fills `owlink_port_t` with `memset()` or a
+  positional initializer: the new last field is `false`. Rebuild, since the structure grew.
+  Set the field only if the platform can't join an open network.
+- **`OWLINK_ERR_UNSUPPORTED`** can now come from `owlink_init()`, `owlink_init_networks()`,
+  `owlink_set_network()` and `owlink_set_networks()`.
+- **asyncio example:** `probe_once(target)` and `check_traffic(wifi, target)` take the address
+  from `probe_target()` instead of a host and a port. `PROBE_IP` must be an IPv4 address: a
+  name stops the example at startup.
+
+### Fixed
+
+- **MicroPython twin, the largest backoff:** with `backoff_max_ms` at its limit (2^28 ms) and
+  +100 % jitter, the backoff reached half the ticks period, where `ticks_diff()` stops being
+  right; with a wait for a leaving link on top, the retry never came. The timers now count the
+  ms in the current state, advanced with the long clock, so they are right however long a
+  state lasts, and stay small ints (below 2^30): a poll allocates nothing, however long the
+  manager runs.
+- **asyncio example:** a probe the board couldn't make (no socket, no memory or buffers for it)
+  is skipped and logged, not reported as `NO_TRAFFIC`: a local shortage made the manager rejoin
+  Wi-Fi, which can't help.
+
+### Changed
+
+- **arduino-pico port:** `join()` handles secured networks only; the code for an open
+  network's join, which can't happen any more, is gone.
+- `src/owlink.c`: whitespace only.
+- **Docs: [one manager per port](docs/ports.md#one-manager-per-port).** Every port drives one
+  station interface and keeps static state, so it serves one manager; the docs now say so.
+
+### Unchanged
+
+- Every function's signature, the result codes' numbers, the state machine.
+- The MicroPython API (only the asyncio example changed).
+
+## 0.6.1
+
+Fixes in the reconnect timing, the leave rules, the MicroPython Pico W link, and the asyncio
+example's probe.
+
+### Fixed
+
+- **A second `leave()` before the driver's disconnect event** no longer ends the wait for it
+  (the ESP32 link record, the cyw43 join tracker, and the MicroPython links). Before, the next
+  join could take the old association's late event as its own.
+- **Retry timing:** the next wait uses the leave timeout only when the step held a join back
+  for a leaving link. A zero backoff (+100 % jitter) retries at once instead of up to one poll
+  period late. And with `start_timeout_ms` below `leave_timeout_ms`, `STARTING` no longer
+  returns a wait of 0 on every poll while it holds a join, which made the polling loop spin.
+- **MicroPython, Pico W (`Cyw43Link`):** a join made while the previous association still shows
+  (also a change of password on the same network) counts only once the old link is seen gone;
+  until then it reads `JOINING`. The C Pico W port already takes the old link down before
+  joining.
+- **asyncio example:** a failed address lookup or socket creation no longer ends the traffic
+  check's task.
+
+### Upgrading
+
+- **asyncio example:** it runs only as the main script, so `mpremote run asyncio_basic.py`,
+  or saved on the board as `main.py`; importing it starts nothing.
+- `library.json` and `library.properties` still said 0.6.0 in this version; 0.7.0 corrects
+  them.
+
 ## 0.6.0
 
 Every public function that can fail returns `owlink_result_t`: `OWLINK_OK` (0), or the one

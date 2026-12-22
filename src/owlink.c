@@ -20,9 +20,9 @@
 #define OWLINK_BACKOFF_N_MAX 31U
 
 /* owlink_t.traffic_report: the application's latest report about one connection. */
-#define OWLINK_TRAFFIC_NONE       0U
+#define OWLINK_TRAFFIC_NONE 0U
 #define OWLINK_TRAFFIC_NO_TRAFFIC 1U
-#define OWLINK_TRAFFIC_OK         2U
+#define OWLINK_TRAFFIC_OK 2U
 
 /*---------------------------------------------------------------------------------------
  * Helpers
@@ -206,7 +206,7 @@ static bool owlink_reason_is_restartable(owlink_reason_t reason)
  * an unclassified join failure (no link existed yet); a reading without a usable reason is
  * read the same way while joining, and as a lost link otherwise. */
 static owlink_reason_t owlink_failed_reason(const owlink_link_status_t *link,
-                                         bool joining)
+                                            bool joining)
 {
   owlink_reason_t reason = link->reason;
 
@@ -318,8 +318,8 @@ static void owlink_swap_networks_locked(owlink_t *m)
  * lock and changes the state in the same locked section, so owlink_get_status() never
  * sees the one without the other. */
 static void owlink_account_locked(owlink_t *m, owlink_state_t from,
-                               owlink_event_id_t id, owlink_reason_t reason,
-                               int32_t raw, uint32_t retry_ms, uint64_t now)
+                                  owlink_event_id_t id, owlink_reason_t reason,
+                                  int32_t raw, uint32_t retry_ms, uint64_t now)
 {
   if (from == OWLINK_STATE_CONNECTED)
   {
@@ -689,13 +689,13 @@ static void owlink_step_connected(owlink_t *m)
   {
     /* The driver rejoins by itself: a disconnect, not a failure. */
     (void)owlink_transition(m, OWLINK_EVENT_LINK_INTERRUPTED, OWLINK_REASON_LINK_LOST, 0,
-                   0U);
+                            0U);
   }
   else if (link.link == OWLINK_LINK_NO_IP)
   {
     /* The address went while the link stayed: DHCP renews by itself. */
     (void)owlink_transition(m, OWLINK_EVENT_LINK_INTERRUPTED, OWLINK_REASON_IP_LOST, 0,
-                   0U);
+                            0U);
   }
   else if (link.link == OWLINK_LINK_DOWN)
   {
@@ -927,10 +927,12 @@ static size_t owlink_text_len(const char *text, size_t limit)
 }
 
 /* An SSID of 1 to OWLINK_SSID_MAX_LEN bytes (else OWLINK_ERR_SSID), and no password or one of
- * at most OWLINK_PASSWORD_MAX_LEN bytes (else OWLINK_ERR_PASSWORD). A driver copies them into
- * fixed fields: the cyw43 driver copies the SSID into a 36-byte buffer without checking its
- * length. */
-static owlink_result_t owlink_check_credentials(const char *ssid, const char *password)
+ * at most OWLINK_PASSWORD_MAX_LEN bytes (else OWLINK_ERR_PASSWORD); no password only on a
+ * @p port that can join an open network (else OWLINK_ERR_UNSUPPORTED). A driver copies them
+ * into fixed fields: the cyw43 driver copies the SSID into a 36-byte buffer without checking
+ * its length. */
+static owlink_result_t owlink_check_credentials(const owlink_port_t *port, const char *ssid,
+                                                const char *password)
 {
   owlink_result_t result = OWLINK_OK;
 
@@ -943,6 +945,10 @@ static owlink_result_t owlink_check_credentials(const char *ssid, const char *pa
            (owlink_text_len(password, OWLINK_PASSWORD_MAX_LEN) > OWLINK_PASSWORD_MAX_LEN))
   {
     result = OWLINK_ERR_PASSWORD;
+  }
+  else if ((password == NULL) && port->no_open_networks)
+  {
+    result = OWLINK_ERR_UNSUPPORTED;
   }
   else
   {
@@ -993,9 +999,11 @@ static owlink_result_t owlink_check_config(const owlink_config_t *cfg)
 }
 
 /* A list (else OWLINK_ERR_NULL) of 1 to OWLINK_NETWORKS_MAX networks (else
- * OWLINK_ERR_NETWORKS), each with credentials owlink_init() accepts (else the first bad
- * entry's code). The count is checked before it is narrowed to the manager's uint8_t. */
-static owlink_result_t owlink_check_networks(const owlink_network_t *networks, size_t count)
+ * OWLINK_ERR_NETWORKS), each with credentials owlink_init() accepts on @p port (else the
+ * first bad entry's code). The count is checked before it is narrowed to the manager's
+ * uint8_t. */
+static owlink_result_t owlink_check_networks(const owlink_port_t *port,
+                                             const owlink_network_t *networks, size_t count)
 {
   owlink_result_t result = OWLINK_OK;
 
@@ -1013,7 +1021,7 @@ static owlink_result_t owlink_check_networks(const owlink_network_t *networks, s
 
     while ((result == OWLINK_OK) && (i < count))
     {
-      result = owlink_check_credentials(networks[i].ssid, networks[i].password);
+      result = owlink_check_credentials(port, networks[i].ssid, networks[i].password);
       i++;
     }
   }
@@ -1096,11 +1104,11 @@ static owlink_result_t owlink_init_manager(owlink_t *m, const owlink_port_t *por
   {
     if (single != NULL)
     {
-      result = owlink_check_credentials(single->ssid, single->password);
+      result = owlink_check_credentials(port, single->ssid, single->password);
     }
     else
     {
-      result = owlink_check_networks(networks, count);
+      result = owlink_check_networks(port, networks, count);
     }
   }
 
@@ -1170,7 +1178,7 @@ owlink_result_t owlink_set_network(owlink_t *m, const char *ssid, const char *pa
 
   if (result == OWLINK_OK)
   {
-    result = owlink_check_credentials(ssid, password);
+    result = owlink_check_credentials(&m->port, ssid, password);
   }
   if (result == OWLINK_OK)
   {
@@ -1188,7 +1196,7 @@ owlink_result_t owlink_set_networks(owlink_t *m, const owlink_network_t *network
 
   if (result == OWLINK_OK)
   {
-    result = owlink_check_networks(networks, count);
+    result = owlink_check_networks(&m->port, networks, count);
   }
   if (result == OWLINK_OK)
   {
@@ -1490,8 +1498,8 @@ owlink_result_t owlink_report_traffic_ok(owlink_t *m, uint32_t connection)
 const char *owlink_result_name(owlink_result_t result)
 {
   static const char *const names[OWLINK_RESULT_COUNT] = {
-      "OK",          "ERR_NULL",  "ERR_NOT_INIT", "ERR_SSID",          "ERR_PASSWORD",
-      "ERR_NETWORKS", "ERR_CONFIG", "ERR_PORT",    "ERR_LOCK",          "ERR_UNLOCK",
+      "OK", "ERR_NULL", "ERR_NOT_INIT", "ERR_SSID", "ERR_PASSWORD",
+      "ERR_NETWORKS", "ERR_CONFIG", "ERR_PORT", "ERR_LOCK", "ERR_UNLOCK",
       "ERR_NOT_CONNECTED", "ERR_STALE", "ERR_UNSUPPORTED", "ERR_PLATFORM"};
   const char *name = "?";
 
@@ -1521,9 +1529,9 @@ const char *owlink_state_name(owlink_state_t state)
 const char *owlink_reason_name(owlink_reason_t reason)
 {
   static const char *const names[OWLINK_REASON_COUNT] = {
-      "NONE",         "AUTH_FAILED",  "AP_NOT_FOUND", "ASSOC_FAILED",
+      "NONE", "AUTH_FAILED", "AP_NOT_FOUND", "ASSOC_FAILED",
       "CONNECT_FAILED", "DHCP_TIMEOUT", "JOIN_TIMEOUT", "LINK_LOST",
-      "IP_LOST",      "RECOVERY_TIMEOUT", "DRIVER_ERROR", "NO_TRAFFIC"};
+      "IP_LOST", "RECOVERY_TIMEOUT", "DRIVER_ERROR", "NO_TRAFFIC"};
   const char *name = "?";
 
   if ((unsigned int)reason < (unsigned int)OWLINK_REASON_COUNT) /* a negative value too */
@@ -1537,8 +1545,8 @@ const char *owlink_reason_name(owlink_reason_t reason)
 const char *owlink_event_name(owlink_event_id_t id)
 {
   static const char *const names[OWLINK_EVENT_COUNT] = {
-      "STARTED", "JOINING",         "CONNECTED",     "LINK_INTERRUPTED",
-      "FAILED",  "RADIO_RESTARTED", "INTERFACE_OFF", "STOPPED", "DISCONNECTED",
+      "STARTED", "JOINING", "CONNECTED", "LINK_INTERRUPTED",
+      "FAILED", "RADIO_RESTARTED", "INTERFACE_OFF", "STOPPED", "DISCONNECTED",
       "NETWORK_CHANGED"};
   const char *name = "?";
 

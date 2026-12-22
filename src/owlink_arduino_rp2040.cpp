@@ -31,25 +31,20 @@ static owlink_cyw43_join_t s_join;
  * of networks), so the shim gets this copy. */
 static char s_password[OWLINK_PASSWORD_MAX_LEN + 1U];
 
-/* @p password copied into s_password (at most OWLINK_PASSWORD_MAX_LEN bytes, as validated),
- * or NULL for NULL: the core picks an open network by a NULL password. */
+/* @p password (not NULL) copied into s_password: at most OWLINK_PASSWORD_MAX_LEN bytes, as
+ * validated. */
 static const char *rp2040_keep_password(const char *password)
 {
-  const char *kept = NULL;
   size_t n = 0U;
 
-  if (password != NULL)
+  while ((n < OWLINK_PASSWORD_MAX_LEN) && (password[n] != '\0'))
   {
-    while ((n < OWLINK_PASSWORD_MAX_LEN) && (password[n] != '\0'))
-    {
-      s_password[n] = password[n];
-      n++;
-    }
-    s_password[n] = '\0';
-    kept = s_password;
+    s_password[n] = password[n];
+    n++;
   }
+  s_password[n] = '\0';
 
-  return kept;
+  return s_password;
 }
 
 static int32_t rp2040_link_code(void)
@@ -58,30 +53,19 @@ static int32_t rp2040_link_code(void)
 }
 
 /* beginNoBlock() first tears the station interface down, then starts the join; with the
- * port's WiFi.setTimeout(0) the core's join code makes no retries of its own. It returns
- * WL_IDLE_STATUS when the core could not start the join (CYW43shim.cpp, WiFiClass.cpp):
- * cyw43_wifi_join() failed, and the chip's join state, so its link code, still shows the
- * previous attempt (cyw43_ctrl.c writes it only on success, and leave() doesn't reset it).
- * Otherwise it returns the status of the join it started.
- * - Secured network: the core returns as soon as the join has started, so WL_IDLE_STATUS
- *   always means it didn't.
- * - Open network (no password): the core waits for the attempt and returns WL_IDLE_STATUS
- *   also when it failed. A link code that changed during the call is that attempt's result;
- *   an unchanged one can't be told from a join that didn't start and is taken as one
- *   (DRIVER_ERROR), so a chip that can't start joins still escalates to a radio restart. */
+ * port's WiFi.setTimeout(0) the core's join code makes no retries of its own. For a secured
+ * network it returns as soon as the join has started, and WL_IDLE_STATUS when the core could
+ * not start it (cyw43_wifi_join() failed: CYW43shim.cpp, WiFiClass.cpp). The manager never
+ * passes an open network here (the port sets no_open_networks); the check keeps the core's
+ * strlen(NULL) out of reach regardless. */
 static bool rp2040_join(void *ctx, const char *ssid, const char *password)
 {
-  int32_t before = rp2040_link_code();
-  int32_t after;
-  bool started;
+  bool started = false;
 
   (void)ctx;
-  started = (WiFi.beginNoBlock(ssid, rp2040_keep_password(password)) != WL_IDLE_STATUS);
-  if (!started && (password == NULL))
+  if (password != NULL)
   {
-    after = rp2040_link_code();
-    started = (after != before) && ((after == CYW43_LINK_FAIL) || (after == CYW43_LINK_NONET) ||
-                                    (after == CYW43_LINK_BADAUTH));
+    started = (WiFi.beginNoBlock(ssid, rp2040_keep_password(password)) != WL_IDLE_STATUS);
   }
   if (started)
   {
@@ -185,6 +169,9 @@ owlink_result_t owlink_arduino_port(owlink_port_t *port)
     port->now_ms = rp2040_now_ms;
     port->rand32 = rp2040_rand32;
     port->info = rp2040_info;
+    /* arduino-pico's CYW43 shim (CYW43shim.cpp, 6.5.0 and its master branch) calls strlen()
+     * on the NULL password of an open network, which is undefined: join secured ones only. */
+    port->no_open_networks = true;
     result = OWLINK_OK;
   }
 

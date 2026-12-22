@@ -3277,6 +3277,55 @@ static void test_C05_status_several_networks(void)
  * Main
  *=======================================================================================*/
 
+/* S34: a port that can't join an open network (owlink_port_t.no_open_networks). */
+static void test_S34_port_without_open_networks(void)
+{
+  owlink_port_t port = fake_port();
+  owlink_port_t plain = fake_port();
+  owlink_t m;
+  static const owlink_network_t mixed[2] = {{"NetA", "pass-a"}, {"Open", NULL}};
+  static const owlink_network_t secured[2] = {{"NetA", "pass-a"}, {"NetB", "pass-b"}};
+  owlink_status_t st;
+
+  reset(NULL);
+  port.no_open_networks = true;
+
+  /* init(): a NULL password is refused, after the SSID check; *m stays as it was. An empty
+   * password is a password, passed to the driver as it is. */
+  fill_pattern(&m);
+  ASSERT_EQ(owlink_init(&m, &port, NULL, "Open", NULL), OWLINK_ERR_UNSUPPORTED);
+  ASSERT_TRUE(is_pattern(&m));
+  ASSERT_EQ(owlink_init(&m, &port, NULL, "", NULL), OWLINK_ERR_SSID);
+  ASSERT_EQ(owlink_init(&m, &port, NULL, "Open", ""), OWLINK_OK);
+  ASSERT_EQ(owlink_init(&m, &port, NULL, "NetA", "pass-a"), OWLINK_OK);
+
+  /* init_networks(): one open entry refuses the list */
+  fill_pattern(&m);
+  ASSERT_EQ(owlink_init_networks(&m, &port, NULL, mixed, 2U), OWLINK_ERR_UNSUPPORTED);
+  ASSERT_TRUE(is_pattern(&m));
+  ASSERT_EQ(owlink_init_networks(&m, &port, NULL, secured, 2U), OWLINK_OK);
+
+  /* A port without the field set, as every other port: open networks are joined */
+  ASSERT_EQ(owlink_init(&m, &plain, NULL, "Open", NULL), OWLINK_OK);
+  ASSERT_EQ(owlink_init_networks(&m, &plain, NULL, mixed, 2U), OWLINK_OK);
+
+  /* set_network(s) on a manager of that port: refused before the lock is taken (the
+   * arguments come first), nothing pending, no join */
+  ASSERT_EQ(owlink_init(&s_mgr, &port, NULL, "TestNet", "secret-pass"), OWLINK_OK);
+  after_init();
+  ASSERT_EQ(owlink_set_network(&s_mgr, "Open", NULL), OWLINK_ERR_UNSUPPORTED);
+  ASSERT_EQ(owlink_set_networks(&s_mgr, mixed, 2U), OWLINK_ERR_UNSUPPORTED);
+  s_lock_fail_all = true;
+  ASSERT_EQ(owlink_set_network(&s_mgr, "Open", NULL), OWLINK_ERR_UNSUPPORTED);
+  s_lock_fail_all = false;
+  ASSERT_EQ(owlink_get_status(&s_mgr, &st), OWLINK_OK);
+  ASSERT_FALSE(st.network_change_pending);
+  ASSERT_EQ(owlink_set_network(&s_mgr, "NetB", "pass-b"), OWLINK_OK);
+  ASSERT_EQ(owlink_get_status(&s_mgr, &st), OWLINK_OK);
+  ASSERT_TRUE(st.network_change_pending);
+  ASSERT_EQ(s_calls_join, 0);
+}
+
 int main(void)
 {
   printf("OpenWiFiLink host tests\n");
@@ -3313,6 +3362,7 @@ int main(void)
   RUN(test_S31_join_waits_for_leaving);
   RUN(test_S32_failing_lock);
   RUN(test_S33_result_codes);
+  RUN(test_S34_port_without_open_networks);
   RUN(test_M01_esp_reasons);
   RUN(test_M02_esp_record);
   RUN(test_M03_arduino_esp32_one_time_retry);

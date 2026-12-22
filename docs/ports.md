@@ -23,6 +23,18 @@ result with `OWLINK_OK`; never use it as a bool (`OWLINK_OK` is 0). Two setup fu
 return something else: `owlink_esp_idf_create_sta_netif()` returns the netif the application
 needs (NULL on failure), and `owlink_esp_idf_set_wake()` can't fail.
 
+## One manager per port
+
+Each port drives its platform's one station interface, and keeps its state in static
+variables: the link record or join tracker, its event handlers, and on arduino-pico the
+password copy its core keeps a pointer to. So a port serves one manager. Two managers on one
+radio would be two owners: each would join its own network, leave the other's, and read the
+other's link. Call a port's setup function for one manager, and keep that manager the radio's
+only user.
+
+The core has no global state: everything lives in each `owlink_t`. Managers on different
+ports are independent, as on a board with two radios, or in the tests with their fake ports.
+
 ## Pico W
 
 `ports/pico_w`, for the Pico SDK on the Pico W / Pico 2 W (`pico_cyw43_arch` with lwIP), bare
@@ -462,14 +474,18 @@ else
 ### arduino-pico
 
 - `WiFi.setTimeout(0)`, so the core's join code makes no retries of its own.
-- `join` = `WiFi.beginNoBlock()`: `WL_IDLE_STATUS` means the core couldn't start the join, and
-  the chip's link code then still shows the previous attempt, so that code can't decide. On
-  an open network the core waits for the attempt and also returns `WL_IDLE_STATUS` when it
-  failed: a code that changed during the call is the attempt's, an unchanged one counts as
-  not started (`DRIVER_ERROR`, so a chip that can't start joins still escalates).
-- The core copies the SSID but hands its CYW43 shim the caller's password pointer, which the
-  shim keeps (arduino-pico 6.5.0), so the port passes its own copy (NULL stays NULL: the core
-  joins an open network by a NULL password).
+- **No open networks:** the core's CYW43 shim (`CYW43shim.cpp`, in 6.5.0 and on its master
+  branch) calls `strlen()` on the NULL password of an open network, which is undefined. So
+  the port sets `no_open_networks`: `owlink_init()`, `owlink_init_networks()` and
+  `owlink_set_network(s)` return `OWLINK_ERR_UNSUPPORTED` for an open network, before
+  anything is joined. Once an arduino-pico release fixes the shim, the port will accept open
+  networks from that version on.
+- `join` = `WiFi.beginNoBlock()`, which returns as soon as the join has started;
+  `WL_IDLE_STATUS` means the core couldn't start it (`DRIVER_ERROR`, so a chip that can't
+  start joins still escalates to a radio restart). The chip's link code then still shows the
+  previous attempt, so that code can't decide.
+- The core copies the SSID but keeps the caller's password pointer in the CYW43 shim, so the
+  port passes its own copy (the manager's strings can change with the network).
 - `beginNoBlock()` ends and begins the interface each time, and `LwipIntfDev::begin()` zeroes
   the address before DHCP, so a previous network's address never shows (the port passes
   `false, false` to the [cyw43 join tracker](#cyw43-join-tracker)).
@@ -650,6 +666,9 @@ others `void` or a number), not `owlink_result_t`.
   A port may guard its own state (the ESP-IDF port's spinlock).
 - Ports keep no timers and never wait: the core does all the timing. Each port documents
   which of its SDK's calls block.
+- A port that drives one interface may keep its state static, as these do, and then serves
+  one manager ([One manager per port](#one-manager-per-port)). A port that drives several
+  keeps each one's state behind `ctx`, one port structure per interface.
 
 ### The port's functions
 
@@ -662,6 +681,7 @@ others `void` or a number), not `owlink_result_t`.
 | `now_ms(ctx)` | Milliseconds that wrap only at 2^32 |
 | `rand32(ctx)` | 32 random bits, for the backoff jitter |
 | `info(ctx, &out)` | The address, RSSI and channel where available (`owlink_info_t`, zeroed before the call: set each `has_*` flag with its value; `ip[0]` is the first number). Callable from any task, without the manager's lock (`owlink_get_info()`). The address only when `link_status()` would count it |
+| `no_open_networks` | Not a function: `true` when the port can't join an open network (a NULL `password`). The manager then refuses one with `OWLINK_ERR_UNSUPPORTED` when it is configured (`owlink_init()`, `owlink_init_networks()`, `owlink_set_network(s)`), so `join()` never gets a NULL password. `false`, as a zero-filled structure has it: it can |
 
 ### The link reading
 
@@ -741,5 +761,7 @@ station's link or address may have changed; a NULL `fn` means no more calls.
   argument, `OWLINK_ERR_NOT_INIT` when a setup step that comes before it wasn't done,
   `OWLINK_ERR_PLATFORM` when the SDK refused a step, `OWLINK_ERR_UNSUPPORTED` for what the
   build leaves out, else `OWLINK_OK`.
+- A platform that can't join an open network sets `no_open_networks`, rather than failing
+  the join at run time: a configuration it can't serve is refused when it is given.
 - Document the port as the sections above do: its setup, which of its calls block, where its
   hooks run, and what it can't tell apart.

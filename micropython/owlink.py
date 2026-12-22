@@ -105,9 +105,11 @@ _CONNECTION_MAX = 0xFFFFFFFF
 # The backoff exponent stops growing here (the delay reaches the maximum long before)
 _BACKOFF_N_MAX = 31
 
-# The timers use ticks_diff(), right only within half the ticks period (2^29 ms, 6.2 days,
-# on rp2 and ESP32): periods, timeouts and the backoff maximum stay below this, with margin
-# for the jitter and a late poll
+# The longest period, timeout and backoff maximum. The clocks add up ticks_diff() readings
+# taken at least once per poll period, each right only within half a ticks period (2^29 ms
+# on rp2 and ESP32), with room left for a late poll. And the ms in a timed state (at most a
+# backoff with +100 % jitter plus the leave wait, 3 * 2^28) stay a small int (below 2^30),
+# so a poll allocates nothing.
 _MAX_TIMER_MS = 1 << 28
 
 # The longest SSID and password, in UTF-8 bytes (as the C OWLINK_SSID_MAX_LEN and
@@ -118,8 +120,8 @@ _PASSWORD_MAX_LEN = 64
 # The most networks a list can hold (the C core counts them in a uint8_t)
 _NETWORKS_MAX = 255
 
-# The long clock (time in state, failure age) takes in the ticks at least this often, so a
-# ticks_diff() over the ticks since is always in range
+# The clocks (the long clock, the ms in the state) take in the ticks at least this often, so
+# a ticks_diff() over the ticks since is always in range
 _FOLD_MS = 3600000
 
 # What the ESP32 driver raises when it refuses a call: OSError for the codes MicroPython
@@ -472,9 +474,9 @@ class OWLink:
     tests: now_ms returns ticks that wrap at a port-defined period, and ticks_diff is the
     difference that goes with them.
 
-    The timers run on ticks_diff(), so the period, the timeouts and backoff_max_ms are at
-    most 2^28 ms (3.1 days; the C core allows up to 2^32). Time in state and the failure age
-    come from a clock without limit, which poll() keeps up to date."""
+    The period, timeouts and backoff_max_ms are at most 2^28 ms (3.1 days). The timers and
+    the time in state count the ms in the current state, the failure age the long clock;
+    poll() keeps both up to date, so a state can last any time."""
 
     def __init__(self, link, ssid=None, password=None, poll_period_ms=50, start_timeout_ms=5000,
                  join_timeout_ms=20000, recovery_timeout_ms=20000, backoff_base_ms=1000,
@@ -525,8 +527,7 @@ class OWLink:
         self._tick = self._now()  # the ticks taken into _clock_ms so far
         self._clock_ms = 0        # the long clock: ms since the manager was created
         self._state = IDLE
-        self._state_tick = self._tick  # ticks at the entry to the state (the timers)
-        self._state_ms = 0             # the long clock at the entry to the state
+        self._in_state_ms = 0     # ms in the current state, up to the ticks in _tick
         self._polled = False
         self._wake = False   # wake(): the next poll runs at once
         self._poll_tick = 0  # ticks at the latest poll that ran
@@ -623,10 +624,10 @@ class OWLink:
         the probe started (0 outside CONNECTED). Recorded only while CONNECTED with that
         connection current; True means recorded (queued for the next due poll), not carried out
         yet. A probe that spanned a reconnect changes nothing (False): probe again with the new
-        number. The numbers keep counting across stop() and changes of networks. The next due poll() leaves, raises DISCONNECTED and FAILED with
-        NO_TRAFFIC, then backs off and rejoins; NO_TRAFFIC counts towards a radio restart, and
-        a connection made after it doesn't reset that count until report_traffic_ok(). The
-        last report wins. Call it from the task that polls (MicroPython has no lock)."""
+        number. The numbers keep counting across stop() and changes of networks. The next
+        due poll() leaves, raises DISCONNECTED and FAILED with NO_TRAFFIC, then backs off and
+        rejoins; NO_TRAFFIC counts towards a radio restart, and a connection made after it
+        doesn't reset that count until report_traffic_ok(). The last report wins. Call it from the task that polls (MicroPython has no lock)."""
         return self._report_traffic(connection, _TRAFFIC_NO_TRAFFIC)
 
     def report_traffic_ok(self, connection):
@@ -655,7 +656,7 @@ class OWLink:
     def status(self):
         """State, time in state, last failure (reason, raw code, age), counters, next retry."""
         now = self._clock_at(self._now())
-        in_state = now - self._state_ms
+        in_state = self._in_state_ms
         next_retry = 0
         if self._state == BACKOFF:
             next_retry = max(0, self._backoff_ms - in_state)
@@ -681,12 +682,13 @@ class OWLink:
     # ---- The state machine ----
 
     def _clock_at(self, tick):
-        """The long clock at tick, in ms since the manager was created. Ticks wrap at a
-        port-defined period and ticks_diff() is right only within half of it, so the clock
-        takes in the ticks since the previous call: a state can last any time. poll() calls it
-        at least every _FOLD_MS; it grows past the small-int range (2^30 on rp2 and ESP32)
-        after 12 days, so the 50 ms path doesn't touch it."""
-        self._clock_ms += self._ticks_diff(tick, self._tick)
+        """The long clock at tick, in ms since the manager was created; the ms in the state
+        advance with it. Ticks wrap at a port-defined period and ticks_diff() is right only
+        within half of it, so both take in the ticks since the previous call: a state can
+        last any time. poll() calls it at least every _FOLD_MS, and each transition once."""
+        step = self._ticks_diff(tick, self._tick)
+        self._clock_ms += step
+        self._in_state_ms += step
         self._tick = tick
         return self._clock_ms
 
@@ -700,8 +702,7 @@ class OWLink:
         now = self._clock_at(tick)
         ssid_before = self.ssid  # the network the manager was on (the events name it)
         self._state = _EVENT_STATES[event_id]
-        self._state_tick = tick
-        self._state_ms = now
+        self._in_state_ms = 0
         counters = self.counters
         if from_state == CONNECTED:
             counters["disconnects"] += 1
@@ -817,9 +818,10 @@ class OWLink:
         return JOIN_TIMEOUT
 
     def _elapsed(self, tick):
-        """Ms in the current state at tick (the timers: a timed state ends long before
-        ticks_diff() runs out of range)."""
-        return self._ticks_diff(tick, self._state_tick)
+        """Ms in the current state at tick: those counted up to _tick, plus the ticks since.
+        Right however long the state lasts (a backoff with +100 % jitter and a leave wait
+        can pass half a ticks period), and in a timed state a small int: no allocation."""
+        return self._in_state_ms + self._ticks_diff(tick, self._tick)
 
     def _step(self, tick):
         # The requests first, in this order: stop, start, a change of networks (carried out

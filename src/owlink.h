@@ -139,6 +139,9 @@ typedef struct
   uint32_t (*rand32)(void *ctx);
   /** Connection details; callable from any task. */
   void (*info)(void *ctx, owlink_info_t *out);
+  /** True when the port can't join an open network (a NULL password): owlink_init() and
+   *  owlink_set_network(s) then return OWLINK_ERR_UNSUPPORTED for one. false: it can. */
+  bool no_open_networks;
 } owlink_port_t;
 
 /** Configuration; owlink_config_defaults() gives the defaults. docs/api.md#owlink_config_t */

@@ -52,7 +52,7 @@ logged; see [docs/ports.md](ports.md#owlink_esp_idf_create_sta_netif)). The name
 | `OWLINK_ERR_UNLOCK` | 9 | the take worked and the call took effect, but the hook's give failed | the functions that take the lock (`owlink_set_lock()` takes none) |
 | `OWLINK_ERR_NOT_CONNECTED` | 10 | a traffic report outside `CONNECTED` | `owlink_report_no_traffic()`, `owlink_report_traffic_ok()` |
 | `OWLINK_ERR_STALE` | 11 | a traffic report about a connection that isn't the current one | the same two |
-| `OWLINK_ERR_UNSUPPORTED` | 12 | not in this build | `owlink_pico_w_set_wake()` without lwIP's netif callback ([docs/ports.md](ports.md#owlink_pico_w_set_wake)) |
+| `OWLINK_ERR_UNSUPPORTED` | 12 | not in this build, or not on this port | `owlink_pico_w_set_wake()` without lwIP's netif callback ([docs/ports.md](ports.md#owlink_pico_w_set_wake)); an open network (a NULL password) on a port that can't join one (`owlink_port_t.no_open_networks`): `owlink_init()`, `owlink_init_networks()`, `owlink_set_network()`, `owlink_set_networks()` |
 | `OWLINK_ERR_PLATFORM` | 13 | the SDK refused a step of the port's setup | `owlink_esp_idf_port()`, and `owlink_arduino_port()` on the ESP32 core ([docs/ports.md](ports.md#owlink_arduino_port)) |
 
 The values are fixed: a new code is added at the end, never inserted.
@@ -208,14 +208,16 @@ Prepares the manager `m` for one network, `ssid` with `password`, with the confi
 
 - **`m`:** caller-owned, so it can be static ([`owlink_t`](#owlink_t)). A running manager must
   not be copied.
-- **`port`:** a port its setup function filled ([docs/ports.md](ports.md)); copied into the
-  manager, so it can be a local variable. **`cfg`** is copied too.
+- **`port`:** a port its setup function filled ([docs/ports.md](ports.md)), for this manager
+  only ([one manager per port](ports.md#one-manager-per-port)); copied into the manager, so it
+  can be a local variable. **`cfg`** is copied too.
 - **`ssid`:** 1 to `OWLINK_SSID_MAX_LEN` (32) bytes. **`password`:** NULL for an open network,
-  or at most `OWLINK_PASSWORD_MAX_LEN` (64) bytes. NULL is the spelling of an open network that
-  every port understands; an empty string is passed to the driver as it is (the Pico SDK, for
-  one, then joins with WPA2 and an empty key, which fails). The limits are there because drivers
-  copy the strings into fixed fields: the cyw43 driver copies the SSID into a 36-byte buffer
-  without checking its length.
+  or at most `OWLINK_PASSWORD_MAX_LEN` (64) bytes. A port that can't join an open network says
+  so (`no_open_networks` in [`owlink_port_t`](ports.md#writing-a-port)), and a NULL password is
+  then refused; the [arduino-pico port](ports.md#arduino-pico) does. An empty string is passed
+  to the driver as it is (the Pico SDK, for one, then joins with WPA2 and an empty key, which
+  fails). The limits are there because drivers copy the strings into fixed fields: the cyw43
+  driver copies the SSID into a 36-byte buffer without checking its length.
 - **The strings are kept as pointers:** nothing is copied, so they must stay as they are while
   the manager uses them (static strings, normally). After a change of networks, see
   [`owlink_set_network()`](#owlink_set_network) for when they are free.
@@ -233,7 +235,8 @@ Prepares the manager `m` for one network, `ssid` with `password`, with the confi
 4. `cfg` not NULL and invalid → `OWLINK_ERR_CONFIG` ([the limits](#owlink_config_t));
 5. `ssid` NULL, empty or longer than `OWLINK_SSID_MAX_LEN` bytes → `OWLINK_ERR_SSID`;
 6. `password` longer than `OWLINK_PASSWORD_MAX_LEN` bytes → `OWLINK_ERR_PASSWORD`;
-7. `OWLINK_OK`.
+7. `password` NULL on a port that can't join an open network → `OWLINK_ERR_UNSUPPORTED`;
+8. `OWLINK_OK`.
 
 **Where:** setup, before any other task uses the manager and before `owlink_set_lock()`. It
 takes no lock.
@@ -275,8 +278,9 @@ result = owlink_init_networks(&wifi, &port, NULL, networks, 2U);
 4. `cfg` not NULL and invalid → `OWLINK_ERR_CONFIG`;
 5. `networks` NULL → `OWLINK_ERR_NULL`;
 6. `count` 0 or above `OWLINK_NETWORKS_MAX` → `OWLINK_ERR_NETWORKS`;
-7. the first bad entry, in list order (its SSID checked before its password) →
-   `OWLINK_ERR_SSID` or `OWLINK_ERR_PASSWORD`;
+7. the first bad entry, in list order (its SSID, then its password's length, then an open
+   network the port can't join) → `OWLINK_ERR_SSID`, `OWLINK_ERR_PASSWORD` or
+   `OWLINK_ERR_UNSUPPORTED`;
 8. `OWLINK_OK`.
 
 **Where:** as `owlink_init()`.
@@ -320,11 +324,12 @@ use. The events and the status never point into the application's strings: they 
 2. not initialised → `OWLINK_ERR_NOT_INIT`;
 3. `ssid` NULL, empty or too long → `OWLINK_ERR_SSID`;
 4. `password` too long → `OWLINK_ERR_PASSWORD`;
-5. the take fails → `OWLINK_ERR_LOCK`;
-6. the give fails → `OWLINK_ERR_UNLOCK`: **recorded**;
-7. `OWLINK_OK`: recorded.
+5. `password` NULL on a port that can't join an open network → `OWLINK_ERR_UNSUPPORTED`;
+6. the take fails → `OWLINK_ERR_LOCK`;
+7. the give fails → `OWLINK_ERR_UNLOCK`: **recorded**;
+8. `OWLINK_OK`: recorded.
 
-Codes 1 to 5 record nothing: an earlier pending request stays.
+Codes 1 to 6 record nothing: an earlier pending request stays.
 
 **Where:** any task, a port call, the event callback; on bare metal the superloop; never an
 interrupt. It takes the lock.
@@ -347,7 +352,7 @@ its entries and their strings, the same contexts.
 2. not initialised → `OWLINK_ERR_NOT_INIT`;
 3. `networks` NULL → `OWLINK_ERR_NULL`;
 4. `count` 0 or above `OWLINK_NETWORKS_MAX` → `OWLINK_ERR_NETWORKS`;
-5. the first bad entry → `OWLINK_ERR_SSID` or `OWLINK_ERR_PASSWORD`;
+5. the first bad entry → `OWLINK_ERR_SSID`, `OWLINK_ERR_PASSWORD` or `OWLINK_ERR_UNSUPPORTED`;
 6. the take fails → `OWLINK_ERR_LOCK`;
 7. the give fails → `OWLINK_ERR_UNLOCK`: **recorded**;
 8. `OWLINK_OK`: recorded.

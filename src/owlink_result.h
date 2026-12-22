@@ -32,7 +32,7 @@ typedef enum
   OWLINK_ERR_UNLOCK,        /**< the lock wasn't given back; the call itself ran */
   OWLINK_ERR_NOT_CONNECTED, /**< a traffic report outside CONNECTED */
   OWLINK_ERR_STALE,         /**< a traffic report about a connection that isn't current */
-  OWLINK_ERR_UNSUPPORTED,   /**< not in this build (e.g. the Pico W wake without lwIP's hook) */
+  OWLINK_ERR_UNSUPPORTED,   /**< not in this build or port (an open network it can't join) */
   OWLINK_ERR_PLATFORM       /**< the SDK refused a step of the port's setup */
 } owlink_result_t;
 

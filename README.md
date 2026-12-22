@@ -84,7 +84,7 @@ retry_ms=1430 ssid=MyNetwork`), and prints the status lines every 30 s.
 | [examples/pico/basic](examples/pico/basic) | Pico W (`pico_w`), Pico 2 W (`-DPICO_BOARD=pico2_w`), bare metal | in its folder `cmake -B build -G Ninja`, then `cmake --build build`, and copy `build/owlink_basic.uf2` to the board; or from the root, preset `pico-w` / `pico2-w` |
 | [examples/pico/freertos](examples/pico/freertos) | Pico W, Pico 2 W, under FreeRTOS | as `basic`, after `git submodule update --init lib/FreeRTOS-Kernel lib/OpenRTOSAL` (the kernel and the lock and wake adapters; see **Building from the repository root**), giving `owlink_freertos.uf2`; or from the root, preset `pico-w-freertos` / `pico2-w-freertos` |
 | [examples/esp-idf/basic](examples/esp-idf/basic) | ESP-IDF targets with WiFi | after `git submodule update --init lib/OpenRTOSAL`, in its folder `idf.py set-target <target>`, then `idf.py build flash monitor`; or from the root, preset `esp-idf` |
-| [examples/micropython/asyncio_basic.py](examples/micropython/asyncio_basic.py) | MicroPython on Pico W / Pico 2 W, ESP32 | copy it with `micropython/owlink.py` and your `wifi_credentials.py` to the board; it also checks traffic with an HTTP `HEAD` to a LAN server |
+| [examples/micropython/asyncio_basic.py](examples/micropython/asyncio_basic.py) | MicroPython on Pico W / Pico 2 W, ESP32 | copy `micropython/owlink.py` and your `wifi_credentials.py` to the board, then `mpremote run asyncio_basic.py` (or save the example there as `main.py`); it also checks traffic with an HTTP `HEAD` to a LAN server |
 
 The Pico SDK and ESP-IDF examples take the network from `wifi_credentials.h`: copy
 `wifi_credentials.example.h` to `wifi_credentials.h` next to it and set your network there.
@@ -392,9 +392,11 @@ returns `OWLINK_ERR_CONFIG` for a zero period, timeout or base, a base above the
 or a jitter above 100 %. It returns `OWLINK_ERR_SSID` for an SSID that is NULL or of 0 or
 more than 32 bytes, and `OWLINK_ERR_PASSWORD` for a password of more than 64
 (`OWLINK_SSID_MAX_LEN`, `OWLINK_PASSWORD_MAX_LEN`): drivers copy them into fixed fields, the
-cyw43 driver without checking the SSID's length. A NULL password is an open network, the spelling every port
-understands; an empty string is passed to the driver as it is (the Pico SDK then joins with
-WPA2 and an empty key, which fails).
+cyw43 driver without checking the SSID's length. Use a NULL password for an open network;
+on a port that can't join one (`no_open_networks`, set by the
+[arduino-pico port](docs/ports.md#arduino-pico)) it returns `OWLINK_ERR_UNSUPPORTED`. An empty
+string is passed to the driver as it is (the Pico SDK then joins with WPA2 and an empty key,
+which fails).
 
 ### Checking traffic
 
@@ -622,8 +624,8 @@ arch mode (see [the Pico W port](docs/ports.md#owlink_pico_w_set_wake)).
 
 ## Port contract (`owlink_port_t`)
 
-Function pointers plus a context passed back to each. The full contract, with the link
-reading and the lock and wake hooks: [Writing a port](docs/ports.md#writing-a-port).
+Function pointers plus a context passed back to each, and one flag. The full contract, with
+the link reading and the lock and wake hooks: [Writing a port](docs/ports.md#writing-a-port).
 
 | Function | Contract |
 |---|---|
@@ -634,10 +636,13 @@ reading and the lock and wake hooks: [Writing a port](docs/ports.md#writing-a-po
 | `now_ms()` | milliseconds that wrap only at 2^32 |
 | `rand32()` | 32 random bits (the backoff jitter) |
 | `info(&out)` | address, RSSI, channel where available; callable from any task. The address only when `link_status()` would count it |
+| `no_open_networks` | a flag, not a function: `true` when the port can't join an open network, which the manager then refuses with `OWLINK_ERR_UNSUPPORTED` when it is configured; `false` (zero-filled): it can |
 
 Ports keep no timers and never wait (the core does all the timing), and each documents
-which of its SDK's calls block. A port takes no lock for the manager: that is the
-application's (`owlink_set_lock()`, [Locks and waking](#locks-and-waking-rtos)).
+which of its SDK's calls block. Each drives one station interface and keeps static state, so
+it serves [one manager](docs/ports.md#one-manager-per-port). A port takes no lock for the
+manager: that is the application's (`owlink_set_lock()`,
+[Locks and waking](#locks-and-waking-rtos)).
 Ports whose interface is always up after the boot bring-up report `DOWN`, never `OFF`.
 The credential and stale-association rules were checked against Pico SDK 2.3.0 (cyw43-driver
 and lwIP), arduino-pico 6.5.0 and the Arduino ESP32 core 4.0.0; ESP-IDF's event structures

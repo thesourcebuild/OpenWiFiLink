@@ -585,6 +585,33 @@ def test_S19_clock_wrap():
     assert r.ms_between(w.EVENT_JOINING, w.EVENT_FAILED) == 20000
     assert r.first_event(w.EVENT_FAILED).tick < 30000  # after the wrap
 
+    # At the largest valid backoff, +100% jitter reaches half a ticks period.
+    # The deadline still expires there, or later if the port is still leaving.
+    quarter = PERIOD // 4
+    for link_status in (w.LINK_DOWN, w.LINK_LEAVING):
+        r = Rig(start=PERIOD - 100, poll_period_ms=quarter, backoff_base_ms=quarter,
+                backoff_max_ms=quarter, jitter_pct=100, leave_timeout_ms=quarter)
+        r.rand = _HALF
+        r.link.join_ok = False
+        r.mgr.start()
+        r.clock.add(r.mgr.poll())
+        assert r.mgr.poll() == quarter
+        assert r.last_event().retry_ms == _HALF
+        r.link.join_ok = True
+        r.set_link(link_status)
+        r.clock.add(quarter)
+        assert r.mgr.poll() == quarter
+        assert r.link.joins == 1
+        r.clock.add(quarter)
+        wait = r.mgr.poll()
+        if link_status == w.LINK_LEAVING:
+            assert wait == quarter
+            assert r.link.joins == 1
+            r.clock.add(quarter)
+            r.mgr.poll()
+        assert r.link.joins == 2
+        assert r.state() == w.JOINING
+
 
 def make(ssid="TestNet", password=None, **config):
     """A manager on the fake clock (CPython has no time.ticks_ms())."""
@@ -724,6 +751,11 @@ def test_S23_long_states():
     r.set_link(w.LINK_DOWN)
     r.advance(50)
     assert r.state() == w.BACKOFF
+    # The long clock is past MicroPython's small ints (2^30) by now; the backoff's timer
+    # counts only its own ms, which stay small (no allocation per poll on a board)
+    assert r.mgr._clock_ms >= 1 << 30
+    assert r.mgr._in_state_ms < 1 << 30
+    assert r.mgr._elapsed(r.clock.now()) < 1 << 30
     r.mgr.stop()
     r.advance(50)
     assert r.state() == w.IDLE
@@ -1974,42 +2006,92 @@ def test_P11_asyncio_probe_socket_errors():
     sys.path.append(_HERE + "/../examples/micropython")
     import asyncio_basic as example
 
-    class FailingSocket:
-        AF_INET = 2
-        SOCK_STREAM = 1
+    # The probe address: worked out once at startup, from an IPv4 address only
+    target = example.probe_target("192.168.1.23", 80)
+    assert target[-1] == ("192.168.1.23", 80)
+    for bad in ("router.lan", "192.168.1", "192.168.1.256", "192.168.1.x", "1.2.3.4.5", ""):
+        try:
+            example.probe_target(bad, 80)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
 
+    class FailingSocket:
         def __init__(self, failure):
             self.failure = failure
-            self.closed = False
-
-        def getaddrinfo(self, host, port, family, sock_type):
-            if self.failure == "lookup":
-                raise OSError(errno.EIO)
-            return [(family, sock_type, 6, "", (host, port))]
+            self.closed = 0
 
         def socket(self, family, sock_type, protocol):
+            assert (family, sock_type, protocol) == target[:3]
             if self.failure == "create":
                 raise OSError(errno.ENOMEM)
             return self
 
         def setblocking(self, blocking):
             assert not blocking
+            if self.failure == "setup":
+                raise OSError(errno.EIO)
 
         def connect(self, addr):
-            raise OSError(errno.ECONNREFUSED)
+            assert addr == target[-1]
+            if self.failure == "connect_local":
+                raise OSError(errno.ENOBUFS, "no buffers")
+            raise OSError(errno.ECONNREFUSED, "connection refused")
 
         def close(self):
-            self.closed = True
+            self.closed += 1
+
+    class ReportedFailure(Exception):
+        pass
+
+    class ProbeWifi:
+        def status(self):
+            return {"connection": 1}
+
+        def report_no_traffic(self, connection):
+            assert connection == 1
+            assert attempts == ["create", "connect"]
+            raise ReportedFailure()
+
+    attempts = []
+
+    async def scripted_probe(probe_to):
+        failure = "create" if not attempts else "connect"
+        attempts.append(failure)
+        example.socket = FailingSocket(failure)
+        return await real_probe(probe_to)
+
+    async def check_reports():
+        example.connected.set()
+        try:
+            await example.check_traffic(ProbeWifi(), target)
+        except ReportedFailure:
+            pass
+        finally:
+            example.connected.clear()
 
     real_socket = example.socket
+    real_probe = example.probe_once
+    probe_period = example.PROBE_EVERY_S
     try:
-        for failure in ("lookup", "create", "connect"):
+        # The board couldn't make the probe: None. The exchange failed: False. A socket made
+        # is closed exactly once
+        for failure, expected in (("create", None), ("setup", None), ("connect_local", None),
+                                  ("connect", False)):
             fake = FailingSocket(failure)
             example.socket = fake
-            assert not example.asyncio.run(example.probe_once("192.168.1.23", 80))
-            assert fake.closed == (failure == "connect")
+            assert example.asyncio.run(example.probe_once(target)) is expected, failure
+            assert fake.closed == (0 if failure == "create" else 1), failure
+
+        # The checker reports only the failed exchange, not the probe it couldn't make
+        example.PROBE_EVERY_S = 0
+        example.probe_once = scripted_probe
+        example.asyncio.run(check_reports())
+        assert attempts == ["create", "connect"]
     finally:
         example.socket = real_socket
+        example.probe_once = real_probe
+        example.PROBE_EVERY_S = probe_period
 
 
 def test_P10_esp32_got_ip_after_leave():
