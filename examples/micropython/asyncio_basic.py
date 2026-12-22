@@ -62,19 +62,16 @@ def probe_target(ip, port):
 async def probe_once(target):
     """True when the probe host answers an HTTP request in time, False when the exchange
     failed (refused, reset, no reply in time), None when the board couldn't make the probe
-    (no socket, memory or buffers for it), which says nothing about the link. The socket is
-    closed on every path, also when the task is cancelled."""
+    (no socket, heap memory or buffers for it), which says nothing about the link. The socket
+    is closed on every path, also when the task is cancelled."""
     family, sock_type, protocol, _, addr = target
+    result = None
+    sock = None
+    ready = False  # a non-blocking socket exists: an OSError from here on is the exchange's
     try:
         sock = socket.socket(family, sock_type, protocol)
-    except OSError:
-        return None
-    try:
         sock.setblocking(False)
-    except OSError:
-        sock.close()
-        return None
-    try:
+        ready = True
         try:
             sock.connect(addr)
         except OSError as er:
@@ -82,13 +79,17 @@ async def probe_once(target):
                 raise
         line = await asyncio.wait_for(_http_head(asyncio.StreamWriter(sock, {})),
                                       PROBE_TIMEOUT_S)
-        return line.startswith(b"HTTP/")
+        result = line.startswith(b"HTTP/")
     except asyncio.TimeoutError:
-        return False
+        result = False
+    except MemoryError:
+        result = None  # the heap, anywhere in the probe: nothing learned about the link
     except OSError as er:
-        return None if er.errno in _LOCAL_SOCKET_ERRORS else False
+        result = False if ready and er.errno not in _LOCAL_SOCKET_ERRORS else None
     finally:
-        sock.close()
+        if sock is not None:
+            sock.close()
+    return result
 
 
 async def check_traffic(wifi, target):

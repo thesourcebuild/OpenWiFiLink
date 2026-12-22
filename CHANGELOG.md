@@ -3,6 +3,50 @@
 OpenWiFiLink's versions, newest first. From 0.6.0 on, each version has an **Upgrading** list:
 what can break, and how to fix it. Back to the [README](README.md).
 
+## 0.7.4
+
+Fixes for the Arduino ESP32 core 3.0, MicroPython's ESP32 link and the asyncio example.
+
+### Fixed
+
+- **The Arduino ESP32 port didn't build on core 3.0.x.** It checked three disconnect reasons
+  (210 to 212: no AP with compatible security, none in the auth-mode threshold, none in the
+  RSSI threshold) by their ESP-IDF names, which ESP-IDF added in 5.2; core 3.0.x ships ESP-IDF
+  5.1. Those three are now checked only on ESP-IDF 5.2 or later; on 5.1 no reason uses 210 to
+  212, so the reason table is unchanged. Built with core 3.0.0.
+- **MicroPython's `Esp32Link` could hold back the radio restart.** From MicroPython 1.22
+  on, the previous attempt's failure code (201, 202 and, from 1.23, 210-212) still shows after
+  `connect()`, until `GOT_IP` or a new disconnect. The link took it, when the join timed out, as the
+  attempt's result: after one `AUTH_FAILED`, a driver that never answered failed every join
+  with `AUTH_FAILED`, which never escalates, and the radio was never restarted. Now a code
+  that showed before `connect()` and still shows after it reads as no news until the status
+  changes, so such a join ends in `JOIN_TIMEOUT` (the code still in the status), which
+  escalates. A repeat of the same failure, such as the same wrong password, can't be told
+  from it and ends so too. On 1.20 and 1.21, which show `STAT_CONNECTING` after `connect()`,
+  only a code that lands during `connect()` reads differently: it fails the join at once when
+  it differs from the code before, and reads as no news when it is the same.
+- **The asyncio example's probe stopped the traffic check on a full heap.** `probe_once()`
+  handled `OSError(ENOMEM)` but not `MemoryError`, which MicroPython raises when the socket
+  or a buffer can't be allocated, and `check_traffic()` ended. A `MemoryError` anywhere in the
+  probe now counts as a probe the board couldn't make: nothing reported, checked again later.
+  `probe_once()` has one return again.
+
+### Upgrading
+
+- Nothing to change in code. A custom port that reports `JOINING` with a reason should
+  report only a failure this attempt has met while the platform retries by itself, never a
+  code left from an earlier attempt ([the link reading](docs/ports.md#the-link-reading)).
+
+### Tests
+
+- The ESP32 fake models MicroPython's state (the latest reason, cleared only on `GOT_IP`;
+  connected; a requested `connect()` and its reconnect count) and its `status()` before and
+  from 1.22. P02 covers both: the old code as no news on 1.24, a new code after it, a code
+  landing right after `connect()`, and an old `AUTH_FAILED` with a driver that never answers,
+  which ends in `JOIN_TIMEOUT` and a radio restart (fails on 0.7.3 with 1.24). P03 and P10 run
+  on both. P11: `MemoryError` when the socket is created and during the exchange, and the
+  checker goes on after it (fails on 0.7.3).
+
 ## 0.7.3
 
 A fix to 0.7.2's clock for `owlink_get_status()`.

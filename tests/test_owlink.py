@@ -1563,11 +1563,20 @@ def test_M05_cyw43_join_tracker():
 # ---- MicroPython only ----
 
 class FakeEsp32Wlan:
-    """ESP32's WLAN: status() is a STAT_ value or the latest disconnect reason, and
-    status('rssi') raises unless associated."""
+    """ESP32's WLAN as MicroPython's network_wlan.c keeps it: the latest disconnect reason
+    (cleared only on GOT_IP), connected (GOT_IP), and a requested connect() with its
+    reconnect count (reconnects=0 is stored as 1). status() puts them together as the given
+    MicroPython version does: from 1.22 on, 201, 202 (also for 205) and, from 1.23, 210 to
+    212 show before STAT_CONNECTING, and 8 shows as STAT_IDLE. status('rssi') raises unless
+    associated. Setting code is a test's event: 1010 GOT_IP, 1000 idle, a reason a
+    disconnect event."""
 
-    def __init__(self):
-        self.code = 1000  # STAT_IDLE
+    def __init__(self, mp=(1, 24)):
+        self.mp = mp
+        self.reason = 0
+        self.connected = False
+        self.requested = False
+        self.reconnects = 0
         self.associated = False
         self.address = "0.0.0.0"
         self.is_active = True
@@ -1576,6 +1585,29 @@ class FakeEsp32Wlan:
         # (OSError for the codes MicroPython names, RuntimeError for the rest)
         self.fails = None
         self.calls = []
+        self.code_after_connect = None  # a disconnect event lands right after connect()
+
+    @property
+    def code(self):
+        return self.status()
+
+    @code.setter
+    def code(self, value):
+        if value == 1010:
+            self.connected = True
+            self.reason = 0
+        elif value == 1000:
+            self.connected = False
+            self.requested = False
+            self.reason = 0
+        else:
+            self.disconnect_event(value)
+
+    def disconnect_event(self, reason):
+        self.connected = False
+        self.reason = reason
+        if self.requested:
+            self.reconnects += 1  # at the 1 reconnect stored for reconnects=0: no retry
 
     def _refuse(self):
         if self.fails is not None:
@@ -1586,6 +1618,8 @@ class FakeEsp32Wlan:
             self.calls.append("active(%s)" % args[0])
             self._refuse()
             self.is_active = args[0]
+            if args[0]:
+                self.reconnects = 0  # STA_START
             return None
         return self.is_active
 
@@ -1596,9 +1630,14 @@ class FakeEsp32Wlan:
     def connect(self, ssid, key):
         self.calls.append("connect")
         self._refuse()
+        self.reconnects = 0
+        self.requested = True
+        if self.code_after_connect is not None:
+            self.disconnect_event(self.code_after_connect)
 
     def disconnect(self):
         self.calls.append("disconnect")
+        self.requested = False  # before the driver call; an association's 8 comes later
         self._refuse()
 
     def status(self, *args):
@@ -1607,7 +1646,24 @@ class FakeEsp32Wlan:
             if not self.associated:
                 raise OSError(-1)
             return -60  # 'rssi'
-        return self.code
+        code = None
+        if self.connected:
+            code = 1010
+        elif self.mp >= (1, 22):
+            if self.reason in (201, 202) or (self.mp >= (1, 23) and 210 <= self.reason <= 212):
+                code = self.reason
+            elif self.reason == 205:
+                code = 202
+            elif self.reason == 8:
+                code = 1000
+        if code is None:
+            if self.requested and self.reconnects < 1:
+                code = 1001
+            elif self.reason == 0:
+                code = 1000
+            else:
+                code = self.reason
+        return code
 
     def ifconfig(self):
         return (self.address, "255.255.255.0", "192.168.1.1", "192.168.1.1")
@@ -1625,39 +1681,77 @@ def test_P01_esp32_got_ip_without_address():
 
 
 def test_P02_esp32_previous_code():
-    wlan = FakeEsp32Wlan()
+    # MicroPython 1.20 and 1.21: connect() shows STAT_CONNECTING until this attempt's own
+    # disconnect, so every code after it is this attempt's, the old one's too
+    wlan = FakeEsp32Wlan(mp=(1, 21))
     link = w.Esp32Link(wlan)
     wlan.code = 201  # the previous attempt's failure
-    link.join("TestNet", "secret-pass")
-    assert link.read() == (w.LINK_JOINING, w.AP_NOT_FOUND, 201)  # no news
+    assert link.join("TestNet", "secret-pass")
+    assert link.read() == (w.LINK_JOINING, w.NONE, 1001)
+    wlan.code = 201
+    assert link.read() == (w.LINK_FAILED, w.AP_NOT_FOUND, 201)
+    assert link.join("TestNet", "secret-pass")
     wlan.code = 202
     assert link.read() == (w.LINK_FAILED, w.AUTH_FAILED, 202)
+
+    # 1.22 and later: the old code shows until GOT_IP or a new disconnect. While it shows it
+    # is no news; a new disconnect with another code is this attempt's; after GOT_IP a code
+    # is new again
+    wlan = FakeEsp32Wlan()
+    link = w.Esp32Link(wlan)
+    wlan.code = 201
+    assert link.join("TestNet", "secret-pass")
+    assert link.read() == (w.LINK_JOINING, w.NONE, 201)
+    wlan.code = 205  # shown as 202
+    assert link.read() == (w.LINK_FAILED, w.AUTH_FAILED, 202)
+    assert link.join("TestNet", "secret-pass")
+    assert link.read() == (w.LINK_JOINING, w.NONE, 202)
     wlan.code = 1010
     wlan.associated = True
     wlan.address = "192.168.1.23"
     assert link.read()[0] == w.LINK_UP
+    wlan.associated = False
+    wlan.code = 202
+    assert link.read() == (w.LINK_FAILED, w.AUTH_FAILED, 202)
 
-    # Through the manager: the code still showing is the attempt's result at the timeout
-    wlan = FakeEsp32Wlan()
-    wlan.code = 201
-    r = Rig(link=w.Esp32Link(wlan))
-    r.mgr.start()
-    r.advance(25000)
-    assert r.first_event(w.EVENT_FAILED).reason == w.AP_NOT_FOUND
-    assert r.ms_between(w.EVENT_JOINING, w.EVENT_FAILED) == 20000
+    for mp in ((1, 21), (1, 24)):
+        # A code that lands right after connect(), other than the one before: this attempt's
+        wlan = FakeEsp32Wlan(mp=mp)
+        link = w.Esp32Link(wlan)
+        wlan.code = 201
+        wlan.code_after_connect = 202
+        assert link.join("TestNet", "secret-pass")
+        assert link.read() == (w.LINK_FAILED, w.AUTH_FAILED, 202), mp
+
+        # Through the manager: an old AUTH_FAILED, then a driver that never answers. Each
+        # join ends in JOIN_TIMEOUT (the code still showing as raw), which escalates: a radio
+        # restart after one failure
+        wlan = FakeEsp32Wlan(mp=mp)
+        wlan.code = 202
+        r = Rig(link=w.Esp32Link(wlan), join_timeout_ms=1000, restart_after_failures=1)
+        r.mgr.start()
+        r.advance(5000)
+        failed = r.first_event(w.EVENT_FAILED)
+        assert failed.reason == w.JOIN_TIMEOUT, mp
+        assert failed.raw == (202 if mp >= (1, 22) else 1001), mp
+        assert r.ms_between(w.EVENT_JOINING, w.EVENT_FAILED) == 1000, mp
+        assert r.counter("failures_by_reason")[w.AUTH_FAILED] == 0, mp
+        assert r.counter("radio_restarts") >= 1, mp
+        assert "active(False)" in wlan.calls, mp
 
 
 def test_P03_esp32_associated_with_previous_code():
-    wlan = FakeEsp32Wlan()
-    wlan.code = 202
-    r = Rig(link=w.Esp32Link(wlan))
-    r.mgr.start()
-    r.advance(100)
-    assert r.state() == w.JOINING
-    wlan.associated = True
-    assert r.link.read()[0] == w.LINK_NO_IP
-    r.advance(25000)
-    assert r.first_event(w.EVENT_FAILED).reason == w.DHCP_TIMEOUT
+    for mp in ((1, 21), (1, 24)):
+        wlan = FakeEsp32Wlan(mp=mp)
+        wlan.code = 202
+        r = Rig(link=w.Esp32Link(wlan))
+        r.mgr.start()
+        r.advance(100)
+        assert r.state() == w.JOINING, mp
+        wlan.associated = True
+        assert r.link.read()[0] == w.LINK_NO_IP, mp
+        r.advance(25000)
+        assert r.first_event(w.EVENT_FAILED).reason == w.DHCP_TIMEOUT, mp
 
 
 def test_P04_rp2_join_ends_without_code():
@@ -2025,6 +2119,8 @@ def test_P11_asyncio_probe_socket_errors():
             assert (family, sock_type, protocol) == target[:3]
             if self.failure == "create":
                 raise OSError(errno.ENOMEM)
+            if self.failure == "create_heap":
+                raise MemoryError()  # MicroPython allocates the socket on its heap
             return self
 
         def setblocking(self, blocking):
@@ -2036,6 +2132,8 @@ def test_P11_asyncio_probe_socket_errors():
             assert addr == target[-1]
             if self.failure == "connect_local":
                 raise OSError(errno.ENOBUFS, "no buffers")
+            if self.failure == "connect_heap":
+                raise MemoryError()
             raise OSError(errno.ECONNREFUSED, "connection refused")
 
         def close(self):
@@ -2050,13 +2148,13 @@ def test_P11_asyncio_probe_socket_errors():
 
         def report_no_traffic(self, connection):
             assert connection == 1
-            assert attempts == ["create", "connect"]
+            assert attempts == ["create_heap", "create", "connect"]
             raise ReportedFailure()
 
     attempts = []
 
     async def scripted_probe(probe_to):
-        failure = "create" if not attempts else "connect"
+        failure = ("create_heap", "create", "connect")[len(attempts)]
         attempts.append(failure)
         example.socket = FailingSocket(failure)
         return await real_probe(probe_to)
@@ -2076,18 +2174,20 @@ def test_P11_asyncio_probe_socket_errors():
     try:
         # The board couldn't make the probe: None. The exchange failed: False. A socket made
         # is closed exactly once
-        for failure, expected in (("create", None), ("setup", None), ("connect_local", None),
+        for failure, expected in (("create", None), ("create_heap", None), ("setup", None),
+                                  ("connect_local", None), ("connect_heap", None),
                                   ("connect", False)):
             fake = FailingSocket(failure)
             example.socket = fake
             assert example.asyncio.run(example.probe_once(target)) is expected, failure
-            assert fake.closed == (0 if failure == "create" else 1), failure
+            assert fake.closed == (0 if failure.startswith("create") else 1), failure
 
-        # The checker reports only the failed exchange, not the probe it couldn't make
+        # The checker reports only the failed exchange, not the probes it couldn't make (no
+        # heap, no socket), and goes on after them
         example.PROBE_EVERY_S = 0
         example.probe_once = scripted_probe
         example.asyncio.run(check_reports())
-        assert attempts == ["create", "connect"]
+        assert attempts == ["create_heap", "create", "connect"]
     finally:
         example.socket = real_socket
         example.probe_once = real_probe
@@ -2097,72 +2197,76 @@ def test_P11_asyncio_probe_socket_errors():
 def test_P10_esp32_got_ip_after_leave():
     # leave() with GOT_IP still showing: LINK_LEAVING and no address until the disconnect
     # event (8) shows; then DOWN; NetB's GOT_IP counts. Nothing waits in the link
-    wlan = FakeEsp32Wlan()
-    link = w.Esp32Link(wlan)
-    assert link.join("NetA", "pass-a")
-    wlan.code = 1010
-    wlan.associated = True
-    wlan.address = "192.168.1.23"
-    assert link.read()[0] == w.LINK_UP
-    link.leave()  # the disconnect event hasn't come yet: status still GOT_IP
-    assert link.read() == (w.LINK_LEAVING, w.NONE, 1010)
-    assert link.info()["ip"] is None
-    wlan.code = 8
-    wlan.associated = False
-    assert link.read()[0] == w.LINK_DOWN
-    assert link.join("NetB", "pass-b")
-    assert link.read()[0] == w.LINK_JOINING  # 8, from before this connect(): no news
-    wlan.code = 1010
-    wlan.associated = True
-    assert link.read()[0] == w.LINK_UP
-    assert link.info()["ip"] == "192.168.1.23"
+    for mp in ((1, 21), (1, 24)):
+        wlan = FakeEsp32Wlan(mp=mp)
+        link = w.Esp32Link(wlan)
+        assert link.join("NetA", "pass-a")
+        wlan.code = 1010
+        wlan.associated = True
+        wlan.address = "192.168.1.23"
+        assert link.read()[0] == w.LINK_UP
+        link.leave()  # the disconnect event hasn't come yet: status still GOT_IP
+        assert link.read() == (w.LINK_LEAVING, w.NONE, 1010)
+        assert link.info()["ip"] is None
+        wlan.code = 8
+        wlan.associated = False
+        assert link.read()[0] == w.LINK_DOWN
+        assert link.join("NetB", "pass-b")
+        # The 8: 1.20 and 1.21 show STAT_CONNECTING after connect(), later ones STAT_IDLE
+        # until GOT_IP or a new disconnect (no news either way)
+        expected = (w.LINK_JOINING, w.NONE, 1001) if mp < (1, 22) else (w.LINK_DOWN, w.NONE, 1000)
+        assert link.read() == expected, mp
+        wlan.code = 1010
+        wlan.associated = True
+        assert link.read()[0] == w.LINK_UP
+        assert link.info()["ip"] == "192.168.1.23"
 
-    # The event never comes and the manager joins after its leave_timeout_ms: the join ends
-    # LEAVING, GOT_IP stays JOINING until the status shows something else
-    wlan = FakeEsp32Wlan()
-    link = w.Esp32Link(wlan)
-    assert link.join("NetA", "pass-a")
-    wlan.code = 1010
-    wlan.associated = True
-    wlan.address = "192.168.1.23"
-    assert link.read()[0] == w.LINK_UP
-    link.leave()
-    assert link.read()[0] == w.LINK_LEAVING
-    assert link.join("NetB", "pass-b")
-    assert link.read()[0] == w.LINK_JOINING
-    wlan.code = 8
-    wlan.associated = False
-    assert link.read()[0] == w.LINK_DOWN
-    wlan.code = 1010
-    wlan.associated = True
-    assert link.read()[0] == w.LINK_UP
+        # The event never comes and the manager joins after its leave_timeout_ms: the join ends
+        # LEAVING, GOT_IP stays JOINING until the status shows something else
+        wlan = FakeEsp32Wlan(mp=mp)
+        link = w.Esp32Link(wlan)
+        assert link.join("NetA", "pass-a")
+        wlan.code = 1010
+        wlan.associated = True
+        wlan.address = "192.168.1.23"
+        assert link.read()[0] == w.LINK_UP
+        link.leave()
+        assert link.read()[0] == w.LINK_LEAVING
+        assert link.join("NetB", "pass-b")
+        assert link.read()[0] == w.LINK_JOINING
+        wlan.code = 8
+        wlan.associated = False
+        assert link.read()[0] == w.LINK_DOWN
+        wlan.code = 1010
+        wlan.associated = True
+        assert link.read()[0] == w.LINK_UP
 
-    # The event already came (8) when leave() is read: DOWN at once; NetB's GOT_IP counts
-    wlan = FakeEsp32Wlan()
-    link = w.Esp32Link(wlan)
-    link.leave()
-    wlan.code = 8
-    assert link.read()[0] == w.LINK_DOWN
-    assert link.join("NetB", "pass-b")
-    wlan.code = 1010
-    wlan.associated = True
-    wlan.address = "192.168.1.23"
-    assert link.read()[0] == w.LINK_UP
+        # The event already came (8) when leave() is read: DOWN at once; NetB's GOT_IP counts
+        wlan = FakeEsp32Wlan(mp=mp)
+        link = w.Esp32Link(wlan)
+        link.leave()
+        wlan.code = 8
+        assert link.read()[0] == w.LINK_DOWN
+        assert link.join("NetB", "pass-b")
+        wlan.code = 1010
+        wlan.associated = True
+        wlan.address = "192.168.1.23"
+        assert link.read()[0] == w.LINK_UP
 
-    # Through the manager: a driver that never drops (GOT_IP stays after leave()) is held as
-    # LEAVING for leave_timeout_ms, then joined, then ends in JOIN_TIMEOUT, which escalates
-    wlan = FakeEsp32Wlan()
-    r = Rig(link=w.Esp32Link(wlan), join_timeout_ms=1000)
-    r.mgr.start()
-    r.advance(100)
-    wlan.code = 1010
-    wlan.associated = True
-    wlan.address = "192.168.1.23"
-    r.advance(100)
-    assert r.state() == w.CONNECTED
-    assert r.mgr.report_no_traffic(r.status()["connection"])
-    r.advance(3500)
-    assert r.counter("failures_by_reason")[w.JOIN_TIMEOUT] == 1
+        # Through the manager: a driver that never drops (GOT_IP stays after leave()) is held as
+        # LEAVING for leave_timeout_ms, then joined, then ends in JOIN_TIMEOUT, which escalates
+        wlan = FakeEsp32Wlan(mp=mp)
+        r = Rig(link=w.Esp32Link(wlan), join_timeout_ms=1000)
+        r.mgr.start()
+        r.advance(100)
+        wlan.code = 1010
+        wlan.associated = True
+        wlan.address = "192.168.1.23"
+        r.advance(100)
+        assert r.state() == w.CONNECTED
+        assert r.mgr.report_no_traffic(r.status()["connection"])
+        r.advance(3500)
+        assert r.counter("failures_by_reason")[w.JOIN_TIMEOUT] == 1
 
 
 # ---- status lines ----

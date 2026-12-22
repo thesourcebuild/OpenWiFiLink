@@ -219,8 +219,8 @@ static owlink_reason_t owlink_failed_reason(const owlink_link_status_t *link,
 }
 
 /* The reason a join that timed out ends with: associated without an address is a DHCP
- * timeout; a failure the platform still shows (a JOINING reading's reason) is the attempt's
- * result; otherwise nothing associated in time. */
+ * timeout; a failure this attempt met while the platform retries (a JOINING reading's
+ * reason) is the attempt's result; otherwise nothing associated in time. */
 static owlink_reason_t owlink_join_timeout_reason(const owlink_link_status_t *link)
 {
   owlink_reason_t reason = OWLINK_REASON_JOIN_TIMEOUT;

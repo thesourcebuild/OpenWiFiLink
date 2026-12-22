@@ -861,7 +861,7 @@ The event's name without its prefix (`"STARTED"` for `OWLINK_EVENT_STARTED`, `"J
 |---|---|---|---|
 | `poll_period_ms` | 50 | how often the link is read: `owlink_poll()`'s longest wait | not 0 |
 | `start_timeout_ms` | 5000 | the longest time in `STARTING` without the interface up; then `FAILED` with `DRIVER_ERROR` | not 0 |
-| `join_timeout_ms` | 20000 | the longest time in `JOINING` without an address; then `FAILED` with `DHCP_TIMEOUT` (associated), a failure the platform still shows, or `JOIN_TIMEOUT` | not 0 |
+| `join_timeout_ms` | 20000 | the longest time in `JOINING` without an address; then `FAILED` with `DHCP_TIMEOUT` (associated), a failure this attempt met while the platform retries ([the link reading](ports.md#the-link-reading)), or `JOIN_TIMEOUT` | not 0 |
 | `recovery_timeout_ms` | 20000 | the longest time in `RECOVERING` without the link back; then `FAILED` with `RECOVERY_TIMEOUT` | not 0 |
 | `backoff_base_ms` | 1000 | the first retry delay | not 0, at most `backoff_max_ms` |
 | `backoff_max_ms` | 30000 | the longest retry delay | at least `backoff_base_ms` |
@@ -1079,8 +1079,9 @@ The manager. Caller-owned, so it can be static; its fields are private (read the
   the manager.
 - `link_status()` fills an `owlink_link_status_t`: the link (`OWLINK_LINK_OFF`, `DOWN`,
   `JOINING`, `NO_IP`, `UP`, `FAILED`, `LEAVING`), a `reason` with `FAILED` (with `JOINING`, a
-  failure the platform still shows from before, on MicroPython's ESP32, taken as the attempt's
-  result if the join times out), and `raw`, the platform's own code, which the status lines show.
+  failure this attempt already met while the platform retries by itself, taken as the attempt's
+  result if the join times out: [the link reading](ports.md#the-link-reading)), and `raw`, the
+  platform's own code, which the status lines show.
   `LEAVING`: under [`owlink_config_t`](#owlink_config_t).
 - The lock hook: [`owlink_set_lock()`](#owlink_set_lock). The wake hook:
   [`owlink_wake()`](#owlink_wake).

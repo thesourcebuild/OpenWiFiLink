@@ -193,7 +193,7 @@ made after the commit, also from that transition's callbacks, waits for the next
 | `JOINING` | `join()` returned false | `BACKOFF`, `leave()` | `FAILED` | `DRIVER_ERROR` |
 | `JOINING` | `UP` | `CONNECTED` | `CONNECTED` | — |
 | `JOINING` | `FAILED` | `BACKOFF`, `leave()` | `FAILED` | the port's reason; `LINK_LOST` becomes `CONNECT_FAILED` |
-| `JOINING` | `join_timeout_ms` over | `BACKOFF`, `leave()` | `FAILED` | `DHCP_TIMEOUT` if `NO_IP`; else the reason a `JOINING` reading carries (a failure the platform still shows, MicroPython ESP32); else `JOIN_TIMEOUT` |
+| `JOINING` | `join_timeout_ms` over | `BACKOFF`, `leave()` | `FAILED` | `DHCP_TIMEOUT` if `NO_IP`; else the reason a `JOINING` reading carries (a failure this attempt met while the platform retries by itself); else `JOIN_TIMEOUT` |
 | `CONNECTED` | traffic reported OK for this connection | (taken before the link is read; after a `NO_TRAFFIC` failure the escalation count starts over) | — | — |
 | `CONNECTED` | `JOINING` / `NO_IP` | `RECOVERING` | `LINK_INTERRUPTED` | `LINK_LOST` / `IP_LOST` (a disconnect, not a failure) |
 | `CONNECTED`, `RECOVERING` | `DOWN` | `BACKOFF`, `leave()` | `FAILED` | `LINK_LOST` |
@@ -508,6 +508,13 @@ asyncio.create_task(owlink.run(wifi))              # the only poller from here o
   manager holds the join meanwhile, up to `leave_timeout_ms`. If the join comes first, the
   old link reads `JOINING` until it is gone, including when only the password changes.
   A link that never goes ends in `JOIN_TIMEOUT` and is retried.
+- On the ESP32 from MicroPython 1.22 on, the previous attempt's failure code (201, 202 and,
+  from 1.23, 210-212) still shows after the next `connect()`, until `GOT_IP` or a new
+  disconnect.
+  `Esp32Link` reads it as no news: a join with no answer ends in `JOIN_TIMEOUT`, which
+  escalates to a radio restart. A repeat of the same failure, such as the same wrong password,
+  can't be told from it and ends so too; the status still shows the code
+  (`JOIN_TIMEOUT (code 202)`).
 - MicroPython 1.24 or later is recommended. On the Pico W its `wlan.ipconfig()` shows
   whether DHCP has bound the address, which `Cyw43Link` uses after a switch of networks
   (`NO_IP` until bound, as [the Pico W port](docs/ports.md#pico-w)). Before 1.24 a switch can

@@ -342,11 +342,18 @@ class Esp32Link:
     After leave(), STAT_GOT_IP is the previous association's until the status shows anything
     else (it clears only on the disconnect event): until then read() returns LINK_LEAVING, and
     the manager holds the next join (no waiting here). After a join that came first (the
-    manager's leave_timeout_ms ran out), GOT_IP reads JOINING until something else is seen."""
+    manager's leave_timeout_ms ran out), GOT_IP reads JOINING until something else is seen.
+
+    MicroPython clears the latest disconnect reason only on GOT_IP. From 1.22 on, status()
+    shows 201, 202 and (from 1.23) 210-212 even after connect(), and 8 as STAT_IDLE (1.20 and
+    1.21 show STAT_CONNECTING): a code that showed before connect() and still shows after it
+    is the previous attempt's. It reads as no news, never as this attempt's result, until the
+    status changes; a join with no answer then ends in JOIN_TIMEOUT, which escalates. The same
+    failure again can't be told from it, and ends so too."""
 
     def __init__(self, wlan):
         self._wlan = wlan
-        self._stale = None  # a code still showing from before our latest connect()
+        self._stale = None  # the previous attempt's code, still showing after connect()
         # After leave(): STAT_GOT_IP is still the previous association's until the status
         # shows anything else (it clears only on the disconnect event)
         self._await_down = False
@@ -355,15 +362,14 @@ class Esp32Link:
 
     def join(self, ssid, password):
         self._leaving = False  # the join supersedes a leave still pending
+        before = self._wlan.status()
         try:
             self._wlan.connect(ssid, password)
         except _ESP32_ERRORS:
             return False
-        # MicroPython keeps the previous attempt's code until GOT_IP or a new disconnect
-        # (connect() doesn't reset it, and a disconnect() of a station that isn't connected
-        # posts no event): a code showing now is not this attempt's.
         status = self._wlan.status()
-        self._stale = status if _is_esp_reason(status) else None
+        # A code that changed during connect() is a new disconnect: this attempt's
+        self._stale = status if _is_esp_reason(status) and status == before else None
         if status != _STAT_GOT_IP:
             self._await_down = False  # the previous association is already gone
         return True
@@ -391,26 +397,25 @@ class Esp32Link:
         if not wlan.active():
             return LINK_OFF, NONE, 0
         status = wlan.status()
+        if status != self._stale:
+            self._stale = None  # the status moved on: what shows from here is this attempt's
         if status == _STAT_GOT_IP:
             if self._await_down:
                 # Still the previous association's (our leave()'s event hasn't come)
                 return (LINK_LEAVING if self._leaving else LINK_JOINING), NONE, status
             # STAT_GOT_IP is set on GOT_IP and cleared only on a disconnect: after a lease
             # expires while associated it would stay. The address is read live.
-            self._stale = None
             return (LINK_UP if _has_address(wlan) else LINK_NO_IP), NONE, status
         self._await_down = False
         self._leaving = False
-        is_reason = _is_esp_reason(status)
-        if is_reason and status != self._stale:
+        if status == self._stale:
+            # The previous attempt's code: no news, and never this attempt's result
+            return (LINK_NO_IP if self._associated() else LINK_JOINING), NONE, status
+        if _is_esp_reason(status):
             link, reason = map_esp_reason(status)
             return link, reason, status
         if self._associated():
             return LINK_NO_IP, NONE, status
-        if is_reason:
-            # The previous attempt's code: no news yet, but it is the attempt's result if
-            # the join times out
-            return LINK_JOINING, map_esp_reason(status)[1], status
         return (LINK_JOINING if status == _STAT_CONNECTING else LINK_DOWN), NONE, status
 
     def radio_restart(self):
@@ -814,7 +819,7 @@ class OWLink:
         if reading[0] == LINK_NO_IP:
             return DHCP_TIMEOUT
         if reading[1] != NONE:
-            return self._failed_reason(reading, True)  # a failure still showing
+            return self._failed_reason(reading, True)  # met while the platform retries
         return JOIN_TIMEOUT
 
     def _elapsed(self, tick):

@@ -698,8 +698,11 @@ others `void` or a number), not `owlink_result_t`.
 | `OWLINK_LINK_LEAVING` | the port's `leave()` of an association hasn't finished (below) |
 
 - **`reason`:** with `FAILED`, the failure (an `owlink_reason_t`). With `JOINING`, a failure
-  the platform still shows from before (MicroPython ESP32): the manager takes it as the
-  attempt's result if the join times out. With every other `link`, `OWLINK_REASON_NONE`.
+  this attempt already met while the platform keeps retrying by itself: the manager takes it
+  as the attempt's result if the join times out. Never a code left from an earlier attempt:
+  a driver that then hangs would fail with it every time and, with a reason that doesn't
+  escalate (such as `AUTH_FAILED`), never reach a radio restart.
+  With every other `link`, `OWLINK_REASON_NONE`.
 - **`raw`:** the platform's own code, shown in the status lines (`Last failure: AUTH_FAILED
   (code 202)`) and passed on in the events' `raw`.
 - **`LEAVING`:** the driver hasn't yet handled the disassociation of the association the

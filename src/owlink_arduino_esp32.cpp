@@ -11,6 +11,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include "esp_event.h"
+#include "esp_idf_version.h"
 #include "esp_random.h"
 #include "esp_wifi.h"
 #include "owlink_map.h"
@@ -37,6 +38,8 @@ static_assert(WIFI_REASON_HANDSHAKE_TIMEOUT == OWLINK_ESP_REASON_HANDSHAKE_TIMEO
               "ESP-IDF disconnect reasons changed");
 static_assert(WIFI_REASON_CONNECTION_FAIL == OWLINK_ESP_REASON_CONNECTION_FAIL,
               "ESP-IDF disconnect reasons changed");
+/* ESP-IDF 5.2 added 210 to 212 (core 3.0.x has 5.1, where no reason uses them). */
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
 static_assert(WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY ==
                   OWLINK_ESP_REASON_NO_AP_FOUND_W_COMPATIBLE_SEC,
               "ESP-IDF disconnect reasons changed");
@@ -46,6 +49,7 @@ static_assert(WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD ==
 static_assert(WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD ==
                   OWLINK_ESP_REASON_NO_AP_FOUND_IN_RSSI,
               "ESP-IDF disconnect reasons changed");
+#endif
 
 /* What the event handler saw (owlink_map.c holds the rules), under s_mux: the
  * handler runs in the event-loop task, the reads in loop(). */
