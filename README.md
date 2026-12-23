@@ -46,13 +46,30 @@ with `owlink_`, the macros and constants with `OWLINK_`, and the MicroPython cla
 | MicroPython | copy `micropython/owlink.py` to the board |
 | CMake, a port of your own | `add_subdirectory(<OpenWiFiLink>)`, then link `OpenWiFiLink::owlink` (the core, the port rules and the status lines; no tests). Under an RTOS also OpenRTOSAL's adapter: `OpenRTOSAL::<name>` ([Locks and waking](#locks-and-waking-rtos)) |
 
-As a git submodule: `git submodule add https://github.com/thesourcebuild/OpenWiFiLink.git`.
-OpenWiFiLink has two submodules of its own, needed only under an RTOS:
-[OpenRTOSAL](https://github.com/thesourcebuild/OpenRTOSAL) (`lib/OpenRTOSAL`, the lock and
-the wake: the ESP-IDF example, the Pico FreeRTOS example and the threaded test) and
-Raspberry Pi's FreeRTOS kernel (`lib/FreeRTOS-Kernel`, the Pico FreeRTOS example). The
-library, the ports and the bare-metal examples need neither: `git submodule update --init
-lib/OpenRTOSAL` (and `lib/FreeRTOS-Kernel` for the Pico FreeRTOS example) when you do.
+### Add OpenWiFiLink as a Git submodule
+
+Run this from the root of your project.
+
+```sh
+git submodule add https://github.com/thesourcebuild/OpenWiFiLink.git
+```
+
+For the library, Wi-Fi ports and bare-metal examples, that's all you need to download.
+For the builds below, run the matching command from the same directory.
+
+**ESP-IDF example or threaded test** — Fetch [OpenRTOSAL](https://github.com/thesourcebuild/OpenRTOSAL)
+for the mutex and wake hooks.
+
+```sh
+git -C OpenWiFiLink submodule update --init lib/OpenRTOSAL
+```
+
+**Pico FreeRTOS example** — Fetch both OpenRTOSAL and
+[Raspberry Pi's FreeRTOS kernel](https://github.com/raspberrypi/FreeRTOS-Kernel).
+
+```sh
+git -C OpenWiFiLink submodule update --init lib/OpenRTOSAL lib/FreeRTOS-Kernel
+```
 
 ### Arduino IDE
 
