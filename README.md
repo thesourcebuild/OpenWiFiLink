@@ -173,13 +173,22 @@ code: `AUTH_FAILED` (a wrong password or a weak signal), `AP_NOT_FOUND`, `ASSOC_
 
 ## Transitions
 
-The link is read once per due `owlink_poll()`. Rows are checked top to bottom; the
-first match wins; an input not listed keeps the state. Each transition raises one event
-(`owlink_event_t`, see **Events** under Using it). A transition out of `CONNECTED`
-raises `DISCONNECTED` first, then its own event. The requests come first: stop, start, a
-change of networks; a change is carried out in the commit of `STOPPED`, `STARTED` or
-`NETWORK_CHANGED` (the latest request, also one made during that poll's `leave()`; one
-made after the commit, also from that transition's callbacks, waits for the next due poll).
+Read the table from top to bottom. Use the first row that matches the current state
+and input. If no row matches, the manager stays in its current state.
+
+**Request order.** When a poll is due, `owlink_poll()` checks for a stop, a start,
+then a network change. These requests take priority over checking the link. Each
+poll reads the link at most once.
+
+**Network changes.** If you change networks while the manager is stopping, starting
+or switching networks, it uses the latest settings available when it updates the
+state. A change made during that operation's `leave()` still counts. By the time
+the event callback runs, the state has already changed, so a request from that
+callback waits for the next due poll.
+
+**Event order.** The manager sends the event shown in the table. When it leaves
+`CONNECTED`, it sends `DISCONNECTED` first. For example, stopping while connected
+produces `DISCONNECTED` followed by `STOPPED`. See [Handle Wi-Fi events](#handle-wi-fi-events).
 
 | State | Input | Next state, and the port call | Event | Reason |
 |---|---|---|---|---|
@@ -207,37 +216,65 @@ made after the commit, also from that transition's callbacks, waits for the next
 | `BACKOFF` | delay over, `LEAVING`, less than `leave_timeout_ms` since | (stays: the join waits) | — | — |
 | `BACKOFF` | delay over | `JOINING`, `join()` | `JOINING` | — |
 
-`LEAVING` is a port's reading while its `leave()` of an association hasn't finished (the
-driver hasn't handled the disassociation, whose late event would end a join started now).
-The manager holds the next join while it lasts, up to `leave_timeout_ms` (300), polling: it
-never blocks, and `poll()` keeps returning a wait above 0. Where no join is due (`JOINING`,
-`CONNECTED`, `RECOVERING`) it is read as `DOWN`.
+### Why a join can be delayed
 
-Every entry to `BACKOFF` is a failure. Every failure with the interface up calls `leave()`,
-so no driver keeps joining by itself during the backoff; the two with the interface off
-(the `STARTING` timeout, and `OFF` itself) have nothing to leave. The `DOWN` that follows
-our own `leave()` or radio restart lands in `BACKOFF`, `STARTING` or `IDLE`, which don't
-read it as a failure.
+`LEAVING` means the driver is still disconnecting from the previous network. If a new
+join starts too soon, the old disconnect event can interrupt it.
 
-**Networks:** a `FAILED` from `JOINING` and a `NO_TRAFFIC` failure move to the next network
-of the list (round robin); any other failure after a connection (`LINK_LOST`,
-`RECOVERY_TIMEOUT`, a `FAILED` reading) retries the same network first. `stop()` returns to
-the first network, and so does a change of networks.
+When a join is due, the manager gives the driver up to `leave_timeout_ms` (300 ms by
+default) to finish. During that time, `owlink_poll()` returns a positive wait time
+so your application can keep running. In `JOINING`, `CONNECTED` and `RECOVERING`,
+the manager treats `LEAVING` as `DOWN`.
 
-**Backoff:** `nominal = min(backoff_max_ms, backoff_base_ms << n)`, the delay drawn
-uniformly from `nominal ± jitter_pct %`: 1, 2, 4, 8, 16, 30, 30 s… with ±50 % by default.
-`n` resets once connected, on `stop()` and on a change of networks.
+### What happens after a failure
 
-**Escalation:** `JOIN_TIMEOUT`, `ASSOC_FAILED`, `DHCP_TIMEOUT`, `RECOVERY_TIMEOUT`,
-`DRIVER_ERROR` and `NO_TRAFFIC` count towards `restart_after_failures`; on reaching it,
-after the backoff, the manager calls `radio_restart()`. `AUTH_FAILED`, `AP_NOT_FOUND` and
-`CONNECT_FAILED` never restart anything and leave the count as it is. The count resets once
-connected, after each restart, on `stop()` and on a change of networks: at most one restart
-per `restart_after_failures` restartable failures, all of them since the last connection,
-restart or start. The count spans the networks of a list. After a `NO_TRAFFIC` failure a
-connection is unproven: connecting no longer resets the count (a hung driver "connects" on
-every rejoin) until the application reports traffic OK for a connection; the backoff still
-resets.
+Each time the manager enters `BACKOFF`, it records one failure. If the interface is
+up, the manager calls `leave()` to stop the driver from retrying on its own. It skips
+this step if the interface is off or never came up during `STARTING`.
+
+The driver may report `DOWN` after `leave()` or a radio restart. The manager expects
+this in `BACKOFF`, `STARTING` and `IDLE` and doesn't count another failure.
+
+### Which network gets tried next?
+
+| What happened | Next attempt |
+| --- | --- |
+| A join failed or the application reported `NO_TRAFFIC` | Try the next network in the list. After the last one, start again at the first. |
+| An established connection failed for any other reason | Retry the same network first. |
+| You stopped the manager or replaced the network list | Start with the first network. |
+
+### How long does the manager wait before retrying?
+
+The retry delay starts at `backoff_base_ms` and doubles after each failure until
+it reaches `backoff_max_ms`. With the defaults, the sequence is **1, 2, 4, 8, 16,
+30, 30 seconds** and so on.
+
+The manager then randomly varies each delay by up to `jitter_pct` (50% by default).
+For example, a 30-second delay becomes **15 to 45 seconds**. The maximum applies
+before this adjustment.
+
+The sequence starts over when the manager connects, stops or receives a new network
+configuration.
+
+### When does the radio restart?
+
+By default, the manager calls `radio_restart()` after five qualifying failures and
+the final retry delay. Set `restart_after_failures` to change that threshold or
+set it to zero to disable automatic restarts.
+
+- **Count toward a restart** — `JOIN_TIMEOUT`, `ASSOC_FAILED`, `DHCP_TIMEOUT`,
+  `RECOVERY_TIMEOUT`, `DRIVER_ERROR` and `NO_TRAFFIC`.
+- **Leave the count unchanged** — `AUTH_FAILED`, `AP_NOT_FOUND`, `CONNECT_FAILED`
+  and `LINK_LOST`.
+
+The manager keeps one count across all networks in the list. A radio restart,
+a stop or a new network configuration resets it. A successful connection normally
+resets it too.
+
+**After `NO_TRAFFIC`, reconnecting resets only the retry delay.** A driver can
+report a connection even when packets still can't get through. Once your application
+receives a reply, call `owlink_report_traffic_ok()` for that connection to reset
+the restart count. See [Checking traffic](#checking-traffic).
 
 ## Using it
 
@@ -547,87 +584,87 @@ restart enables DHCP. See the [Pico W port](docs/ports.md#pico-w).
 
 ## Locks and waking (RTOS)
 
-The core and the Wi-Fi ports know no RTOS. On bare metal, one superloop polls and nothing
-else is needed. Under an RTOS:
+Choose one task to call `owlink_poll()`. Two optional features help when you use an RTOS.
 
-- **The lock:** the application guards the manager with `owlink_set_lock(&wifi, fn, arg)`,
-  after `owlink_init()` (which clears it) and before another task uses the manager.
-  `owlink_set_lock()` tests the lock once, locking and unlocking it straight away, and keeps
-  it only when both work: a NULL or broken mutex makes it return `OWLINK_ERR_LOCK` at once
-  instead of leaving the manager unprotected (the lock it had stays; none after init).
-  **Call it from a task, once the kernel is running** (normally the task that will poll;
-  the ESP-IDF example calls it in `app_main`, which is a task too): an RTOS only lets a
-  running task wait on a mutex. Create the mutex wherever you like. On ThreadX, for one, the
-  usual setup function `tx_application_define()` runs before any thread exists, so the test
-  lock fails there (`TX_WAIT_ERROR`) and `owlink_set_lock()` returns `OWLINK_ERR_LOCK`:
-  create the mutex there, and call `owlink_set_lock()` at the start of the polling thread.
-  `fn(arg, true)` takes the lock, waiting as long as it takes; `fn(arg, false)` gives it
-  back; each returns true when done. The manager never nests it and never holds it across a
-  port call or the event callback, so a plain mutex is enough; it is never taken from an
-  interrupt.
-- **The wake:** a port that sees Wi-Fi events calls a wake hook, `fn(arg)`, when something
-  changed: `owlink_pico_w_set_wake()`, `owlink_esp_idf_set_wake()`. The hook signals the
-  polling task (OpenRTOSAL's wake, a semaphore or an event group: the application chooses);
-  it must return at once, never block and never take the manager's lock (so it isn't
-  `owlink_wake()` itself). The woken task calls `owlink_wake()`, and its next
-  `owlink_poll()` runs at once instead of waiting out the poll period. Without a hook, an
-  event is seen at the next poll, at most `poll_period_ms` later.
-- **A take that fails** (the hook returns false when taking) changes nothing, and the call
-  returns `OWLINK_ERR_LOCK`: `owlink_set_network(s)`, `owlink_set_event_cb()`,
-  `owlink_start()`, `owlink_stop()`, `owlink_wake()` and the traffic reports record nothing;
-  `owlink_get_status()` gives a zeroed status (`network_count` 0, "not read");
-  `owlink_status_lines()` prints `Status      : unavailable (lock)`; `owlink_is_connected()`
-  is false.
-- **A give that fails** (the hook returns false when giving the lock back) comes after the
-  call has done its work, which stands: the request is recorded, the callback set, the
-  status filled (a traffic report is recorded only if it would have been `OWLINK_OK`). The
-  call returns `OWLINK_ERR_UNLOCK`, which wins over every other code: the lock is in an
-  unknown state. So `OWLINK_ERR_UNLOCK` doesn't mean "nothing happened"; `owlink_set_lock()`'s
-  own trial is the exception, and reports a failed give as `OWLINK_ERR_LOCK`, the hook not
-  kept (its lock may be left held).
-- **The polling task** takes the lock once per poll (the wake flag and the requests), before
-  it reads the time, so a take that blocks never makes it decide on an old time; once more in
-  `CONNECTED` for a traffic report; once more on a due poll in `IDLE` without a start when a
-  change of networks is pending; and once per transition. Its failures are counted in
-  `counters.lock_failures` (`owlink_poll()` returns the wait, not a result). When the poll's
-  take fails there is no step and the wake flag stays set, and a due poll waits a poll period;
-  when the report's take fails, the report stays queued; when the `IDLE` change's take fails,
-  the change stays pending for the next due poll. A
-  transition whose commit failed is kept and retried alone at the next due poll: no `join()`,
-  `leave()` or `radio_restart()` is repeated and no failure's reason is lost.
+| If you need to… | Use |
+| --- | --- |
+| Read status or send requests from other tasks | A mutex to protect the manager |
+| React to Wi-Fi events before the next scheduled poll | A wake hook to signal the polling task |
 
-[OpenRTOSAL](https://github.com/thesourcebuild/OpenRTOSAL), the submodule `lib/OpenRTOSAL`,
-has the adapters for six RTOSes: FreeRTOS, CMSIS-RTOS2, ThreadX, Zephyr, pthread and Win32.
-Its lock and wake have the hooks' shapes (`bool (*)(void *, bool)`, `void (*)(void *)`), so
-they pass in directly, and each has a wait for the polling task. With FreeRTOS on the Pico W:
+If one bare-metal loop handles everything, you can skip both.
+
+### Share the manager between tasks
+
+1. Call `owlink_init()` or `owlink_init_networks()` first. Initialisation clears any previous lock.
+2. From a running task, call `owlink_set_lock(&wifi, fn, arg)` with your mutex adapter.
+3. Check for `OWLINK_OK` before letting other tasks use the manager.
+
+**Why does the scheduler need to be running?** `owlink_set_lock()` immediately takes
+and releases the mutex to test it. On ThreadX, you can create the mutex in
+`tx_application_define()`, but install it at the start of the polling thread.
+On ESP-IDF, `app_main()` already runs in a task.
+
+A regular mutex is enough. The manager releases it before calling the driver or your
+event callback. If you write your own adapter, `fn(arg, true)` waits for the mutex and
+`fn(arg, false)` releases it. Return `true` on success. Never take this mutex from an
+interrupt.
+
+### Wake the polling task early
+
+Without a wake hook, the manager checks for changes at the next scheduled poll
+(every 50 ms by default). With a hook, the polling task can respond sooner.
+
+1. The port detects a change, such as a new IP address, and calls your wake hook.
+2. The hook signals the polling task and returns immediately. Use a task notification,
+   semaphore or event flag appropriate for the context where the hook runs.
+3. The polling task calls `owlink_wake(&wifi)` so the next `owlink_poll(&wifi)` runs
+   immediately. If the wait simply timed out, the task can poll directly.
+
+**Call `owlink_wake()` from the polling task.** It can wait for the manager's mutex.
+The wake hook must never block or take that mutex.
+
+The [ESP-IDF hook](docs/ports.md#owlink_esp_idf_set_wake) runs in the event-loop task.
+On the [Pico W](docs/ports.md#owlink_pico_w_set_wake), the execution context depends
+on the cyw43 architecture you selected.
+
+### FreeRTOS example on Pico W
+
+This excerpt uses [OpenRTOSAL](https://github.com/thesourcebuild/OpenRTOSAL) with
+`pico_cyw43_arch_lwip_sys_freertos`. Call this helper from the polling task after
+`owlink_init()` succeeds. It returns only if setup fails. See the
+[complete example](examples/pico/freertos/main.c)
+for board setup and task creation.
 
 ```c
-static rtosal_freertos_mutex_t mutex;          /* the lock, in your memory */
-TaskHandle_t self = rtosal_freertos_wake_self();  /* this task: it waits below */
-owlink_result_t result;
-
-result = owlink_init(&wifi, &port, NULL, SSID, PASSWORD);
-if (result == OWLINK_OK)                       /* from this task: the kernel runs */
+static owlink_result_t run_wifi_task_loop(void)
 {
-  result = owlink_set_lock(&wifi, rtosal_freertos_lock,
-                           rtosal_freertos_mutex_create_static(&mutex));
-}
-if (result != OWLINK_OK)
-{
-  printf("Wi-Fi: %s\n", owlink_result_name(result));  /* ERR_LOCK: no mutex, or no kernel */
-}
-else
-{
-  if (self != NULL)                            /* NULL before the scheduler runs */
+  static rtosal_freertos_mutex_t mutex;
+  owlink_result_t result = owlink_set_lock(&wifi, rtosal_freertos_lock,
+                                           rtosal_freertos_mutex_create_static(&mutex));
+  if (result != OWLINK_OK)
   {
-    (void)owlink_pico_w_set_wake(rtosal_freertos_wake, self);  /* ERR_UNSUPPORTED: polled only */
+    printf("Wi-Fi lock failed: %s\n", owlink_result_name(result));
+    return result;
   }
-  (void)owlink_start(&wifi);
-  for (;;)                                     /* the task that polls */
+
+  cyw43_arch_enable_sta_mode();
+  TaskHandle_t self = rtosal_freertos_wake_self();
+  if (self == NULL || owlink_pico_w_set_wake(rtosal_freertos_wake, self) != OWLINK_OK)
   {
-    uint32_t ms = owlink_poll(&wifi);
-    /* ... the task's own work ... */
-    if (rtosal_freertos_wait(ms))              /* woken by the port's hook */
+    printf("Wi-Fi will use timed polling only\n");
+  }
+
+  result = owlink_start(&wifi);
+  if (result != OWLINK_OK)
+  {
+    printf("Wi-Fi start failed: %s\n", owlink_result_name(result));
+    return result;
+  }
+
+  for (;;)
+  {
+    uint32_t wait_ms = owlink_poll(&wifi);
+    if (rtosal_freertos_wait(wait_ms))
     {
       (void)owlink_wake(&wifi);
     }
@@ -635,26 +672,48 @@ else
 }
 ```
 
-OpenRTOSAL's helpers make the mutex: `rtosal_freertos_mutex_create_static()` in your memory, or
-`rtosal_freertos_mutex_create_heap()` from FreeRTOS's heap. Either returns NULL if it fails, and
-then `owlink_set_lock()`'s trial lock fails too, so it returns `OWLINK_ERR_LOCK`. The other
-RTOSes use the same loop with their adapters and helpers (OpenRTOSAL's `CREATING_OBJECTS.md`
-has the tables, and its [`docs/<rtos>.md`](https://github.com/thesourcebuild/OpenRTOSAL/tree/main/docs)
-each RTOS's setup, lock, wake and wait). **On POSIX and Win32 the lock must be a mutex made
-by OpenRTOSAL's helpers** (`rtosal_<host>_mutex_create_static()` / `_create_heap()`); a raw
-`pthread_mutex_t` or `SRWLOCK` doesn't work. Where the wait takes an object (ThreadX,
-Zephyr, POSIX, Win32), check the wake isn't NULL before the loop: a wait on NULL returns at
-once, and the loop would spin. **Building:** CMake adds `lib/OpenRTOSAL` and links
-`rtosal_<name>` from one compiled target (INTERFACE libraries: the adapter compiles in your
-target with your RTOS's configuration); ESP-IDF adds `lib/OpenRTOSAL` to
-`EXTRA_COMPONENT_DIRS` and `REQUIRES OpenRTOSAL`; elsewhere add
-`lib/OpenRTOSAL/src/rtosal_<name>.c` and `lib/OpenRTOSAL/src`. The Arduino library and the
-PlatformIO package don't use it.
+The task waits inside `rtosal_freertos_wait()`. A notification ends the wait early.
+For notifications on Pico W, enable `LWIP_NETIF_EXT_STATUS_CALLBACK` in `lwipopts.h`.
 
-**Where a hook runs** is the port's to say: the ESP-IDF port calls it in ESP-IDF's
-event-loop task (`rtosal_freertos_wake`, see
-[the ESP-IDF port](docs/ports.md#owlink_esp_idf_set_wake)); the Pico W port, by its cyw43
-arch mode (see [the Pico W port](docs/ports.md#owlink_pico_w_set_wake)).
+### Handle lock failures
+
+| When it fails | What happens |
+| --- | --- |
+| Installing the mutex | `owlink_set_lock()` returns `OWLINK_ERR_LOCK` if either half of the test fails. The previous lock stays in place. A failed release may leave the new mutex locked. |
+| Taking the mutex during normal use | `OWLINK_ERR_LOCK` means the manager skipped the operation. Any earlier request stays pending. |
+| Releasing the mutex during normal use | `OWLINK_ERR_UNLOCK` means the mutex state is unknown. The operation may already have succeeded. Check before retrying. |
+
+If the manager can't take the mutex, `owlink_get_status()` clears the output,
+`owlink_status_lines()` prints `Status      : unavailable (lock)`, and
+`owlink_is_connected()` returns false. Use `owlink_get_status()` and check its return
+code to distinguish a lock failure from a lost connection.
+
+`owlink_poll()` returns a wait time. Check `status.counters.lock_failures` for errors
+in the polling task. If the first lock attempt fails, the manager skips that step and
+keeps any wake request. Pending traffic reports and network changes survive a failed
+lock attempt. If the driver already finished a join, leave or radio restart, the next
+due poll retries only the state update. It won't repeat the driver call.
+
+### Use OpenRTOSAL with your build
+
+The `lib/OpenRTOSAL` submodule provides adapters for FreeRTOS, CMSIS-RTOS2, ThreadX,
+Zephyr, POSIX threads and Win32. See the [adapter guides](https://github.com/thesourcebuild/OpenRTOSAL/tree/main/docs)
+for setup on each platform.
+
+| Build system | Setup |
+| --- | --- |
+| CMake | Add `lib/OpenRTOSAL` with `add_subdirectory()`. Link `rtosal_<name>` to one compiled target so the adapter uses that target's RTOS configuration. |
+| ESP-IDF | Add `lib/OpenRTOSAL` to `EXTRA_COMPONENT_DIRS` and declare `REQUIRES OpenRTOSAL`. |
+| Manual build | Compile `lib/OpenRTOSAL/src/rtosal_<name>.c` and add `lib/OpenRTOSAL/src` to the include path. |
+
+The Arduino library and PlatformIO package don't use OpenRTOSAL.
+
+- **FreeRTOS.** Use `rtosal_freertos_mutex_create_static()` for storage you provide or
+  `rtosal_freertos_mutex_create_heap()` for heap allocation. Both return `NULL` on failure.
+- **POSIX and Win32.** Create the mutex with the OpenRTOSAL helpers. The adapters
+  can't use a raw `pthread_mutex_t` or `SRWLOCK`.
+- **ThreadX, Zephyr, POSIX and Win32.** Check that the wake object exists before
+  entering the loop. Waiting on `NULL` returns immediately and makes the task spin.
 
 ## Port contract (`owlink_port_t`)
 
