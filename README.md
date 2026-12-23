@@ -241,290 +241,309 @@ resets.
 
 ## Using it
 
+OpenWiFiLink manages Wi-Fi in your main loop or in one RTOS task. Call
+`owlink_start()` once, then keep calling `owlink_poll()`. Your application can start
+using the network when it receives `CONNECTED` or `owlink_is_connected(&wifi)` returns true.
+
+### Start Wi-Fi on a Pico W
+
+This example assumes `cyw43_arch_init()` has succeeded and you've defined `WIFI_SSID`
+and `WIFI_PASSWORD`. See the [complete Pico W example](examples/pico/basic/main.c)
+for headers and board setup.
+
 ```c
 static owlink_t wifi;
-owlink_port_t port;
-owlink_result_t result;
-
-result = owlink_pico_w_port(&port);                      /* 1. the port */
-if (result == OWLINK_OK)
-{
-  result = owlink_init(&wifi, &port, NULL, SSID, PASSWORD); /* NULL: the default config */
-}
-if (result != OWLINK_OK)
-{
-  printf("Wi-Fi: %s\n", owlink_result_name(result));     /* e.g. ERR_SSID */
-}
-else
-{
-  (void)owlink_set_event_cb(&wifi, on_wifi_event, NULL); /* optional: log, notify */
-  cyw43_arch_enable_sta_mode();                          /* 2. the boot bring-up */
-  (void)owlink_start(&wifi);
-  for (;;)
-  {
-    uint32_t wait_ms = owlink_poll(&wifi);               /* 3. bare metal: every pass */
-    /* RTOS: rtosal_<rtos>_wait(wait_ms), owlink_wake() when woken (see Locks and waking) */
-  }
-}
 
 static void on_wifi_event(void *user, const owlink_event_t *ev)
 {
-  switch (ev->id)
+  (void)user;
+  printf("%s: %s\n", owlink_event_name(ev->id), ev->ssid);
+}
+
+int run_wifi(void)
+{
+  owlink_port_t port;
+  owlink_result_t result = owlink_pico_w_port(&port);
+  if (result == OWLINK_OK)
   {
-  case OWLINK_EVENT_CONNECTED:              /* online: start servers, publish */
-    break;
-  case OWLINK_EVENT_DISCONNECTED:           /* offline: stop publishing; ev->reason says why */
-    break;
-  case OWLINK_EVENT_FAILED:                 /* ev->reason, ev->raw, ev->retry_ms */
-    break;
-  case OWLINK_EVENT_RADIO_RESTARTED:        /* undo what the restart reset */
-    break;
-  default:                                  /* log only */
-    break;
+    result = owlink_init(&wifi, &port, NULL, WIFI_SSID, WIFI_PASSWORD);
+  }
+  if (result == OWLINK_OK)
+  {
+    result = owlink_set_event_cb(&wifi, on_wifi_event, NULL);
+  }
+  if (result == OWLINK_OK)
+  {
+    cyw43_arch_enable_sta_mode();
+    result = owlink_start(&wifi);
+  }
+  if (result != OWLINK_OK)
+  {
+    printf("Wi-Fi setup failed: %s\n", owlink_result_name(result));
+    return 1;
+  }
+
+  for (;;)
+  {
+    (void)owlink_poll(&wifi);
+    /* Run the rest of your application here. */
   }
 }
 ```
 
-- **Results:** every function that can fail returns `owlink_result_t`: `OWLINK_OK` (0), or
-  the one `OWLINK_ERR_*` code that names the cause (`OWLINK_ERR_SSID`, `OWLINK_ERR_LOCK`,
-  ...); `owlink_result_name()` gives its name for a log (`ERR_SSID`). Compare a result with
-  `OWLINK_OK` or a code; never use it as a bool, since `OWLINK_OK` is 0 and `!f()` or
-  `if (f())` reads it the wrong way round. A call that fails changes nothing, except one
-  whose only failure was giving the lock back (`OWLINK_ERR_UNLOCK`: the call took effect,
-  see [Locks and waking](#locks-and-waking-rtos)). Check at least the setup:
-  `owlink_init()` and the port's own setup call. Each function's results, in the order it checks them,
-  and its rules: [docs/api.md](docs/api.md). `owlink_poll()` (the wait) and
-  `owlink_is_connected()` (a predicate) return no result.
-- **Bring-up:** the application brings the interface up once at boot, after the port is
-  initialised (an event-driven port registers its handlers there) and before
-  `owlink_start()`. After an escalation the port does it in `radio_restart()`.
-- **`poll()`** returns the time until it next needs to run: at most `poll_period_ms`, less
-  when a timer ends sooner. It never waits, and the core does all the timing on its own
-  clock. It limits its own rate: an early call only reads the clock and returns the
-  remaining time, so a superloop can call it on every pass. After `owlink_wake()` (safe from
-  any task) the next call runs at once: an RTOS task that blocks until the returned time
-  calls it when the port's wake hook wakes it early on a Wi-Fi event (see
-  [Locks and waking](#locks-and-waking-rtos)). For a NULL or uninitialised manager it
-  returns the default poll period, `OWLINK_DEFAULT_POLL_PERIOD_MS` (50), so a loop that
-  waits what it returns never spins.
-- **Requests:** `start()` / `stop()` only set one field under the lock (the application's,
-  see [Locks and waking](#locks-and-waking-rtos); none on bare metal; the last call wins);
-  the next due `poll()` carries it out. Safe from any task and from the callback. So are
-  `owlink_set_network()` / `owlink_set_networks()` and the traffic reports (below), also from
-  a port call; on bare metal, call them from the superloop, not an interrupt.
-- **Events:** `cb(user, const owlink_event_t *ev)`, one per transition (the
-  table's Event column), and the application does `switch (ev->id)`:
-  - `STARTED`: `start()` carried out; waiting for the interface.
-  - `JOINING`: a join attempt started.
-  - `CONNECTED`: joined with an address. Every other event means not connected.
-  - `LINK_INTERRUPTED`: the link (`LINK_LOST`) or the address (`IP_LOST`) went; the driver
-    recovers by itself.
-  - `FAILED`: a failure, with `reason`, `raw` (the platform's code) and `retry_ms` (the
-    backoff before the next attempt).
-  - `RADIO_RESTARTED`: repeated failures restarted the radio (already done when the event
-    comes).
-  - `INTERFACE_OFF`: the backoff ended with the interface off; waiting for it.
-  - `STOPPED`: `stop()` carried out.
-  - `DISCONNECTED`: left `CONNECTED`, the "went offline" edge. It comes just before the
-    transition's own event (`LINK_INTERRUPTED`, `FAILED`, `STOPPED` or `NETWORK_CHANGED`),
-    with its `reason` and `raw`; a `RECOVERING` that then fails raises none, as the link was
-    already down.
-  - `NETWORK_CHANGED`: a change of networks carried out while running; joining the new
-    first network.
+Enable the interface once at boot, after setting up the port and before calling
+`owlink_start()`. If the manager restarts the radio later, the port enables it again.
 
-  Every event names its network in `ssid`, never NULL: `STARTED` and `NETWORK_CHANGED` the
-  network they join first, every other event the network the manager was on when the
-  transition began (`FAILED` the one that failed, `STOPPED` and a `DISCONNECTED` the one it
-  left). It is a copy, valid only during the callback. `CONNECTED` carries the connection's
-  number in `connection`, for the traffic reports. The other fields an event doesn't use
-  (`reason`, `raw`, `retry_ms`, `connection`) are `NONE` / 0; `owlink_event_name()` gives
-  its name for logs. The callback runs inside `poll()`, with the lock released, after the
-  transition's port call, in the task that calls `poll()`. So it only logs, sets state or
-  calls thread-safe functions; it never drives something another task owns (a CLI session,
-  a socket). Code in another task that must react to a radio restart watches
-  `status.counters.radio_restarts`, which works across tasks.
-- **Status:** `owlink_get_status()` copies the state, time in state, last failure
-  (reason, raw code, age), counters and next retry under the lock, with the network: `ssid`
-  (a copy of the network in use or tried next), its index `network` (from 0) and
-  `network_count`, `failure_ssid` (the latest failure's network, "" when unknown after a
-  change of networks), `network_change_pending` and `connection` (the latest connection's
-  number). It zeroes the copy first, so a status it couldn't read (`OWLINK_ERR_NULL`,
-  `OWLINK_ERR_NOT_INIT`, `OWLINK_ERR_LOCK`) has `network_count` 0, and the result says why.
-  `owlink_get_info()` asks the port for the address, RSSI and channel, live: across a change
-  of networks they can belong to the other one.
-- **Status lines:** `owlink_status_lines(&wifi, emit, ctx)` passes the status to
-  `emit(ctx, line)` one line at a time, without line endings (the password never appears):
+Keep the manager in one place while it runs. C stores pointers to the SSID and password,
+so keep those strings alive and unchanged. Use `NULL` for an open network. An empty
+string supplies an empty password. The [arduino-pico port](docs/ports.md#arduino-pico)
+returns `OWLINK_ERR_UNSUPPORTED` for open networks.
 
-  ```
-  State       : BACKOFF for 3 s
-  SSID        : MyNetwork
-  IP          : none
-  Last failure: AUTH_FAILED (code 202), 3 s ago
-  Hint        : check the password (a weak signal can cause this too)
-  Joins       : 2 attempts, 1 connected, 1 failures
-  Disconnects : 1
-  Restarts    : 0 radio restarts
-  Next retry  : in 1.4 s
-  ```
+**Check return values explicitly.** `OWLINK_OK` is zero, so `if (result)` runs on error.
+Use `owlink_result_name(result)` to log the cause. If you get `OWLINK_ERR_UNLOCK`, the
+operation may already have taken effect. See the [API reference](docs/api.md#results)
+before retrying.
 
-  RSSI and Channel follow IP where the port reports them, Hint comes with a failure the
-  user can act on (`owlink_reason_hint()`), Next retry only in `BACKOFF`. With several
-  networks the SSID line gives the place in the list (`SSID        : Office (2 of 3)`), a
-  `Lock        : n failures` line follows Restarts when the polling task's lock failed
-  (`counters.lock_failures`). A status that couldn't be read prints one line instead: an
-  uninitialised manager `Status      : not initialised`, a failed take of the lock
-  (`OWLINK_ERR_LOCK`) `Status      : unavailable (lock)`. It returns `owlink_get_status()`'s
-  result, or `OWLINK_ERR_NULL`, with nothing printed, for a NULL manager or `emit`. With
-  several networks the failure line names the network that failed (`Last failure:
-  AUTH_FAILED (code 202) on Home, 3 s ago`), when it is known. It formats with `snprintf()`
-  into a 128-byte buffer on the stack (the status itself takes about 200 bytes), in its own
-  file: a firmware that doesn't call it doesn't link it. In MicroPython,
-  `status_lines(wifi)` returns the same lines.
-- **Clock:** the manager keeps its own 64-bit millisecond clock, adding up the differences
-  between `now_ms()` readings, so time in state and failure age run on past the 2^32 wrap
-  of `now_ms()` (49.7 days). The timers use the same clock.
+### Run the polling loop
 
-**Configuration** (`owlink_config_defaults()` fills these; NULL gives the same):
-`poll_period_ms` 50, `start_timeout_ms` 5000, `join_timeout_ms` 20000,
-`recovery_timeout_ms` 20000, `backoff_base_ms` 1000, `backoff_max_ms` 30000, `jitter_pct`
-50, `restart_after_failures` 5 (0 = never), `leave_timeout_ms` 300 (0 = no wait). `init()`
-returns `OWLINK_ERR_CONFIG` for a zero period, timeout or base, a base above the maximum,
-or a jitter above 100 %. It returns `OWLINK_ERR_SSID` for an SSID that is NULL or of 0 or
-more than 32 bytes, and `OWLINK_ERR_PASSWORD` for a password of more than 64
-(`OWLINK_SSID_MAX_LEN`, `OWLINK_PASSWORD_MAX_LEN`): drivers copy them into fixed fields, the
-cyw43 driver without checking the SSID's length. Use a NULL password for an open network;
-on a port that can't join one (`no_open_networks`, set by the
-[arduino-pico port](docs/ports.md#arduino-pico)) it returns `OWLINK_ERR_UNSUPPORTED`. An empty
-string is passed to the driver as it is (the Pico SDK then joins with WPA2 and an empty key,
-which fails).
+`owlink_start()` and `owlink_stop()` save a request. The next due poll handles it.
+If you call both before then, the last request wins. Keep polling after a stop request
+so the manager can disconnect.
+
+- **Bare metal.** Call `owlink_poll(&wifi)` on every pass. An early call returns the
+  remaining time in milliseconds. Make requests from the loop, outside interrupts.
+- **RTOS.** Have one task call `owlink_poll(&wifi)` and wait up to the number of
+  milliseconds it returns. If a Wi-Fi event wakes the task early, call `owlink_wake(&wifi)`
+  before polling again. Set up [locking and wake notifications](#locks-and-waking-rtos)
+  before making requests from other tasks.
+
+The manager never sleeps between checks inside `owlink_poll()`. Driver calls and event
+callbacks run in the polling task, so a slow call delays the rest of that loop.
+
+### Handle Wi-Fi events
+
+The optional callback runs inside `owlink_poll()` after the manager releases its lock.
+Keep it short. If another task owns a socket, notify that task to open or close it.
+
+| Event | What happened |
+| --- | --- |
+| `STARTED` | The manager is waiting for the interface to come up. |
+| `JOINING` | The driver started a connection attempt. |
+| `CONNECTED` | Wi-Fi has an IP address. You can send traffic. |
+| `DISCONNECTED` | The connection went down. Stop sending traffic. |
+| `LINK_INTERRUPTED` | The link or IP address was lost. The driver has time to recover. |
+| `FAILED` | Check `reason`, the driver code in `raw`, and the retry delay in `retry_ms`. |
+| `RADIO_RESTARTED` | The radio has restarted. Restore any settings the restart cleared. |
+| `INTERFACE_OFF` | The retry delay expired, but the interface is still off. |
+| `NETWORK_CHANGED` | The manager switched to the new configuration. |
+| `STOPPED` | The manager has stopped. |
+
+When the manager leaves `CONNECTED`, it sends `DISCONNECTED` first. The next event
+explains why. If recovery later fails, you get `FAILED` without a second `DISCONNECTED`.
+
+Copy `ev->ssid` before returning if you need it later. On `DISCONNECTED` it names the
+network you left. On `STARTED` and `NETWORK_CHANGED` it names the network to try first.
+
+### Read or print the status
+
+Use `owlink_is_connected(&wifi)` for a quick check. For details, call
+`owlink_get_status(&wifi, &st)` with an `owlink_status_t` and check the result before
+reading `st`. The snapshot includes the state, SSID, last failure, counters and retry
+delay. Another task can watch `st.counters.radio_restarts` to detect a restart.
+
+`owlink_get_info()` reads the IP address, signal strength and channel directly from
+the driver. If Wi-Fi switches networks between calls, these readings may describe a
+different network from the snapshot.
+
+For a serial monitor, call `owlink_status_lines(&wifi, emit, ctx)`. Your
+`emit(ctx, line)` function adds the newline. The output never includes the password.
+
+```text
+State       : BACKOFF for 3 s
+SSID        : MyNetwork
+IP          : none
+Last failure: AUTH_FAILED (code 202), 3 s ago
+Hint        : check the password (a weak signal can cause this too)
+Joins       : 2 attempts, 1 connected, 1 failures
+Disconnects : 1
+Restarts    : 0 radio restarts
+Next retry  : in 1.4 s
+```
+
+With several networks, the output shows the current position in the list and names
+the network that failed when known. See [status lines](docs/api.md#owlink_status_lines)
+for optional fields and error messages.
+
+### Configure timeouts and retries
+
+Pass `NULL` as the third argument to `owlink_init()` to use the defaults. To change
+one setting, fill an `owlink_config_t` with `owlink_config_defaults(&cfg)`, edit the
+field, then pass `&cfg` instead.
+
+| Setting | Default | What it controls |
+| --- | ---: | --- |
+| `poll_period_ms` | 50 ms | Time between link checks |
+| `start_timeout_ms` | 5 s | Time for the interface to come up |
+| `join_timeout_ms` | 20 s | Time to join and get an IP address |
+| `recovery_timeout_ms` | 20 s | Time for the driver to restore a lost connection |
+| `backoff_base_ms` | 1 s | Initial retry delay before jitter |
+| `backoff_max_ms` | 30 s | Maximum nominal retry delay |
+| `jitter_pct` | 50% | Random variation around the nominal delay |
+| `restart_after_failures` | 5 | Failures that count toward a radio restart. Set to 0 to disable. |
+| `leave_timeout_ms` | 300 ms | Time to let the previous connection close. Set to 0 to skip. |
+
+Use positive timeouts except where the table allows zero. Keep the base delay at or
+below the maximum and jitter at or below 100%. Invalid settings return
+`OWLINK_ERR_CONFIG`. SSIDs must be 1 to 32 bytes and passwords at most 64 bytes.
 
 ### Checking traffic
 
-A link can report connected and carry no traffic: a hung driver, or an access point that
-lost its own link. Only the application's traffic shows it, so the application checks and
-reports; the manager rejoins and, after repeated failures, restarts the radio.
+Wi-Fi can stay connected even when packets stop getting through. If your application
+already sends requests to a local device, use the replies to check the connection.
+Otherwise, send a DNS query or an HTTP request to a reliable local service. Give each
+request a timeout. A writable socket alone doesn't tell you whether you got a reply.
+
+OpenWiFiLink leaves the request and its timeout to your application. **Keep polling
+while you wait.** Use a separate task for a blocking request, or start the request
+in one pass through the loop and check for a reply on later passes.
+
+Save the connection number when you send the request.
 
 ```c
-/* In the application's own task, every 30 s or so, while connected: */
 owlink_status_t st;
-(void)owlink_get_status(&wifi, &st);           /* zeroed if it can't be read: connection 0 */
-uint32_t connection = st.connection;           /* taken when the probe starts; 0: not connected */
-bool ok = probe_gateway(5000);                 /* a request and its reply, 5 s at most */
-owlink_result_t result = ok ? owlink_report_traffic_ok(&wifi, connection)
-                            : owlink_report_no_traffic(&wifi, connection);
-if ((result == OWLINK_ERR_NOT_CONNECTED) || (result == OWLINK_ERR_STALE))
+if (owlink_get_status(&wifi, &st) == OWLINK_OK && st.connection != 0U)
 {
-  /* not connected, or a new connection since: probe the current one */
+  /* Save st.connection with the request before sending it. */
 }
 ```
 
-- A report is recorded only while `CONNECTED` and only for the current connection. Outside
-  `CONNECTED` it returns `OWLINK_ERR_NOT_CONNECTED`; a probe that spans a reconnect, even to
-  the same network, returns `OWLINK_ERR_STALE`: both change nothing (probe again with the new
-  number, from the status or the `CONNECTED` event). `OWLINK_OK` means recorded: queued for
-  the next due `poll()`, which applies an OK right after it reads the link (a report made
-  during that read counts). When the lock hook fails to give the lock back, a report
-  returns `OWLINK_ERR_UNLOCK`, and is recorded only if it would have been `OWLINK_OK`
-  ([docs/api.md](docs/api.md#owlink_report_no_traffic)). The status shows `connection` 0
-  outside `CONNECTED`; the numbers keep counting across `stop()` and changes of networks.
-- Make the check a request and its reply (an HTTP `HEAD`, a DNS query), with a timeout: a
-  socket that becomes writable doesn't prove traffic, as a failed connect can be writable.
-- No traffic: at the next due `poll()`, `leave()`, `DISCONNECTED` and `FAILED NO_TRAFFIC`,
-  the backoff and a rejoin (of the next network, with a list). It counts towards the radio
-  restart, and connections after it don't reset that count until traffic is reported OK:
-  report OK when a probe passes after a failed one. The last report wins.
-- Probe something a rejoin can fix: the gateway, or a host on the LAN. An internet host
-  makes an internet outage leave Wi-Fi at every probe, cutting the LAN traffic off, and
-  restart the radio every five reports.
-- Keep the probe's timeout well below the link's recovery cycle. A link that drops into
-  `RECOVERING` during every probe makes every report stale; those drops show only as
-  `LINK_INTERRUPTED` and in `disconnects`.
+When the request finishes, pass that saved number and the outcome to a helper like this.
+
+```c
+static owlink_result_t report_reply(uint32_t connection, bool received)
+{
+  if (received)
+  {
+    return owlink_report_traffic_ok(&wifi, connection);
+  }
+  return owlink_report_no_traffic(&wifi, connection);
+}
+```
+
+- If the manager returns `OWLINK_ERR_STALE` or `OWLINK_ERR_NOT_CONNECTED`, discard
+  the result. Start a fresh check once connected, even if the SSID hasn't changed.
+- The next due poll uses the latest accepted report. A timeout reported as
+  `NO_TRAFFIC` makes the manager disconnect, wait and retry. With a list, it tries
+  the next network. Repeated failures can restart the radio.
+- Report successful replies too. After a traffic failure, the manager needs a
+  successful report to reset the count toward a radio restart.
+
+Choose a local service you expect to answer. If you rely on a public server, an
+internet outage can make the manager repeatedly disconnect from a working LAN.
+See [traffic reports](docs/api.md#owlink_report_no_traffic) for timing and lock errors.
 
 ### Several networks
 
+Use `owlink_init_networks()` in place of `owlink_init()` to try up to 255 networks.
+
 ```c
-static const owlink_network_t networks[] = {{"Home", "home-pass"}, {"Phone", "phone-pass"}};
+static const owlink_network_t networks[] = {
+  {"Home", "home-pass"},
+  {"Phone", "phone-pass"}
+};
 owlink_result_t result = owlink_init_networks(&wifi, &port, NULL, networks, 2U);
 ```
 
-The list is kept as a pointer, like `owlink_init()`'s strings: it, its entries and their
-strings stay as they are while the manager uses them (static data). It holds 1 to 255
-networks (`OWLINK_NETWORKS_MAX`; the count is a `size_t`, checked before it is narrowed):
-another count returns `OWLINK_ERR_NETWORKS`, a NULL list `OWLINK_ERR_NULL`, and the first
-bad entry `OWLINK_ERR_SSID` or `OWLINK_ERR_PASSWORD`. It starts with the first network; how
-it moves on is under **Networks** above. A manager must not be copied while it runs.
+The manager tries Home first. If joining fails or you report no traffic, it tries
+Phone next, then wraps back to Home. After an ordinary link loss, it retries the
+same network first. Stopping the manager resets the list to the first entry.
+
+Keep the array and its strings alive and unchanged while the manager uses them.
+A static array works well. See [list validation](docs/api.md#owlink_init_networks)
+for the errors returned by an empty list or invalid credentials.
 
 ### Changing the network
 
-`owlink_set_network(&wifi, ssid, password)` (or `owlink_set_networks()` with a list) records
-a change; the next due `poll()` carries it out. Running: `leave()`, `DISCONNECTED` (when it
-was connected), `NETWORK_CHANGED` and `STARTING` on the new network; the backoff and the
-escalation start over, the counters stay. In `IDLE` the change is made with no event, and a
-`stop()` or `start()` requested with it is carried out first. A request counts when that
-poll's requests branch commits (also one made during that branch's `leave()`); one made
-from any other port call (`join()`, `link_status()`) or a callback waits for the next due
-poll. An invalid network returns `OWLINK_ERR_SSID` or `OWLINK_ERR_PASSWORD` (a list also
-`OWLINK_ERR_NULL` or `OWLINK_ERR_NETWORKS`) and changes nothing: an earlier pending change
-stays. So does a failed take of the lock (`OWLINK_ERR_LOCK`). `OWLINK_OK` means recorded;
-so does `OWLINK_ERR_UNLOCK` (see [Locks and waking](#locks-and-waking-rtos)).
+Call `owlink_set_network(&wifi, ssid, password)` to switch to one network, or
+`owlink_set_networks()` to replace the whole list.
 
-The strings are kept as pointers. Storage that the current or a pending configuration still
-references stays borrowed and must stay as it is. Once `owlink_get_status()` shows
-`network_change_pending` false after the latest change, the manager references only that
-change's storage: what it doesn't share may be reused. With several writers, the
-application keeps track of which request's storage is still in use. The events and the
-status never point into the application's strings (they copy them).
+**When does the switch happen?** The manager saves your request and applies it the next
+time `owlink_poll()` is due. If you send several requests before then, the last one
+the manager accepts wins.
+
+- If the manager is running, it calls `leave()` and sends `DISCONNECTED` if it was
+  connected. It then sends `NETWORK_CHANGED` and enters `STARTING` for the new network.
+  Retry delays and recovery steps start over. The counters keep their values.
+- If the manager is idle, it updates the configuration without sending an event.
+- If a stop or start is also pending, the manager applies the change as part of that
+  operation. A start uses the new network.
+
+**When can I reuse the old buffers?** The manager stores pointers to your SSID, password
+and network list. Keep both the current and pending configurations intact until
+`owlink_get_status()` succeeds and reports `network_change_pending == false`. You can
+then reuse any old buffers that the new configuration doesn't use. If several tasks
+change networks, coordinate them so each task knows which buffers are still in use.
+
+`OWLINK_OK` means the manager saved your request. It also saves the request if it returns
+`OWLINK_ERR_UNLOCK`. Invalid input or `OWLINK_ERR_LOCK` leaves any earlier request in place.
+
+See the [API reference](docs/api.md#owlink_set_network) for error codes and the timing
+of requests made from callbacks or driver functions.
 
 ### MicroPython
 
+Enable the interface before calling `link_for()`. This example runs the manager
+as the main asyncio task.
+
 ```python
-import asyncio, network, owlink
+import asyncio
+import network
+import owlink
 
 wlan = network.WLAN(network.STA_IF)
-wlan.active(True)                                  # the boot bring-up, before link_for()
-wifi = owlink.OWLink(owlink.link_for(wlan), networks=[("Home", "home-pass"),
-                                                      ("Phone", "phone-pass")])
+wlan.active(True)
+networks = [("Home", "home-pass"), ("Phone", "phone-pass")]
+wifi = owlink.OWLink(owlink.link_for(wlan), networks=networks)
 wifi.set_event_cb(lambda ev: print(owlink.EVENT_NAMES[ev.id], ev.ssid))
 wifi.start()
-asyncio.create_task(owlink.run(wifi))              # the only poller from here on
+asyncio.run(owlink.run(wifi))
 ```
 
-- The same API: `OWLink(link, ssid, password, ..., networks=None)` (either `ssid` and
-  `password` or `networks`, a list of `(ssid, password)` pairs, copied), `set_network()`,
-  `set_networks()`, `report_no_traffic(connection)`, `report_traffic_ok(connection)`,
-  `wake()`,
-  `status()`, `status_lines()`. SSIDs and passwords are `str` (lengths in UTF-8 bytes);
-  anything invalid raises `ValueError`. `wifi.ssid` is read-only. The `networks` list holds
-  1 to 255 pairs.
-- `run(wifi)` polls in an asyncio task, awaiting what each `poll()` returns. It doesn't call
-  `start()` or `stop()` and can't interrupt a link call that blocks (a radio restart);
-  cancelling the task stops the polling and leaves the link as it is. Without asyncio, call
-  `poll()` from a loop and wait what it returns.
-- MicroPython has no lock: call the requests and reports from the task that polls (or the
-  same asyncio loop).
-- The links follow the ports' rules and never wait. After a `leave()` of an association,
-  `read()` returns `LINK_LEAVING` until the old association shows gone (`Cyw43Link`: until
-  `status()` leaves 1, 2 and 3; `Esp32Link`: until it leaves `STAT_GOT_IP`), and the
-  manager holds the join meanwhile, up to `leave_timeout_ms`. If the join comes first, the
-  old link reads `JOINING` until it is gone, including when only the password changes.
-  A link that never goes ends in `JOIN_TIMEOUT` and is retried.
-- On the ESP32 from MicroPython 1.22 on, the previous attempt's failure code (201, 202 and,
-  from 1.23, 210-212) still shows after the next `connect()`, until `GOT_IP` or a new
-  disconnect.
-  `Esp32Link` reads it as no news: a join with no answer ends in `JOIN_TIMEOUT`, which
-  escalates to a radio restart. A repeat of the same failure, such as the same wrong password,
-  can't be told from it and ends so too; the status still shows the code
-  (`JOIN_TIMEOUT (code 202)`).
-- MicroPython 1.24 or later is recommended. On the Pico W its `wlan.ipconfig()` shows
-  whether DHCP has bound the address, which `Cyw43Link` uses after every join and rejoin
-  (`NO_IP` until bound, as [the Pico W port](docs/ports.md#pico-w)). Before 1.24 a join or
-  rejoin can show a stale `CONNECTED`, then either `IP_LOST` or a silent change of address;
-  when DHCP never answers, the stale address stays.
-- A static address on the Pico W (set with `wlan.ipconfig()` or `wlan.ifconfig()`) is gone
-  after a radio restart: `deinit()`, then `active(True)`, bring the interface up again with
-  DHCP running, as in [the Pico W port](docs/ports.md#pico-w). Set it again on
-  `RADIO_RESTARTED`.
-- SSIDs and passwords can't hold a NUL (a C string can't), and `None` is the open network.
+If your application already runs an asyncio loop, use
+`asyncio.create_task(owlink.run(wifi))` inside it instead of `asyncio.run()`.
+Only one task should poll. Keep requests and traffic reports on the same loop
+because the MicroPython manager has no lock.
+
+- **Without asyncio**, call `wifi.poll()` in your loop and wait the number of
+  milliseconds it returns.
+- **To stop Wi-Fi**, call `wifi.stop()` and let the manager poll again. Cancelling
+  the task alone stops polling and leaves the connection as it was. A blocking
+  driver call, such as a radio restart, can delay other asyncio tasks.
+- **For one network**, pass `owlink.OWLink(owlink.link_for(wlan), ssid, password)`.
+  Use `None` for an open network. The manager checks lengths in UTF-8 bytes and
+  rejects embedded NUL characters. It copies lists of 1 to 255 pairs.
+- **To change networks**, call `wifi.set_network(ssid, password)` or
+  `wifi.set_networks(networks)`. The `wifi.ssid` property is read-only.
+- **To check status**, use `wifi.status()` or print each line from
+  `owlink.status_lines(wifi)`. Report traffic with `wifi.report_traffic_ok(connection)`
+  or `wifi.report_no_traffic(connection)`.
+
+#### Board-specific behavior
+
+After disconnecting, the manager gives the old connection up to `leave_timeout_ms`
+to close before trying another join. If the driver still reports the old connection,
+the manager waits for it to disappear before accepting the new one. This also applies
+when you change only the password. If it never disappears, the join times out.
+
+**ESP32.** MicroPython 1.22 and later can keep showing the previous failure code
+during a new connection attempt. The driver can't distinguish a repeated failure
+from that old code. For example, entering the same wrong password twice can produce
+`JOIN_TIMEOUT (code 202)` on the second attempt.
+
+**Pico W.** Use MicroPython 1.24 or later so the driver can verify that DHCP assigned
+an address after each join. Earlier versions can report `CONNECTED` with an old
+address. If you use a static IP, set it again on `RADIO_RESTARTED` because a radio
+restart enables DHCP. See the [Pico W port](docs/ports.md#pico-w).
 
 ## Locks and waking (RTOS)
 
