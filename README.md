@@ -734,35 +734,75 @@ The Arduino library and PlatformIO package don't use OpenRTOSAL.
 
 ## Port contract (`owlink_port_t`)
 
-Function pointers plus a context passed back to each, and one flag. The full contract, with
-the link reading and the lock and wake hooks: [Writing a port](docs/ports.md#writing-a-port).
+A port connects OpenWiFiLink to your platform's Wi-Fi driver. The manager handles
+timeouts and retries. The port starts driver operations and reports what happened.
 
-| Function | Contract |
-|---|---|
-| `join(ssid, password)` | start a join; false when it could not start. Clears what the port kept from the last attempt. Never keeps the `ssid` / `password` pointers after it returns: copy them if the driver needs them later (the manager's strings can change with the network) |
-| `leave()` | leave the network (also an attempt in progress); clears what the port kept |
-| `link_status(&out)` | `OFF`, `DOWN`, `JOINING` (also the driver's own rejoin), `NO_IP`, `UP`, or `FAILED` with a reason and raw code. `LEAVING` while its `leave()` of an association hasn't finished (where it can see that); its next `join()` ends it. After an explicit `join()`, the previous association or address must not count as this join's; what a port can't tell apart, it documents (see each port in [docs/ports.md](docs/ports.md)) |
-| `radio_restart()` | power-cycle the radio, or the closest the platform offers, and bring the station interface up again |
-| `now_ms()` | milliseconds that wrap only at 2^32 |
-| `rand32()` | 32 random bits (the backoff jitter) |
-| `info(&out)` | address, RSSI, channel where available; callable from any task. The address only when `link_status()` would count it |
-| `no_open_networks` | a flag, not a function: `true` when the port can't join an open network, which the manager then refuses with `OWLINK_ERR_UNSUPPORTED` when it is configured; `false` (zero-filled): it can |
+### Required callbacks
 
-Ports keep no timers and never wait (the core does all the timing), and each documents
-which of its SDK's calls block. Each drives one station interface and keeps static state, so
-it serves [one manager](docs/ports.md#one-manager-per-port). A port takes no lock for the
-manager: that is the application's (`owlink_set_lock()`,
-[Locks and waking](#locks-and-waking-rtos)).
-Ports whose interface is always up after the boot bring-up report `DOWN`, never `OFF`.
-The credential and stale-association rules were checked against Pico SDK 2.3.0 (cyw43-driver
-and lwIP), arduino-pico 6.5.0 and the Arduino ESP32 core 4.0.0; ESP-IDF's event structures
-carry the SSID they are about. The driver's own recovery (`RECOVERING`) is untouched by
-them: only an explicit `join()` is held or checked.
+Implement all seven callbacks. If any is missing, `owlink_init()` returns
+`OWLINK_ERR_PORT`. The manager passes `port.ctx` as the first argument to each one.
 
-**Adding a port:** fill the structure, map the platform's codes in `owlink_map.c`
-(pure functions, with a `SCENARIOS.md` row and a host test), and check the numbers against
-the SDK's names at compile time (`_Static_assert`, as `ports/pico_w` does), so an SDK that
-renumbers fails the build instead of mapping wrongly.
+| Callback | What to do |
+| --- | --- |
+| `join(ctx, ssid, password)` | Clear the previous attempt's state and start connecting. Return `true` if the attempt started. Return `false` if the driver couldn't start it. |
+| `leave(ctx)` | Disconnect or cancel a pending join. Clear the state saved for that attempt. |
+| `link_status(ctx, &out)` | Report the current link state using the table below. |
+| `radio_restart(ctx)` | Power-cycle the radio or use the closest reset the platform supports. Bring the station interface back up. |
+| `now_ms(ctx)` | Return a 32-bit millisecond counter that wraps at 2³². |
+| `rand32(ctx)` | Return 32 random bits for retry jitter. |
+| `info(ctx, &out)` | Fill in the IP address, RSSI and channel where available. Set the corresponding `has_*` flags. Any task can call this function. |
+
+**Credentials.** If the driver needs the SSID or password after `join()` returns,
+copy the strings before returning. The manager can switch networks and the application
+can then reuse the original buffers.
+
+**Open networks.** A `NULL` password means an open network. If your driver can't
+join one, set `port.no_open_networks = true`. The manager will reject that configuration
+with `OWLINK_ERR_UNSUPPORTED` before calling `join()`.
+
+### What should `link_status()` report?
+
+| Link state | What the driver reports |
+| --- | --- |
+| `OFF` | The station interface is off. |
+| `DOWN` | The interface is on and disconnected, with no reported failure. |
+| `JOINING` | The driver is connecting or reconnecting on its own. |
+| `NO_IP` | The station has joined the network and is waiting for an IP address. |
+| `UP` | The station has joined and has a valid IP address. |
+| `FAILED` | The attempt failed. Fill in `reason` and the driver's error code in `raw`. |
+| `LEAVING` | The driver is still disconnecting after `leave()`. Report this if the driver can detect it, until disconnection finishes or the next `join()` starts. |
+
+If the Wi-Fi interface stays enabled after startup, report `DOWN` when disconnected
+and no failure is pending. Use `OFF` only when the interface itself is disabled.
+
+**Watch for stale connections.** After an explicit `join()`, some drivers briefly
+report the previous connection or IP address. Report `UP` and return an IP
+address from `info()` only once the driver confirms the new connection. Document any cases the
+driver can't distinguish. Let the driver handle its own reconnects during `RECOVERING`.
+
+### Timing and task safety
+
+- Let the manager handle delays. Return from `join()` as soon as the attempt starts
+  and report progress through `link_status()`. Document any SDK calls that block.
+- The application installs the [manager's lock](#locks-and-waking-rtos). The manager
+  releases it before calling the port. Protect the port's own shared data as needed.
+- The supplied ports use static state and support [one manager per port](docs/ports.md#one-manager-per-port).
+  For multiple interfaces, give each one its own `owlink_port_t` and store its state
+  in `ctx`.
+
+### Add a port
+
+1. Implement the callbacks and set the open-network flag. See [Writing a port](docs/ports.md#writing-a-port)
+   for the full contract and wake hook requirements.
+2. Map the SDK's status codes in [src/owlink_map.c](src/owlink_map.c). Keep the mapping
+   functions independent of driver state so you can test them on the host.
+3. Check the numeric codes against the SDK constants with `_Static_assert`, as in
+   [the Pico W port](ports/pico_w). If the SDK changes a value, the build will fail.
+4. Add a row to [SCENARIOS.md](SCENARIOS.md) and a host test for the mapping.
+
+The credential and connection checks were verified against Pico SDK 2.3.0
+(cyw43-driver and lwIP), arduino-pico 6.5.0 and Arduino ESP32 core 4.0.0.
+ESP-IDF includes the SSID in its connection events.
 
 ## Ports
 
