@@ -115,10 +115,13 @@ class FakeScanLink(FakeLink):
 class Rig:
     """A manager on the fake clock and link, recording its transitions."""
 
-    def __init__(self, start=1000, link=None, networks=None, scan=False, **config):
+    def __init__(self, start=1000, link=None, networks=None, scan=False, probe=False,
+                 clock=None, **config):
         self.log = []
-        self.clock = Clock(start)
-        if link is None:
+        self.clock = Clock(start) if clock is None else clock  # a link's own clock, shared
+        if link is None and probe:
+            link = FakeProbeLink(self.log, self.clock)
+        elif link is None:
             link = FakeScanLink(self.log) if scan else FakeLink(self.log)
         self.link = link
         self.rand = 0
@@ -167,6 +170,7 @@ class Rig:
 
     def _on_event(self, event):
         event.tick = self.clock.t
+        event.probe_failures = self.mgr.counters["probe_failures"]
         self.events.append(event)
         self.log.append("cb:" + w.EVENT_NAMES[event.id])
         if self.stop_in_cb and event.id == w.EVENT_CONNECTED:
@@ -664,8 +668,10 @@ def test_S20_init_and_config():
     assert (m.poll_period_ms, m.start_timeout_ms, m.join_timeout_ms, m.recovery_timeout_ms,
             m.backoff_base_ms, m.backoff_max_ms, m.jitter_pct,
             m.restart_after_failures, m.leave_timeout_ms, m.select, m.prefer_last,
-            m.scan_timeout_ms) == \
-        (50, 5000, 20000, 20000, 1000, 30000, 50, 5, 300, w.SELECT_ORDER, False, 10000)
+            m.scan_timeout_ms, m.health_period_ms, m.health_timeout_ms, m.health_failures,
+            m.health_target) == \
+        (50, 5000, 20000, 20000, 1000, 30000, 50, 5, 300, w.SELECT_ORDER, False, 10000, 0,
+         5000, 2, (0, 0, 0, 0))
     assert not rejects(leave_timeout_ms=0)        # no wait
     assert rejects(leave_timeout_ms=-1)
     assert rejects(leave_timeout_ms=(1 << 28) + 1)
@@ -2693,6 +2699,651 @@ def test_S39_scan_config_and_view():
     assert set(entry) == {"ssid", "bssid", "rssi_dbm", "channel", "open"}
     assert r.mgr.get_scan_entry(2) is None
     assert Rig().mgr.get_scan_entry(0) is None
+
+
+# ---- Health probes ----
+
+class FakeProbeLink(FakeLink):
+    """FakeLink with the optional probe: whether probe_start() sends one, what probe_read()
+    answers, and what the latest start got (the fake clock too)."""
+
+    def __init__(self, log, clock):
+        super().__init__(log)
+        self.clock = clock
+        self.probe_start_ok = True
+        self.probe_answer = w.PROBE_RUNNING
+        self.probe_starts = 0
+        self.probe_reads = 0
+        self.probe_target = None
+        self.probe_timeout = None
+        self.probe_at = None
+
+    def probe_start(self, target, timeout_ms):
+        self.probe_starts += 1
+        self.probe_target = target
+        self.probe_timeout = timeout_ms
+        self.probe_at = self.clock.t
+        self.log.append("probe")
+        return self.probe_start_ok
+
+    def probe_read(self):
+        self.probe_reads += 1
+        return self.probe_answer
+
+
+def health_rig(**config):
+    """Health on: a probe every second, a 300 ms timeout, 2 failures (the default)."""
+    config.setdefault("health_period_ms", 1000)
+    config.setdefault("health_timeout_ms", 300)
+    return Rig(probe=True, **config)
+
+
+def run_until_probe(r, n):
+    guard = 0
+    while r.link.probe_starts < n and guard < 100000:
+        r.advance(10)
+        guard += 1
+
+
+def advance_to(r, at):
+    """Run to at on the fake clock (the last poll there)."""
+    r.advance(fake_ticks_diff(at, r.clock.t))
+
+
+def latest_event(r, event_id):
+    found = None
+    for event in r.events:
+        if event.id == event_id:
+            found = event
+    return found
+
+
+def health_cycle(r):
+    """Run until the probes have made one more NO_TRAFFIC rejoin, then until CONNECTED."""
+    target = r.counter("failures_by_reason")[w.NO_TRAFFIC] + 1
+    guard = 0
+    while r.counter("failures_by_reason")[w.NO_TRAFFIC] < target and guard < 10000:
+        r.advance(50)
+        guard += 1
+    guard = 0
+    while r.state() != w.CONNECTED and guard < 10000:
+        r.advance(50)
+        guard += 1
+
+
+def test_S41_health_probes():
+    # Off by default: no probe, and the status says so
+    r = Rig(probe=True)
+    r.connect_now()
+    r.advance(5000)
+    assert r.link.probe_starts == 0 and r.link.probe_reads == 0
+    assert not r.status()["health_on"]
+
+    # Every probe answered: the first a period after CONNECTED, to the gateway with the
+    # timeout; the next a period after the previous one ended; no rejoin
+    r = health_rig()
+    r.link.probe_answer = w.PROBE_OK
+    r.connect_now()
+    assert r.status()["health_on"]
+    t0 = r.first_event(w.EVENT_CONNECTED).tick
+    run_until_probe(r, 1)
+    assert fake_ticks_diff(r.link.probe_at, t0) == 1000
+    assert r.link.probe_target == (0, 0, 0, 0) and r.link.probe_timeout == 300
+    run_until_probe(r, 2)
+    assert fake_ticks_diff(r.link.probe_at, t0) == 2050  # read at 1050, the next a period on
+    r.advance(10000)
+    assert r.state() == w.CONNECTED
+    assert count_events(r, w.EVENT_FAILED) == 0 and r.link.leaves == 0
+    assert r.link.probe_starts >= 10
+    assert r.counter("probes") == r.link.probe_starts
+    assert r.counter("probe_failures") == 0 and r.counter("probes_skipped") == 0
+
+    # A set target goes to the link as it is
+    r = health_rig(health_target=[10, 0, 0, 7])
+    r.connect_now()
+    run_until_probe(r, 1)
+    assert r.link.probe_target == (10, 0, 0, 7)
+
+    # A probe that can't be sent: skipped, tried again a period later, never read
+    r = health_rig()
+    r.link.probe_start_ok = False
+    r.connect_now()
+    advance_to(r, r.first_event(w.EVENT_CONNECTED).tick + 3020)
+    assert r.link.probe_starts == 3 and r.link.probe_reads == 0
+    assert r.counter("probes_skipped") == 3 and r.counter("probes") == 0
+    assert r.state() == w.CONNECTED
+
+    # No answer: the link is read first (RUNNING), then the timeout counts as a failure; the
+    # second in a row rejoins with NO_TRAFFIC, the counters current at the FAILED event
+    r = health_rig()
+    r.connect_now()
+    t0 = r.first_event(w.EVENT_CONNECTED).tick
+    advance_to(r, t0 + 1250)
+    assert r.link.probe_starts == 1 and r.counter("probe_failures") == 0
+    advance_to(r, t0 + 1350)
+    assert r.counter("probe_failures") == 1 and r.state() == w.CONNECTED
+    advance_to(r, t0 + 2650)  # the second at 2300, its timeout at 2600
+    assert r.link.probe_starts == 2 and r.link.leaves == 1
+    failed = r.first_event(w.EVENT_FAILED)
+    assert failed.reason == w.NO_TRAFFIC and fake_ticks_diff(failed.tick, t0) == 2600
+    assert failed.probe_failures == 2 and r.counter("probes") == 2
+    assert r.mgr._restartable == 1 and r.mgr._traffic_unproven
+
+    # An answer read after the timeout (the poll came late): it counts as an answer
+    r = health_rig()
+    r.connect_now()
+    run_until_probe(r, 1)
+    r.clock.add(1000)
+    r.link.probe_answer = w.PROBE_OK
+    r.mgr.poll()
+    assert not r.mgr._probing and r.counter("probe_failures") == 0
+
+    # A send error (start True, then FAILED): a failure; two in a row rejoin, and after the
+    # rejoin the count starts over
+    r = health_rig()
+    r.link.probe_answer = w.PROBE_FAILED
+    r.connect_now()
+    t0 = r.first_event(w.EVENT_CONNECTED).tick
+    advance_to(r, t0 + 2100)  # failed at 1050 and 2100
+    assert count_events(r, w.EVENT_FAILED) == 1
+    assert r.first_event(w.EVENT_FAILED).reason == w.NO_TRAFFIC
+    assert r.first_event(w.EVENT_FAILED).probe_failures == 2 and r.link.leaves == 1
+    guard = 0
+    while r.state() != w.CONNECTED and guard < 1000:
+        r.advance(10)
+        guard += 1
+    assert r.state() == w.CONNECTED
+    assert r.mgr._probe_fails == 0 and not r.mgr._probing
+
+
+def test_S42_health_rejoins():
+    # Five NO_TRAFFIC rejoins by the probes: a radio restart. Each reconnect starts the failed
+    # probes from 0, but not the escalation (a hung driver "connects")
+    r = health_rig()
+    r.link.probe_answer = w.PROBE_FAILED
+    r.connect_now()
+    for _ in range(4):
+        health_cycle(r)
+    assert r.link.restarts == 0 and r.mgr._restartable == 4
+    assert r.counter("probe_failures") == 8
+    health_cycle(r)
+    assert r.link.restarts == 1
+
+    # An answered probe after the 2nd reconnect proves it: 5 more are needed
+    r = health_rig()
+    r.link.probe_answer = w.PROBE_FAILED
+    r.connect_now()
+    health_cycle(r)
+    health_cycle(r)
+    assert r.mgr._traffic_unproven
+    r.link.probe_answer = w.PROBE_OK
+    run_until_probe(r, r.link.probe_starts + 1)
+    r.advance(60)
+    assert r.mgr._restartable == 0 and not r.mgr._traffic_unproven
+    r.link.probe_answer = w.PROBE_FAILED
+    for _ in range(4):
+        health_cycle(r)
+    assert r.link.restarts == 0
+    health_cycle(r)
+    assert r.link.restarts == 1
+
+    # RECOVERING abandons the probe and resets the count; back in CONNECTED, the first probe a
+    # period later, and one failure doesn't rejoin
+    r = health_rig()
+    r.link.probe_answer = w.PROBE_FAILED
+    r.connect_now()
+    run_until_probe(r, 1)
+    r.advance(60)
+    assert r.mgr._probe_fails == 1
+    r.link.probe_answer = w.PROBE_RUNNING
+    run_until_probe(r, 2)
+    assert r.mgr._probing
+    r.set_link(w.LINK_JOINING, w.NONE, 1)
+    r.advance(60)
+    assert r.state() == w.RECOVERING
+    assert not r.mgr._probing and r.mgr._probe_fails == 0
+    r.set_link(w.LINK_UP)
+    r.advance(60)
+    assert r.state() == w.CONNECTED
+    t0 = latest_event(r, w.EVENT_CONNECTED).tick
+    r.link.probe_answer = w.PROBE_FAILED
+    run_until_probe(r, 3)
+    assert fake_ticks_diff(r.link.probe_at, t0) == 1000
+    r.advance(60)
+    assert r.state() == w.CONNECTED and r.mgr._probe_fails == 1
+    assert r.counter("probes") == 3 and r.counter("probe_failures") == 2
+
+    # The application's OK and a failed probe in one poll: the OK first, so the failure
+    # counts 1 and there's no rejoin
+    r = health_rig()
+    r.link.probe_answer = w.PROBE_FAILED
+    r.connect_now()
+    run_until_probe(r, 1)
+    r.advance(60)
+    assert r.mgr._probe_fails == 1
+    r.link.probe_answer = w.PROBE_RUNNING
+    run_until_probe(r, 2)
+    r.link.probe_answer = w.PROBE_FAILED
+    assert r.mgr.report_traffic_ok(r.status()["connection"])
+    r.advance(60)
+    assert r.state() == w.CONNECTED and r.mgr._probe_fails == 1
+    assert r.counter("probe_failures") == 2
+
+    # The application's NO_TRAFFIC and an answered probe in one poll: the report rejoins
+    r.link.probe_answer = w.PROBE_RUNNING
+    run_until_probe(r, 3)
+    r.link.probe_answer = w.PROBE_OK
+    assert r.mgr.report_no_traffic(r.status()["connection"])
+    r.advance(60)
+    assert latest_event(r, w.EVENT_FAILED).reason == w.NO_TRAFFIC
+    assert r.mgr._probe_fails == 0
+
+    # The link reads DOWN in the poll that reaches the limit: the driver's row wins
+    # (LINK_LOST), and the failure is still counted
+    r = health_rig()
+    r.link.probe_answer = w.PROBE_FAILED
+    r.connect_now()
+    run_until_probe(r, 1)
+    r.advance(60)
+    r.link.probe_answer = w.PROBE_RUNNING
+    run_until_probe(r, 2)
+    r.link.probe_answer = w.PROBE_FAILED
+    r.set_link(w.LINK_DOWN)
+    r.advance(60)
+    assert r.first_event(w.EVENT_FAILED).reason == w.LINK_LOST
+    assert r.counter("failures_by_reason")[w.NO_TRAFFIC] == 0
+    assert r.first_event(w.EVENT_FAILED).probe_failures == 2
+    assert not r.mgr._traffic_unproven
+
+
+def connect_by_polls(r):
+    """start(), then polls as they fall due until CONNECTED (any poll period); the wait the
+    poll that connected returned."""
+    r.mgr.start()
+    r.set_link(w.LINK_DOWN)
+    wait = 0
+    guard = 0
+    while r.state() != w.JOINING and guard < 1000:
+        wait = r.mgr.poll()
+        r.clock.add(wait or 1)
+        guard += 1
+    r.set_link(w.LINK_UP)
+    while r.state() != w.CONNECTED and guard < 2000:
+        r.clock.add(wait or 1)
+        wait = r.mgr.poll()
+        guard += 1
+    return wait
+
+
+def test_S43_health_config_and_wait():
+    def rejects(link=None, **config):
+        try:
+            w.OWLink(FakeProbeLink([], Clock(0)) if link is None else link, "NetA", "pass-a",
+                     now_ms=lambda: 0, ticks_diff=fake_ticks_diff, **config)
+        except ValueError:
+            return True
+        return False
+
+    # Checked only with health on: a timeout of 0 or not below the period, or no failures,
+    # is a ValueError. Zero-filled health settings are valid (off), with or without a probe
+    on = {"health_period_ms": 1000, "health_timeout_ms": 300}
+    assert not rejects(**on)
+    assert rejects(health_period_ms=1000, health_timeout_ms=0)
+    assert rejects(health_period_ms=1000, health_timeout_ms=1000)
+    assert not rejects(health_period_ms=1000, health_timeout_ms=999)
+    assert rejects(health_failures=0, **on)
+    assert rejects(health_failures=256, **on)
+    assert rejects(health_period_ms=-1)
+    assert rejects(health_period_ms=(1 << 28) + 1, health_timeout_ms=300)
+    assert not rejects(health_timeout_ms=0, health_failures=0)
+    assert not rejects(FakeLink([]), health_timeout_ms=0, health_failures=0)
+    for target in ((0, 0, 0), (0, 0, 0, 256), (0, 0, 0, -1), ("1", 0, 0, 0), 5):
+        assert rejects(health_target=target), target
+
+    # Health on with a link that can't probe: ValueError (the C OWLINK_ERR_UNSUPPORTED)
+    assert rejects(FakeLink([]), **on)
+
+    # The probe methods both or none: ValueError, health on or off
+    for name in ("probe_start", "probe_read"):
+        half = FakeProbeLink([], Clock(0))
+        setattr(half, name, None)
+        assert rejects(half), name
+
+    # The next wait includes the next probe and the probe's deadline: a poll period of
+    # 1000 ms, a probe every 1500, a timeout of 300
+    r = health_rig(poll_period_ms=1000, health_period_ms=1500)
+    wait = connect_by_polls(r)
+    assert wait == 1000  # the poll period comes first
+    r.clock.add(wait)
+    wait = r.mgr.poll()
+    assert wait == 500  # then the probe
+    r.clock.add(wait)
+    wait = r.mgr.poll()
+    assert r.link.probe_starts == 1 and wait == 300  # then its deadline
+    r.clock.add(wait)
+    wait = r.mgr.poll()
+    assert r.counter("probe_failures") == 1 and wait == 1000
+    r.clock.add(wait)
+    assert r.mgr.poll() == 500
+
+
+def test_C06_status_health():
+    # The Health line only with health on: probes sent, failed and skipped
+    r = health_rig()
+    r.link.probe_answer = w.PROBE_OK
+    r.connect_now()
+    advance_to(r, r.first_event(w.EVENT_CONNECTED).tick + 1100)
+    text = "\n".join(w.status_lines(r.mgr)) + "\n"
+    assert "Health      : 1 probes, 0 failed, 0 skipped\n" in text, text
+    r = Rig(probe=True)
+    r.connect_now()
+    assert "Health" not in "\n".join(w.status_lines(r.mgr))
+
+
+def reply_packet(ident, seq, ihl=5):
+    """The echo reply to ident and seq, after an IPv4 header of ihl words."""
+    packet = bytearray(ihl * 4) + w.icmp_echo_build(ident, seq)
+    packet[0] = 0x40 | ihl
+    packet[9] = 1
+    packet[ihl * 4] = 0
+    return bytes(packet)
+
+
+def test_P12_icmp_echo():
+    # The same vectors as test_owlink.c's M12: id 0x1234, sequence 1; then 0xFFFF, 0xFFFF
+    assert bytes(w.icmp_echo_build(0x1234, 1)) == bytes([
+        0x08, 0x00, 0x75, 0x2E, 0x12, 0x34, 0x00, 0x01,
+        0x4F, 0x57, 0x4C, 0x70, 0x72, 0x6F, 0x62, 0x65])
+    assert bytes(w.icmp_echo_build(0xFFFF, 0xFFFF)) == bytes([
+        0x08, 0x00, 0x87, 0x63, 0xFF, 0xFF, 0xFF, 0xFF,
+        0x4F, 0x57, 0x4C, 0x70, 0x72, 0x6F, 0x62, 0x65])
+    packet = reply_packet(0x1234, 7)
+    assert w.icmp_echo_match(packet, 0x1234, 7)
+    assert w.icmp_echo_match(packet[:28], 0x1234, 7)   # the payload cut off
+    assert not w.icmp_echo_match(packet[:27], 0x1234, 7)
+    assert not w.icmp_echo_match(packet, 0x1234, 6)    # a late reply
+    assert not w.icmp_echo_match(packet, 0x1235, 7)    # someone else's
+    for offset, value in ((20, 8), (9, 17), (0, 0x65), (0, 0x44)):  # request, UDP, IPv6, IHL 4
+        bad = bytearray(packet)
+        bad[offset] = value
+        assert not w.icmp_echo_match(bad, 0x1234, 7), (offset, value)
+    assert not w.icmp_echo_match(packet[:19], 0x1234, 7)
+    packet = reply_packet(0xBEEF, 0x0102, ihl=6)       # options: the echo at byte 24
+    assert w.icmp_echo_match(packet, 0xBEEF, 0x0102)
+    assert not w.icmp_echo_match(packet[:31], 0xBEEF, 0x0102)
+
+
+class FakeRawSocket:
+    def __init__(self, mod):
+        self.mod = mod
+        self.sent = []
+        self.queue = []  # packets recv() returns, in order
+        self.closed = False
+        self.blocking = True
+        mod.sockets.append(self)
+
+    def setblocking(self, flag):
+        self.blocking = flag
+
+    def sendto(self, data, addr):
+        if self.mod.send_error is not None:
+            raise self.mod.send_error
+        self.sent.append((bytes(data), addr))
+
+    def recv(self, n):
+        assert n == 96
+        self.mod.recvs += 1
+        if self.mod.recv_error is not None:
+            raise self.mod.recv_error
+        return self.queue.pop(0)[:n]
+
+    def close(self):
+        self.closed = True
+        if self.mod.close_error:
+            raise OSError(5)
+
+
+class FakeSocketModule:
+    """socket with SOCK_RAW: the sockets made, and errors to raise."""
+    AF_INET = 2
+    SOCK_RAW = 3
+
+    def __init__(self):
+        self.sockets = []
+        self.socket_error = None
+        self.send_error = None
+        self.recv_error = None
+        self.close_error = False
+        self.recvs = 0
+
+    def socket(self, family, kind, proto):
+        assert (family, kind, proto) == (2, 3, 1)
+        if self.socket_error is not None:
+            raise self.socket_error
+        return FakeRawSocket(self)
+
+
+class FakePoll:
+    """select.poll(): ipoll(0) gives POLLIN while a socket has packets queued, and POLLHUP
+    always when hup is set (as rp2's raw sockets)."""
+
+    def __init__(self):
+        self.registered = []
+        self.hup = False
+
+    def register(self, sock, mask):
+        assert mask == FakeSelectModule.POLLIN
+        self.registered.append(sock)
+
+    def unregister(self, sock):
+        self.registered.remove(sock)
+
+    def ipoll(self, timeout):
+        assert timeout == 0
+        for sock in self.registered:
+            ev = (FakeSelectModule.POLLIN if sock.queue else 0) | \
+                (FakeSelectModule.POLLHUP if self.hup else 0)
+            if ev:
+                yield (sock, ev)
+
+
+class FakeSelectModule:
+    POLLIN = 1
+    POLLHUP = 16
+
+    def __init__(self):
+        self.polls = []
+
+    def poll(self):
+        p = FakePoll()
+        self.polls.append(p)
+        return p
+
+
+def probe_link(kind):
+    """A board link with its probe on fake socket and select modules and a fake clock."""
+    clock = Clock(1000)
+    mod = FakeSocketModule()
+    sel = FakeSelectModule()
+    wlan = FakeRp2Wlan() if kind == "rp2" else FakeEsp32Wlan()
+    cls = w.Cyw43Link if kind == "rp2" else w.Esp32Link
+    link = cls(wlan, socket_mod=mod, select_mod=sel, now_ms=clock.now,
+               ticks_diff=fake_ticks_diff)
+    return link, wlan, mod, sel.polls[0], clock
+
+
+def sent_seq(mod):
+    data = mod.sockets[-1].sent[-1][0]
+    return (data[6] << 8) | data[7]
+
+
+def raiser(error):
+    def fn(*args):
+        raise error
+    return fn
+
+
+def test_P13_raw_socket_probe():
+    for kind in ("rp2", "esp32"):
+        link, wlan, mod, poll, clock = probe_link(kind)
+
+        # No reply yet: RUNNING, no recv(); POLLHUP alone (rp2 always): no recv() either
+        assert link.probe_start((0, 0, 0, 0), 300)
+        s = mod.sockets[-1]
+        assert not s.blocking and poll.registered == [s]
+        assert s.sent[0][1] == ("192.168.1.1", 0)  # the gateway, from ifconfig()[2]
+        assert link.probe_read() == w.PROBE_RUNNING and mod.recvs == 0
+        poll.hup = True
+        assert link.probe_read() == w.PROBE_RUNNING and mod.recvs == 0
+        poll.hup = False
+
+        # The reply: OK, the socket closed and unregistered; it stays OK
+        s.queue.append(reply_packet(w._ICMP_ID, sent_seq(mod)))
+        assert link.probe_read() == w.PROBE_OK
+        assert s.closed and poll.registered == []
+        assert link.probe_read() == w.PROBE_OK
+
+        # Foreign packets before the reply (a late reply, another id, a request): skipped, up
+        # to 4 read per probe_read()
+        assert link.probe_start((0, 0, 0, 0), 300)
+        s = mod.sockets[-1]
+        seq = sent_seq(mod)
+        request = bytearray(reply_packet(w._ICMP_ID, seq))
+        request[20] = 8
+        s.queue += [reply_packet(w._ICMP_ID, seq - 1), reply_packet(0x1111, seq),
+                    bytes(request), reply_packet(w._ICMP_ID, seq)]
+        assert link.probe_read() == w.PROBE_OK
+        assert link.probe_start((0, 0, 0, 0), 300)
+        s = mod.sockets[-1]
+        s.queue += [reply_packet(0x1111, 1)] * 4 + [reply_packet(w._ICMP_ID, sent_seq(mod))]
+        assert link.probe_read() == w.PROBE_RUNNING
+        assert link.probe_read() == w.PROBE_OK
+
+        # A set target
+        assert link.probe_start((10, 0, 0, 7), 300)
+        assert mod.sockets[-1].sent[0][1] == ("10.0.0.7", 0)
+        link.leave()
+
+        # Before the send: no gateway, MemoryError or OSError from ifconfig() or the socket:
+        # skipped, no socket left open
+        wlan.ifconfig = lambda: ("0.0.0.0", "0.0.0.0", "0.0.0.0", "0.0.0.0")
+        assert not link.probe_start((0, 0, 0, 0), 300)
+        for error in (MemoryError(), OSError(5)):
+            wlan.ifconfig = raiser(error)
+            assert not link.probe_start((0, 0, 0, 0), 300)
+        del wlan.ifconfig
+        for error in (MemoryError(), OSError(23)):
+            mod.socket_error = error
+            assert not link.probe_start((0, 0, 0, 0), 300)
+        mod.socket_error = None
+
+        # At the send: ENOMEM (no buffer) or MemoryError skipped; any other OSError FAILED.
+        # The socket is closed either way
+        for error in (OSError(12), MemoryError()):
+            mod.send_error = error
+            assert not link.probe_start((0, 0, 0, 0), 300)
+            assert mod.sockets[-1].closed and poll.registered == []
+        mod.send_error = OSError(113)
+        assert link.probe_start((0, 0, 0, 0), 300)
+        assert mod.sockets[-1].closed and link.probe_read() == w.PROBE_FAILED
+        mod.send_error = None
+
+        # recv() raising, MemoryError included: FAILED, the socket closed
+        for error in (OSError(5), MemoryError()):
+            assert link.probe_start((0, 0, 0, 0), 300)
+            s = mod.sockets[-1]
+            s.queue.append(b"x")
+            mod.recv_error = error
+            assert link.probe_read() == w.PROBE_FAILED and s.closed
+            mod.recv_error = None
+
+        # The link's deadline: FAILED and closed, through probe_read() or through read()
+        assert link.probe_start((0, 0, 0, 0), 300)
+        s = mod.sockets[-1]
+        clock.add(299)
+        assert link.probe_read() == w.PROBE_RUNNING
+        clock.add(1)
+        assert link.probe_read() == w.PROBE_FAILED and s.closed
+        assert link.probe_start((0, 0, 0, 0), 300)
+        s = mod.sockets[-1]
+        clock.add(300)
+        link.read()
+        assert s.closed and poll.registered == []
+        assert link.probe_read() == w.PROBE_FAILED
+
+        # read() giving LINK_OFF closes the socket: RUNNING (abandoned)
+        assert link.probe_start((0, 0, 0, 0), 300)
+        s = mod.sockets[-1]
+        wlan.is_active = False
+        assert link.read()[0] == w.LINK_OFF
+        assert s.closed and link.probe_read() == w.PROBE_RUNNING
+        wlan.is_active = True
+
+        # leave() closes the socket: RUNNING; a close that raises escapes nothing
+        assert link.probe_start((0, 0, 0, 0), 300)
+        s = mod.sockets[-1]
+        link.leave()
+        assert s.closed and link.probe_read() == w.PROBE_RUNNING
+        mod.close_error = True
+        assert link.probe_start((0, 0, 0, 0), 300)
+        link.leave()
+        mod.close_error = False
+
+        # A new start closes the socket still open; the earlier probe's reply doesn't count
+        assert link.probe_start((0, 0, 0, 0), 300)
+        old = mod.sockets[-1]
+        old_seq = sent_seq(mod)
+        assert link.probe_start((0, 0, 0, 0), 300)
+        assert old.closed and poll.registered == [mod.sockets[-1]]
+        mod.sockets[-1].queue.append(reply_packet(w._ICMP_ID, old_seq))
+        assert link.probe_read() == w.PROBE_RUNNING
+        link.leave()
+
+
+def test_P14_probe_offered():
+    # A link on a MicroPython without SOCK_RAW (or without select.poll()): no probe, and
+    # health on such a link is a ValueError
+    class NoRaw:
+        AF_INET = 2
+
+    class NoPoll:
+        POLLIN = 1
+
+    for cls, wlan in ((w.Cyw43Link, FakeRp2Wlan()), (w.Esp32Link, FakeEsp32Wlan())):
+        for mod, sel in ((NoRaw(), FakeSelectModule()), (FakeSocketModule(), NoPoll())):
+            link = cls(wlan, socket_mod=mod, select_mod=sel, now_ms=Clock(0).now,
+                       ticks_diff=fake_ticks_diff)
+            assert link.probe_start is None and link.probe_read is None
+            w.OWLink(link, "NetA", "pass-a", now_ms=lambda: 0, ticks_diff=fake_ticks_diff)
+            try:
+                w.OWLink(link, "NetA", "pass-a", now_ms=lambda: 0, ticks_diff=fake_ticks_diff,
+                         health_period_ms=1000, health_timeout_ms=300)
+                assert False, "accepted health without a probe"
+            except ValueError:
+                pass
+        link = cls(wlan, socket_mod=FakeSocketModule(), select_mod=FakeSelectModule(),
+                   now_ms=Clock(0).now, ticks_diff=fake_ticks_diff)
+        w.OWLink(link, "NetA", "pass-a", now_ms=lambda: 0, ticks_diff=fake_ticks_diff,
+                 health_period_ms=1000, health_timeout_ms=300)
+
+    # Through the manager, on rp2: a probe a period after CONNECTED, its reply read, no rejoin
+    clock = Clock(1000)
+    mod = FakeSocketModule()
+    wlan = FakeRp2Wlan()
+    link = w.Cyw43Link(wlan, socket_mod=mod, select_mod=FakeSelectModule(), now_ms=clock.now,
+                       ticks_diff=fake_ticks_diff)
+    r = Rig(link=link, clock=clock, health_period_ms=1000, health_timeout_ms=300)
+    r.mgr.start()
+    r.advance(100)
+    wlan.code = 3
+    r.advance(100)
+    assert r.state() == w.CONNECTED
+    r.advance(1000)
+    assert len(mod.sockets) == 1
+    mod.sockets[0].queue.append(reply_packet(w._ICMP_ID, sent_seq(mod)))
+    r.advance(100)
+    assert r.counter("probes") == 1 and r.counter("probe_failures") == 0
+    assert mod.sockets[0].closed and r.state() == w.CONNECTED
 
 
 def main():

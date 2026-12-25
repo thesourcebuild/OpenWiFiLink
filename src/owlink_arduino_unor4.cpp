@@ -1,18 +1,20 @@
 /**
  * @file owlink_arduino_unor4.cpp
- * @brief OpenWiFiLink port for the Arduino UNO R4 WiFi (WiFiS3; see
- *        owlink_arduino.h).
+ * @brief OpenWiFiLink port for the Arduino UNO R4 WiFi (WiFiS3; see owlink_arduino.h).
  *
  * Every WiFiS3 call is a serial exchange with the board's ESP32-S3 module, which runs
  * Arduino's bridge firmware. Its status is a value cached by the firmware's own event
  * callback: 3 on association (not on getting an address), 0 after any disconnect whatever
- * the reason, so a failed join can't be classified (it ends as JOIN_TIMEOUT).
+ * the reason, so a failed join can't be classified (it ends as JOIN_TIMEOUT). The health
+ * probe is the one synchronous probe of all ports: docs/ports.md#uno-r4-wifi.
  *
  * SPDX-License-Identifier: MIT
  */
 
 #if defined(ARDUINO_UNOWIFIR4)
 
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <Arduino.h>
 #include <WiFiS3.h>
@@ -45,6 +47,82 @@ static bool unor4_reconnect_off(void)
   return modem.write(std::string(PROMPT(_RECONNECT)), res, "%s%d\r\n", CMD_WRITE(_RECONNECT), 0);
 }
 
+/* The health probe: +PING as WiFi.ping() sends it, through the modem transport (bridge firmware
+ * 0.5.0 on, asked first and cached; it holds loop() about 1 s). docs/ports.md#uno-r4-wifi */
+#ifndef _PING
+#define _PING "+PING"
+#endif
+static owlink_unor4_fw_t s_fw = OWLINK_UNOR4_FW_UNKNOWN;
+static owlink_probe_read_t s_ping_result = OWLINK_PROBE_RUNNING;
+
+/* The firmware's +PING support; a failed exchange or an unreadable answer stays unknown. */
+static owlink_unor4_fw_t unor4_firmware(void)
+{
+  std::string res;
+
+  if (s_fw == OWLINK_UNOR4_FW_UNKNOWN)
+  {
+    modem.begin();
+    if (modem.write(std::string(PROMPT(_FWVERSION)), res, CMD_READ(_FWVERSION)))
+    {
+      s_fw = owlink_unor4_fw_has_ping(res.c_str());
+    }
+  }
+
+  return s_fw;
+}
+
+/* One +PING to @p target, or (0.0.0.0) to the gateway, answered before it returns; false
+ * (skipped) without +PING or a gateway. The firmware times it (@p timeout_ms unused). */
+static bool unor4_probe_start(void *ctx, const uint8_t target[4], uint32_t timeout_ms)
+{
+  std::string res;
+  char host[16];
+  uint8_t to[4];
+  int32_t answer = -4; /* WL_PING_ERROR */
+  bool sent = false;
+
+  (void)ctx;
+  (void)timeout_ms;
+  if (unor4_firmware() == OWLINK_UNOR4_FW_PING)
+  {
+    (void)memcpy(to, target, sizeof(to));
+    if ((to[0] == 0U) && (to[1] == 0U) && (to[2] == 0U) && (to[3] == 0U))
+    {
+      IPAddress gw = WiFi.gatewayIP();
+
+      to[0] = gw[0];
+      to[1] = gw[1];
+      to[2] = gw[2];
+      to[3] = gw[3];
+    }
+    if ((to[0] != 0U) || (to[1] != 0U) || (to[2] != 0U) || (to[3] != 0U))
+    {
+      (void)snprintf(host, sizeof(host), "%u.%u.%u.%u", (unsigned int)to[0],
+                     (unsigned int)to[1], (unsigned int)to[2], (unsigned int)to[3]);
+      /* The firmware's handler takes the target from the second of four arguments. */
+      modem.begin();
+      modem.timeout(2000U + MODEM_TIMEOUT);
+      if (modem.write(std::string(PROMPT(_PING)), res, "%s,%s,%d,%d\r\n", CMD_WRITE(_PING),
+                      host, 128, 1))
+      {
+        answer = (int32_t)atoi(res.c_str());
+      }
+      modem.timeout(MODEM_TIMEOUT);
+      s_ping_result = owlink_unor4_ping_ok(answer) ? OWLINK_PROBE_OK : OWLINK_PROBE_FAILED;
+      sent = true;
+    }
+  }
+
+  return sent;
+}
+
+static owlink_probe_read_t unor4_probe_read(void *ctx)
+{
+  (void)ctx;
+  return s_ping_result;
+}
+
 /* With WiFi.setTimeout(0) begin() returns at once, and always WL_CONNECT_FAILED
  * (WiFi.cpp:62-69), so its return value says nothing: whether the module answers the
  * reconnect setting decides whether the join could start. */
@@ -65,6 +143,7 @@ static bool unor4_join(void *ctx, const char *ssid, const char *password)
 static void unor4_leave(void *ctx)
 {
   (void)ctx;
+  s_ping_result = OWLINK_PROBE_RUNNING;
   (void)WiFi.disconnect();
 }
 
@@ -142,6 +221,8 @@ owlink_result_t owlink_arduino_port(owlink_port_t *port)
     port->now_ms = unor4_now_ms;
     port->rand32 = unor4_rand32;
     port->info = unor4_info;
+    port->probe_start = unor4_probe_start;
+    port->probe_read = unor4_probe_read;
     result = OWLINK_OK;
   }
 

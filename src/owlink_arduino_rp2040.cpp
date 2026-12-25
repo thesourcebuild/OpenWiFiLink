@@ -12,6 +12,7 @@
 #include <WiFi.h>
 #include <pico/critical_section.h>
 #include <pico/cyw43_arch.h>
+#include "owlink_lwip_ping.h"
 #include "owlink_map.h"
 #include "owlink_arduino.h"
 
@@ -224,6 +225,9 @@ static void rp2040_leave(void *ctx)
   (void)ctx;
   owlink_cyw43_leave(&s_join, rp2040_link_code() == (int32_t)CYW43_LINK_JOIN);
   rp2040_scan_abandon();
+#if OWLINK_LWIP_PING_ON
+  owlink_lwip_ping_abandon();
+#endif
   (void)WiFi.disconnect();
 }
 
@@ -289,6 +293,55 @@ static void rp2040_info(void *ctx, owlink_info_t *out)
   }
 }
 
+#if OWLINK_LWIP_PING_ON
+/* The probe module's hooks: s_crit, as for the scan. No lwIP lock (the core wraps every raw_*
+ * and pbuf_* call: holding one would deadlock), and no notify. */
+static void rp2040_ping_lock(void *arg)
+{
+  (void)arg;
+  critical_section_enter_blocking(&s_crit);
+}
+
+static void rp2040_ping_unlock(void *arg)
+{
+  (void)arg;
+  critical_section_exit(&s_crit);
+}
+
+/* An echo to @p target, or (0.0.0.0) to the station's gateway; false without one. The core
+ * times the probe (@p timeout_ms unused). */
+static bool rp2040_probe_start(void *ctx, const uint8_t target[4], uint32_t timeout_ms)
+{
+  uint8_t to[4];
+  bool sent = false;
+
+  (void)ctx;
+  (void)timeout_ms;
+  (void)memcpy(to, target, sizeof(to));
+  if ((to[0] == 0U) && (to[1] == 0U) && (to[2] == 0U) && (to[3] == 0U))
+  {
+    IPAddress gw = WiFi.gatewayIP();
+
+    to[0] = gw[0];
+    to[1] = gw[1];
+    to[2] = gw[2];
+    to[3] = gw[3];
+  }
+  if ((to[0] != 0U) || (to[1] != 0U) || (to[2] != 0U) || (to[3] != 0U))
+  {
+    sent = owlink_lwip_ping_start(to);
+  }
+
+  return sent;
+}
+
+static owlink_probe_read_t rp2040_probe_read(void *ctx)
+{
+  (void)ctx;
+  return owlink_lwip_ping_read();
+}
+#endif
+
 owlink_result_t owlink_arduino_port(owlink_port_t *port)
 {
   owlink_result_t result = OWLINK_ERR_NULL;
@@ -300,6 +353,9 @@ owlink_result_t owlink_arduino_port(owlink_port_t *port)
       critical_section_init(&s_crit); /* once: this function may run again */
       s_crit_ready = true;
     }
+#if OWLINK_LWIP_PING_ON
+    owlink_lwip_ping_setup(rp2040_ping_lock, rp2040_ping_unlock, NULL, NULL);
+#endif
     owlink_cyw43_disarm(&s_join);
     /* No retries inside the core's join code: the manager is the only owner. */
     WiFi.setTimeout(0);
@@ -316,6 +372,10 @@ owlink_result_t owlink_arduino_port(owlink_port_t *port)
     port->scan_start = rp2040_scan_start;
     port->scan_poll = rp2040_scan_poll;
     port->scan_entry = rp2040_scan_entry;
+#if OWLINK_LWIP_PING_ON
+    port->probe_start = rp2040_probe_start;
+    port->probe_read = rp2040_probe_read;
+#endif
     /* arduino-pico's CYW43 shim (CYW43shim.cpp, 6.5.0 and its master branch) calls strlen()
      * on the NULL password of an open network, which is undefined: join secured ones only. */
     port->no_open_networks = true;

@@ -118,6 +118,14 @@ typedef enum
   OWLINK_SCAN_FAILED
 } owlink_scan_poll_t;
 
+/** A port's health probe, as probe_read() reports the latest one. */
+typedef enum
+{
+  OWLINK_PROBE_RUNNING = 0, /**< no answer yet (also an abandoned probe) */
+  OWLINK_PROBE_OK,          /**< the echo came back */
+  OWLINK_PROBE_FAILED       /**< it couldn't be sent, or the port gave up on it */
+} owlink_probe_read_t;
+
 /** How the next network is chosen (owlink_config_t.select). docs/api.md#owlink_config_t */
 typedef enum
 {
@@ -177,6 +185,11 @@ typedef struct
   owlink_scan_poll_t (*scan_poll)(void *ctx);
   /** Result @p index of the port's buffer into *out; false past the last. Any task. */
   bool (*scan_entry)(void *ctx, uint16_t index, owlink_scan_entry_t *out);
+  /** Optional (both or none): send one ICMP echo to @p target (0.0.0.0: the gateway); false
+   *  when no probe could be sent. @p timeout_ms for SDKs that need one. docs/ports.md#probes */
+  bool (*probe_start)(void *ctx, const uint8_t target[4], uint32_t timeout_ms);
+  /** The latest probe's state. Any task. */
+  owlink_probe_read_t (*probe_read)(void *ctx);
 } owlink_port_t;
 
 /** Configuration; owlink_config_defaults() gives the defaults. docs/api.md#owlink_config_t */
@@ -195,6 +208,10 @@ typedef struct
   uint8_t select;           /**< an owlink_select_t: how the next network is chosen (ORDER) */
   bool prefer_last;         /**< the network that last connected first in each round (false) */
   uint32_t scan_timeout_ms; /**< SCANNING's longest wait (10000; not 0 with a scan policy) */
+  uint32_t health_period_ms;  /**< a health probe this often in CONNECTED (0: off, the default) */
+  uint32_t health_timeout_ms; /**< a probe's longest wait (5000; below the period) */
+  uint8_t health_failures;    /**< failed probes in a row before a NO_TRAFFIC rejoin (2) */
+  uint8_t health_target[4];   /**< the address probed (0.0.0.0: the gateway, the default) */
 } owlink_config_t;
 
 /** Counters since owlink_init(). */
@@ -211,6 +228,9 @@ typedef struct
   uint32_t failures_by_reason[OWLINK_REASON_COUNT];
   bool has_connected;
   uint64_t last_connect_ms; /**< the manager's clock at the latest entry to CONNECTED */
+  uint32_t probes;          /**< health probes sent (abandoned ones included) */
+  uint32_t probe_failures;  /**< health probes that failed or timed out */
+  uint32_t probes_skipped;  /**< health probes that couldn't be sent (no gateway, no buffer) */
 } owlink_counters_t;
 
 /** A consistent copy of the manager's status. Durations are 64-bit: the manager's clock runs
@@ -238,6 +258,7 @@ typedef struct
   /** In CONNECTED: the connection's number, which a traffic report names; 0 in every other
    *  state. docs/api.md#owlink_report_no_traffic */
   uint32_t connection;
+  bool health_on; /**< health probes are on (health_period_ms not 0) */
 } owlink_status_t;
 
 /** What happened: one event per transition, each implying the state it enters; leaving
@@ -338,6 +359,14 @@ typedef struct
   bool has_last;          /* last_connected is set (forgotten on a change of networks) */
   uint8_t last_connected; /* the network that last connected */
   uint8_t join_index;     /* the network the latest join started on; JOINING's commit stores it */
+  /* The poller's own: the health probes in CONNECTED (owlink_health.c). */
+  bool probing;              /* a probe in flight */
+  uint64_t probe_ms;         /* the clock when it started */
+  uint64_t health_since_ms;  /* the next probe is due health_period_ms after this */
+  uint8_t probe_fail_count;  /* failed probes in a row */
+  uint32_t probes_unsaved;   /* the counters' deltas, stored at the poller's next good take */
+  uint32_t probe_failures_unsaved;
+  uint32_t probes_skipped_unsaved;
 } owlink_t;
 
 /** Fill @p cfg with the documented defaults. docs/api.md#owlink_config_defaults */

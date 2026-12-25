@@ -307,6 +307,39 @@ static void scan_add(const char *ssid, int16_t rssi)
   }
 }
 
+/* The fake health probe (S41 on): whether probe_start() sends one, what probe_read()
+ * answers, and what the latest start got. */
+static bool s_probe_start_ok;
+static owlink_probe_read_t s_probe_read;
+static int s_calls_probe_start;
+static int s_calls_probe_read;
+static uint8_t s_probe_target[4];
+static uint32_t s_probe_timeout;
+static uint32_t s_probe_at;                 /* the fake clock at the latest start */
+static uint32_t s_probe_start_ms;           /* how long each probe_start() takes */
+static uint32_t s_probe_failures_at_failed; /* counters.probe_failures at the latest FAILED */
+
+static bool fp_probe_start(void *ctx, const uint8_t target[4], uint32_t timeout_ms)
+{
+  (void)ctx;
+  port_call();
+  s_calls_probe_start++;
+  memcpy(s_probe_target, target, sizeof(s_probe_target));
+  s_probe_timeout = timeout_ms;
+  s_probe_at = s_clock;
+  s_clock += s_probe_start_ms;
+  log_add("probe;");
+  return s_probe_start_ok;
+}
+
+static owlink_probe_read_t fp_probe_read(void *ctx)
+{
+  (void)ctx;
+  port_call();
+  s_calls_probe_read++;
+  return s_probe_read;
+}
+
 /* The manager's lock (owlink_set_lock()): taking it twice, or giving back one not held,
  * is an error. S32 makes it fail on demand (a failed take holds nothing). */
 static bool fp_lock(void *arg, bool lock)
@@ -398,6 +431,10 @@ static void on_event(void *user, const owlink_event_t *event)
                    (event->ssid != NULL) ? event->ssid : "(null)");
     s_events[s_event_count].at = s_clock;
     s_event_count++;
+  }
+  if (event->id == OWLINK_EVENT_FAILED)
+  {
+    s_probe_failures_at_failed = s_mgr.counters.probe_failures;
   }
   (void)snprintf(line, sizeof(line), "cb:%s;", owlink_event_name(event->id));
   log_add(line);
@@ -516,6 +553,15 @@ static void reset_at(const owlink_config_t *cfg, uint32_t clock)
   s_scan_poll = OWLINK_SCAN_DONE;
   s_calls_scan_start = 0;
   s_calls_scan_poll = 0;
+  s_probe_start_ok = true;
+  s_probe_read = OWLINK_PROBE_RUNNING;
+  s_calls_probe_start = 0;
+  s_calls_probe_read = 0;
+  memset(s_probe_target, 0xFF, sizeof(s_probe_target));
+  s_probe_timeout = 0U;
+  s_probe_at = 0U;
+  s_probe_start_ms = 0U;
+  s_probe_failures_at_failed = 0U;
   ASSERT_EQ(owlink_init(&s_mgr, &port, cfg, "TestNet", "secret-pass"), OWLINK_OK);
   after_init();
 }
@@ -555,6 +601,37 @@ static void reset_scan(const owlink_config_t *cfg, const owlink_network_t *netwo
 
   reset(cfg);
   ASSERT_EQ(owlink_init_networks(&s_mgr, &port, cfg, networks, count), OWLINK_OK);
+  after_init();
+}
+
+/* The fake port with the fake probe. */
+static owlink_port_t probe_port(void)
+{
+  owlink_port_t port = fake_port();
+
+  port.probe_start = fp_probe_start;
+  port.probe_read = fp_probe_read;
+  return port;
+}
+
+/* Health on: a probe every second, a 300 ms timeout, 2 failures (the default). */
+static owlink_config_t health_cfg(void)
+{
+  owlink_config_t cfg;
+
+  ASSERT_EQ(owlink_config_defaults(&cfg), OWLINK_OK);
+  cfg.health_period_ms = 1000U;
+  cfg.health_timeout_ms = 300U;
+  return cfg;
+}
+
+/* A fresh manager on the probing port, one network (the fake state as reset() leaves it). */
+static void reset_probe(const owlink_config_t *cfg)
+{
+  owlink_port_t port = probe_port();
+
+  reset(NULL);
+  ASSERT_EQ(owlink_init(&s_mgr, &port, cfg, "TestNet", "secret-pass"), OWLINK_OK);
   after_init();
 }
 
@@ -2108,6 +2185,12 @@ static void test_S20_init_and_config(void)
   ASSERT_EQ(cfg.select, OWLINK_SELECT_ORDER);
   ASSERT_FALSE(cfg.prefer_last);
   ASSERT_EQ(cfg.scan_timeout_ms, 10000);
+  ASSERT_EQ(cfg.health_period_ms, 0);
+  ASSERT_EQ(cfg.health_timeout_ms, 5000);
+  ASSERT_EQ(cfg.health_failures, 2);
+  ASSERT_EQ(cfg.health_target[0] | cfg.health_target[1] | cfg.health_target[2] |
+                cfg.health_target[3],
+            0);
 
   ASSERT_EQ(owlink_init(&m, &port, NULL, "TestNet", NULL), OWLINK_OK);
   ASSERT_EQ(m.cfg.poll_period_ms, cfg.poll_period_ms);
@@ -2119,6 +2202,9 @@ static void test_S20_init_and_config(void)
   ASSERT_EQ(m.cfg.jitter_pct, cfg.jitter_pct);
   ASSERT_EQ(m.cfg.restart_after_failures, cfg.restart_after_failures);
   ASSERT_EQ(m.cfg.leave_timeout_ms, cfg.leave_timeout_ms);
+  ASSERT_EQ(m.cfg.health_period_ms, 0);
+  ASSERT_EQ(m.cfg.health_timeout_ms, cfg.health_timeout_ms);
+  ASSERT_EQ(m.cfg.health_failures, cfg.health_failures);
   ASSERT_EQ(init_with(&cfg), OWLINK_OK);
 
   bad = cfg;
@@ -3039,6 +3125,7 @@ static void test_S33_result_codes(void)
   owlink_port_t no_info = fake_port();
   owlink_config_t cfg;
   owlink_config_t bad;
+  owlink_config_t health;
   owlink_status_t st;
   owlink_info_t info;
   owlink_t m;
@@ -3065,8 +3152,9 @@ static void test_S33_result_codes(void)
   bad.jitter_pct = 101U;
   no_info.info = NULL;
 
-  /* owlink_init(): the manager, the port (NULL, then incomplete), the configuration, the SSID,
-   * then the password; the first that fails gives the result, and *m is left as it was. */
+  /* owlink_init(): the manager, the port (NULL, then incomplete), the configuration, health on
+   * a port without a probe, the SSID, then the password; the first that fails gives the
+   * result, and *m is left as it was. */
   fill_pattern(&m);
   ASSERT_EQ(owlink_init(NULL, NULL, &bad, "", S33_LONG_PASSWORD), OWLINK_ERR_NULL);
   ASSERT_EQ(owlink_init(&m, NULL, &bad, "", S33_LONG_PASSWORD), OWLINK_ERR_NULL);
@@ -3074,6 +3162,14 @@ static void test_S33_result_codes(void)
   ASSERT_EQ(owlink_init(&m, &no_info, &bad, "", S33_LONG_PASSWORD), OWLINK_ERR_PORT);
   ASSERT_TRUE(is_pattern(&m));
   ASSERT_EQ(owlink_init(&m, &port, &bad, "", S33_LONG_PASSWORD), OWLINK_ERR_CONFIG);
+  ASSERT_TRUE(is_pattern(&m));
+  /* Health on with no probe: after the configuration, before the SSID. */
+  health = cfg;
+  health.health_period_ms = 30000U;
+  health.health_failures = 0U;
+  ASSERT_EQ(owlink_init(&m, &port, &health, "", S33_LONG_PASSWORD), OWLINK_ERR_CONFIG);
+  health.health_failures = 2U;
+  ASSERT_EQ(owlink_init(&m, &port, &health, "", S33_LONG_PASSWORD), OWLINK_ERR_UNSUPPORTED);
   ASSERT_TRUE(is_pattern(&m));
   ASSERT_EQ(owlink_init(&m, &port, NULL, NULL, S33_LONG_PASSWORD), OWLINK_ERR_SSID);
   ASSERT_TRUE(is_pattern(&m));
@@ -3093,6 +3189,7 @@ static void test_S33_result_codes(void)
   ASSERT_EQ(owlink_init_networks(&m, NULL, &bad, NULL, 0U), OWLINK_ERR_NULL);
   ASSERT_EQ(owlink_init_networks(&m, &no_info, &bad, NULL, 0U), OWLINK_ERR_PORT);
   ASSERT_EQ(owlink_init_networks(&m, &port, &bad, NULL, 0U), OWLINK_ERR_CONFIG);
+  ASSERT_EQ(owlink_init_networks(&m, &port, &health, NULL, 0U), OWLINK_ERR_UNSUPPORTED);
   ASSERT_EQ(owlink_init_networks(&m, &port, NULL, NULL, 0U), OWLINK_ERR_NULL);
   ASSERT_EQ(owlink_init_networks(&m, &port, NULL, bad_entries, 0U), OWLINK_ERR_NETWORKS);
   ASSERT_EQ(owlink_init_networks(&m, &port, NULL, bad_entries, 256U), OWLINK_ERR_NETWORKS);
@@ -4069,6 +4166,527 @@ static void test_M11_cyw43_scan_stale(void)
   ASSERT_TRUE(owlink_cyw43_scan_may_start(true, UINT32_MAX - 100U, 9899U, 10000U));
 }
 
+/*=======================================================================================
+ * Health probes
+ *=======================================================================================*/
+
+/* Run until @p n probes have been started (bounded). */
+static void run_until_probe(int n)
+{
+  int guard = 0;
+
+  while ((s_calls_probe_start < n) && (guard < 100000))
+  {
+    advance(10U);
+    guard++;
+  }
+}
+
+/* Run to @p at on the fake clock (the last poll there). */
+static void advance_to(uint32_t at)
+{
+  ASSERT_TRUE(at > s_clock);
+  advance(at - s_clock);
+}
+
+/* An event that must be there: @p e, or (a failed assertion) a blank one. */
+static const event_t *must(const event_t *e)
+{
+  static event_t blank; /* zero-filled */
+
+  ASSERT_TRUE(e != NULL);
+  return (e != NULL) ? e : &blank;
+}
+
+/* The first event @p id, which must be there. */
+static const event_t *must_first(owlink_event_id_t id)
+{
+  return must(first_event(id));
+}
+
+/* The latest event @p id, which must be there. */
+static const event_t *latest_event(owlink_event_id_t id)
+{
+  const event_t *found = NULL;
+  int i;
+
+  for (i = 0; i < s_event_count; i++)
+  {
+    if (s_events[i].id == id)
+    {
+      found = &s_events[i];
+    }
+  }
+  return must(found);
+}
+
+/* Run until the probes have made one more NO_TRAFFIC rejoin, then until CONNECTED again. */
+static void health_cycle(void)
+{
+  uint32_t target = status().counters.failures_by_reason[OWLINK_REASON_NO_TRAFFIC] + 1U;
+  int guard = 0;
+
+  while ((status().counters.failures_by_reason[OWLINK_REASON_NO_TRAFFIC] < target) &&
+         (guard < 10000))
+  {
+    advance(50U);
+    guard++;
+  }
+  guard = 0;
+  while ((state() != OWLINK_STATE_CONNECTED) && (guard < 10000))
+  {
+    advance(50U);
+    guard++;
+  }
+}
+
+static void test_S41_health_probes(void)
+{
+  owlink_config_t cfg = health_cfg();
+  uint32_t t0;
+
+  /* Off by default: no probe, and the status says so. */
+  reset_probe(NULL);
+  connect_now();
+  advance(5000U);
+  ASSERT_EQ(s_calls_probe_start, 0);
+  ASSERT_EQ(s_calls_probe_read, 0);
+  ASSERT_FALSE(status().health_on);
+
+  /* Every probe answered: the first a period after CONNECTED, to the gateway (0.0.0.0) with
+   * the timeout; the next a period after the previous one ended; no rejoin. */
+  reset_probe(&cfg);
+  s_probe_read = OWLINK_PROBE_OK;
+  connect_now();
+  ASSERT_TRUE(status().health_on);
+  t0 = must_first(OWLINK_EVENT_CONNECTED)->at;
+  run_until_probe(1);
+  ASSERT_EQ(s_probe_at - t0, 1000U);
+  ASSERT_EQ(s_probe_target[0], 0);
+  ASSERT_EQ(s_probe_target[1], 0);
+  ASSERT_EQ(s_probe_target[2], 0);
+  ASSERT_EQ(s_probe_target[3], 0);
+  ASSERT_EQ(s_probe_timeout, 300U);
+  run_until_probe(2);
+  ASSERT_EQ(s_probe_at - t0, 2050U); /* read at 1050, the next a period later */
+  advance(10000U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(count_events(OWLINK_EVENT_FAILED), 0);
+  ASSERT_EQ(s_calls_leave, 0);
+  ASSERT_TRUE(s_calls_probe_start >= 10);
+  ASSERT_EQ(status().counters.probes, (uint32_t)s_calls_probe_start);
+  ASSERT_EQ(status().counters.probe_failures, 0U);
+  ASSERT_EQ(status().counters.probes_skipped, 0U);
+
+  /* A set target goes to the port as it is. */
+  cfg.health_target[0] = 10U;
+  cfg.health_target[3] = 7U;
+  reset_probe(&cfg);
+  connect_now();
+  run_until_probe(1);
+  ASSERT_EQ(s_probe_target[0], 10);
+  ASSERT_EQ(s_probe_target[3], 7);
+  cfg = health_cfg();
+
+  /* A probe that can't be sent: skipped, tried again a period later, never read. */
+  reset_probe(&cfg);
+  s_probe_start_ok = false;
+  connect_now();
+  t0 = must_first(OWLINK_EVENT_CONNECTED)->at;
+  advance_to(t0 + 3020U);
+  ASSERT_EQ(s_calls_probe_start, 3);
+  ASSERT_EQ(s_calls_probe_read, 0);
+  ASSERT_EQ(status().counters.probes_skipped, 3U);
+  ASSERT_EQ(status().counters.probes, 0U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+
+  /* No answer: the port is read first (RUNNING), then the timeout counts as a failure; the
+   * second in a row rejoins with NO_TRAFFIC, the counters current at the FAILED event. */
+  reset_probe(&cfg);
+  connect_now();
+  t0 = must_first(OWLINK_EVENT_CONNECTED)->at;
+  advance_to(t0 + 1250U);
+  ASSERT_EQ(s_calls_probe_start, 1);
+  ASSERT_EQ(status().counters.probe_failures, 0U);
+  advance_to(t0 + 1350U);
+  ASSERT_EQ(status().counters.probe_failures, 1U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  advance_to(t0 + 2650U); /* the second at 2300, its timeout at 2600 */
+  ASSERT_EQ(s_calls_probe_start, 2);
+  ASSERT_EQ(s_calls_leave, 1);
+  ASSERT_EQ(must_first(OWLINK_EVENT_FAILED)->reason, OWLINK_REASON_NO_TRAFFIC);
+  ASSERT_EQ(must_first(OWLINK_EVENT_FAILED)->at, t0 + 2600U);
+  ASSERT_EQ(s_probe_failures_at_failed, 2U);
+  ASSERT_EQ(status().counters.probes, 2U);
+  ASSERT_EQ(s_mgr.restartable_failures, 1);
+  ASSERT_TRUE(s_mgr.traffic_unproven);
+
+  /* A probe_start() that takes 100 ms: the timeout counts from its return. */
+  reset_probe(&cfg);
+  s_probe_start_ms = 100U;
+  connect_now();
+  run_until_probe(1);
+  t0 = s_probe_at + 100U; /* the return */
+  advance_to(t0 + 250U);
+  ASSERT_EQ(s_mgr.probe_failures_unsaved + status().counters.probe_failures, 0U);
+  advance_to(t0 + 350U);
+  ASSERT_EQ(status().counters.probe_failures, 1U);
+  ASSERT_EQ(s_calls_probe_start, 1);
+
+  /* An answer read after the timeout (the poll came late): it counts as an answer. */
+  reset_probe(&cfg);
+  connect_now();
+  run_until_probe(1);
+  s_clock += 1000U;
+  s_probe_read = OWLINK_PROBE_OK;
+  (void)owlink_poll(&s_mgr);
+  ASSERT_FALSE(s_mgr.probing);
+  ASSERT_EQ(s_mgr.probe_failures_unsaved, 0U);
+  ASSERT_EQ(status().counters.probe_failures, 0U);
+
+  /* A send error (start true, then FAILED): a failure; two in a row rejoin, and after the
+   * rejoin the count starts over. */
+  reset_probe(&cfg);
+  s_probe_read = OWLINK_PROBE_FAILED;
+  connect_now();
+  t0 = must_first(OWLINK_EVENT_CONNECTED)->at;
+  advance_to(t0 + 2100U); /* failed at 1050 and 2100 */
+  ASSERT_EQ(count_events(OWLINK_EVENT_FAILED), 1);
+  ASSERT_EQ(must_first(OWLINK_EVENT_FAILED)->reason, OWLINK_REASON_NO_TRAFFIC);
+  ASSERT_EQ(s_probe_failures_at_failed, 2U);
+  ASSERT_EQ(s_calls_leave, 1);
+  while ((state() != OWLINK_STATE_CONNECTED) && (s_clock < (t0 + 10000U)))
+  {
+    advance(10U);
+  }
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(s_mgr.probe_fail_count, 0);
+  ASSERT_FALSE(s_mgr.probing);
+  ASSERT_LOCKING();
+}
+
+static void test_S42_health_rejoins(void)
+{
+  owlink_config_t cfg = health_cfg();
+  uint32_t t0;
+  int i;
+
+  /* Five NO_TRAFFIC rejoins by the probes: a radio restart. Each reconnect starts the failed
+   * probes from 0, but not the escalation (a hung driver "connects"). */
+  reset_probe(&cfg);
+  s_probe_read = OWLINK_PROBE_FAILED;
+  connect_now();
+  for (i = 0; i < 4; i++)
+  {
+    health_cycle();
+  }
+  ASSERT_EQ(s_calls_restart, 0);
+  ASSERT_EQ(s_mgr.restartable_failures, 4);
+  ASSERT_EQ(status().counters.probe_failures, 8U);
+  health_cycle();
+  ASSERT_EQ(s_calls_restart, 1);
+
+  /* An answered probe after the 2nd reconnect proves it: 5 more are needed. */
+  reset_probe(&cfg);
+  s_probe_read = OWLINK_PROBE_FAILED;
+  connect_now();
+  health_cycle();
+  health_cycle();
+  ASSERT_TRUE(s_mgr.traffic_unproven);
+  s_probe_read = OWLINK_PROBE_OK;
+  run_until_probe(s_calls_probe_start + 1);
+  advance(60U);
+  ASSERT_EQ(s_mgr.restartable_failures, 0);
+  ASSERT_FALSE(s_mgr.traffic_unproven);
+  s_probe_read = OWLINK_PROBE_FAILED;
+  for (i = 0; i < 4; i++)
+  {
+    health_cycle();
+  }
+  ASSERT_EQ(s_calls_restart, 0);
+  health_cycle();
+  ASSERT_EQ(s_calls_restart, 1);
+
+  /* RECOVERING abandons the probe and resets the count; back in CONNECTED, the first probe a
+   * period later, and one failure doesn't rejoin. */
+  reset_probe(&cfg);
+  s_probe_read = OWLINK_PROBE_FAILED;
+  connect_now();
+  run_until_probe(1);
+  advance(60U);
+  ASSERT_EQ(s_mgr.probe_fail_count, 1);
+  s_probe_read = OWLINK_PROBE_RUNNING;
+  run_until_probe(2);
+  ASSERT_TRUE(s_mgr.probing);
+  set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 1);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_RECOVERING);
+  ASSERT_FALSE(s_mgr.probing);
+  ASSERT_EQ(s_mgr.probe_fail_count, 0);
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  t0 = latest_event(OWLINK_EVENT_CONNECTED)->at;
+  s_probe_read = OWLINK_PROBE_FAILED;
+  run_until_probe(3);
+  ASSERT_EQ(s_probe_at - t0, 1000U);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(s_mgr.probe_fail_count, 1);
+  ASSERT_EQ(status().counters.probes, 3U);
+  ASSERT_EQ(status().counters.probe_failures, 2U);
+
+  /* The application's OK and a failed probe in one poll: the OK first, so the failure counts
+   * 1 and there's no rejoin. */
+  reset_probe(&cfg);
+  s_probe_read = OWLINK_PROBE_FAILED;
+  connect_now();
+  run_until_probe(1);
+  advance(60U);
+  ASSERT_EQ(s_mgr.probe_fail_count, 1);
+  s_probe_read = OWLINK_PROBE_RUNNING;
+  run_until_probe(2);
+  s_probe_read = OWLINK_PROBE_FAILED;
+  ASSERT_EQ(owlink_report_traffic_ok(&s_mgr, status().connection), OWLINK_OK);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(s_mgr.probe_fail_count, 1);
+  ASSERT_EQ(status().counters.probe_failures, 2U);
+
+  /* The application's NO_TRAFFIC and an answered probe in one poll: the report rejoins. */
+  s_probe_read = OWLINK_PROBE_RUNNING;
+  run_until_probe(3);
+  s_probe_read = OWLINK_PROBE_OK;
+  ASSERT_EQ(owlink_report_no_traffic(&s_mgr, status().connection), OWLINK_OK);
+  advance(60U);
+  ASSERT_EQ(latest_event(OWLINK_EVENT_FAILED)->reason, OWLINK_REASON_NO_TRAFFIC);
+  ASSERT_EQ(s_mgr.probe_fail_count, 0);
+
+  /* The link reads DOWN in the poll that reaches the limit: the driver's row wins
+   * (LINK_LOST), and the failure is still counted. */
+  reset_probe(&cfg);
+  s_probe_read = OWLINK_PROBE_FAILED;
+  connect_now();
+  run_until_probe(1);
+  advance(60U);
+  s_probe_read = OWLINK_PROBE_RUNNING;
+  run_until_probe(2);
+  s_probe_read = OWLINK_PROBE_FAILED;
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(must_first(OWLINK_EVENT_FAILED)->reason, OWLINK_REASON_LINK_LOST);
+  ASSERT_EQ(status().counters.failures_by_reason[OWLINK_REASON_NO_TRAFFIC], 0U);
+  ASSERT_EQ(s_probe_failures_at_failed, 2U);
+  ASSERT_FALSE(s_mgr.traffic_unproven);
+  ASSERT_LOCKING();
+}
+
+/* start(), then polls as they fall due until CONNECTED (any poll period); the wait the
+ * poll that connected returned. */
+static uint32_t connect_by_polls(void)
+{
+  uint32_t wait = 0U;
+  int guard = 0;
+
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  while ((state() != OWLINK_STATE_JOINING) && (guard < 1000))
+  {
+    wait = owlink_poll(&s_mgr);
+    s_clock += (wait == 0U) ? 1U : wait;
+    guard++;
+  }
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  while ((state() != OWLINK_STATE_CONNECTED) && (guard < 2000))
+  {
+    s_clock += (wait == 0U) ? 1U : wait;
+    wait = owlink_poll(&s_mgr);
+    guard++;
+  }
+  return wait;
+}
+
+static void test_S43_health_config_and_wait(void)
+{
+  owlink_config_t cfg;
+  owlink_port_t port;
+  owlink_t m;
+  uint32_t wait;
+
+  /* Checked only with health on: a timeout of 0 or not below the period, or no failures, is
+   * OWLINK_ERR_CONFIG. Zero-filled health fields are valid (off), with or without a probe. */
+  port = probe_port();
+  cfg = health_cfg();
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+  cfg.health_timeout_ms = 0U;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg = health_cfg();
+  cfg.health_timeout_ms = cfg.health_period_ms;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg.health_timeout_ms = cfg.health_period_ms - 1U;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+  cfg = health_cfg();
+  cfg.health_failures = 0U;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  ASSERT_EQ(owlink_config_defaults(&cfg), OWLINK_OK);
+  cfg.health_timeout_ms = 0U;
+  cfg.health_failures = 0U;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+  port = fake_port();
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+
+  /* Health on with a port that has no probe: OWLINK_ERR_UNSUPPORTED, from both inits. */
+  cfg = health_cfg();
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_UNSUPPORTED);
+  ASSERT_EQ(owlink_init_networks(&m, &port, &cfg, s_three, 3U), OWLINK_ERR_UNSUPPORTED);
+
+  /* The probe functions both or none: OWLINK_ERR_PORT, health on or off. */
+  port = probe_port();
+  port.probe_start = NULL;
+  ASSERT_EQ(owlink_init(&m, &port, NULL, "NetA", "pass-a"), OWLINK_ERR_PORT);
+  port = probe_port();
+  port.probe_read = NULL;
+  ASSERT_EQ(owlink_init(&m, &port, NULL, "NetA", "pass-a"), OWLINK_ERR_PORT);
+
+  /* The next wait includes the next probe and the probe's deadline: a poll period of 1000 ms,
+   * a probe every 1500, a timeout of 300. */
+  cfg = health_cfg();
+  cfg.poll_period_ms = 1000U;
+  cfg.health_period_ms = 1500U;
+  reset_probe(&cfg);
+  wait = connect_by_polls();
+  ASSERT_EQ(wait, 1000U); /* the poll period comes first */
+  s_clock += wait;
+  wait = owlink_poll(&s_mgr);
+  ASSERT_EQ(wait, 500U); /* then the probe */
+  s_clock += wait;
+  wait = owlink_poll(&s_mgr);
+  ASSERT_EQ(s_calls_probe_start, 1);
+  ASSERT_EQ(wait, 300U); /* then its deadline */
+  s_clock += wait;
+  wait = owlink_poll(&s_mgr);
+  ASSERT_EQ(s_mgr.probe_failures_unsaved, 1U);
+  ASSERT_EQ(wait, 1000U);
+  s_clock += wait;
+  wait = owlink_poll(&s_mgr);
+  ASSERT_EQ(wait, 500U);
+  ASSERT_EQ(status().counters.probe_failures, 1U);
+
+  /* The counters' deltas wait for the poller's next good take: a failed take keeps them. */
+  cfg = health_cfg();
+  reset_probe(&cfg);
+  s_probe_start_ok = false;
+  connect_now();
+  advance_to(must_first(OWLINK_EVENT_CONNECTED)->at + 1000U);
+  ASSERT_EQ(s_mgr.probes_skipped_unsaved, 1U);
+  ASSERT_EQ(s_mgr.counters.probes_skipped, 0U);
+  s_lock_fail_all = true;
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(s_mgr.probes_skipped_unsaved, 1U);
+  ASSERT_EQ(s_mgr.counters.probes_skipped, 0U);
+  s_lock_fail_all = false;
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(s_mgr.probes_skipped_unsaved, 0U);
+  ASSERT_EQ(status().counters.probes_skipped, 1U);
+  ASSERT_LOCKING();
+}
+
+static void test_M12_icmp_echo(void)
+{
+  /* The same vectors as test_owlink.py: id 0x1234, sequence 1; then 0xFFFF, 0xFFFF. */
+  static const uint8_t want1[OWLINK_ICMP_ECHO_SIZE] = {
+      0x08U, 0x00U, 0x75U, 0x2EU, 0x12U, 0x34U, 0x00U, 0x01U,
+      0x4FU, 0x57U, 0x4CU, 0x70U, 0x72U, 0x6FU, 0x62U, 0x65U};
+  static const uint8_t want2[OWLINK_ICMP_ECHO_SIZE] = {
+      0x08U, 0x00U, 0x87U, 0x63U, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
+      0x4FU, 0x57U, 0x4CU, 0x70U, 0x72U, 0x6FU, 0x62U, 0x65U};
+  uint8_t echo[OWLINK_ICMP_ECHO_SIZE];
+  uint8_t packet[OWLINK_ICMP_COPY_MAX];
+  size_t len;
+
+  owlink_icmp_echo_build(echo, 0x1234U, 1U);
+  ASSERT_TRUE(memcmp(echo, want1, sizeof(echo)) == 0);
+  owlink_icmp_echo_build(echo, 0xFFFFU, 0xFFFFU);
+  ASSERT_TRUE(memcmp(echo, want2, sizeof(echo)) == 0);
+
+  /* The reply: an IPv4 header (IHL 5), protocol 1, then the echo as type 0. */
+  memset(packet, 0, sizeof(packet));
+  packet[0] = 0x45U;
+  packet[9] = 1U;
+  owlink_icmp_echo_build(&packet[20], 0x1234U, 7U);
+  packet[20] = 0U;
+  len = 20U + OWLINK_ICMP_ECHO_SIZE;
+  ASSERT_TRUE(owlink_icmp_echo_match(packet, len, 0x1234U, 7U));
+  ASSERT_TRUE(owlink_icmp_echo_match(packet, 28U, 0x1234U, 7U)); /* the payload cut off */
+  ASSERT_FALSE(owlink_icmp_echo_match(packet, 27U, 0x1234U, 7U));
+  ASSERT_FALSE(owlink_icmp_echo_match(packet, len, 0x1234U, 6U)); /* a late reply */
+  ASSERT_FALSE(owlink_icmp_echo_match(packet, len, 0x1235U, 7U)); /* someone else's */
+  packet[20] = 8U; /* a request (someone pinging the board) */
+  ASSERT_FALSE(owlink_icmp_echo_match(packet, len, 0x1234U, 7U));
+  packet[20] = 0U;
+  packet[9] = 17U; /* UDP */
+  ASSERT_FALSE(owlink_icmp_echo_match(packet, len, 0x1234U, 7U));
+  packet[9] = 1U;
+  packet[0] = 0x65U; /* not IPv4 */
+  ASSERT_FALSE(owlink_icmp_echo_match(packet, len, 0x1234U, 7U));
+  packet[0] = 0x44U; /* IHL below 5 */
+  ASSERT_FALSE(owlink_icmp_echo_match(packet, len, 0x1234U, 7U));
+  ASSERT_FALSE(owlink_icmp_echo_match(packet, 19U, 0x1234U, 7U));
+
+  /* A header with options (IHL 6): the echo starts at byte 24. */
+  memset(packet, 0, sizeof(packet));
+  packet[0] = 0x46U;
+  packet[9] = 1U;
+  owlink_icmp_echo_build(&packet[24], 0xBEEFU, 0x0102U);
+  packet[24] = 0U;
+  ASSERT_TRUE(owlink_icmp_echo_match(packet, 24U + OWLINK_ICMP_ECHO_SIZE, 0xBEEFU, 0x0102U));
+  ASSERT_FALSE(owlink_icmp_echo_match(packet, 31U, 0xBEEFU, 0x0102U));
+}
+
+static void test_M13_uno_r4_probe(void)
+{
+  /* +PING came with bridge firmware 0.5.0; anything not a version is unknown. */
+  ASSERT_EQ(owlink_unor4_fw_has_ping("0.4.1"), OWLINK_UNOR4_FW_NO_PING);
+  ASSERT_EQ(owlink_unor4_fw_has_ping("0.4.99"), OWLINK_UNOR4_FW_NO_PING);
+  ASSERT_EQ(owlink_unor4_fw_has_ping("0.5.0"), OWLINK_UNOR4_FW_PING);
+  ASSERT_EQ(owlink_unor4_fw_has_ping("0.10.2"), OWLINK_UNOR4_FW_PING);
+  ASSERT_EQ(owlink_unor4_fw_has_ping("1.0.0"), OWLINK_UNOR4_FW_PING);
+  ASSERT_EQ(owlink_unor4_fw_has_ping("0.5"), OWLINK_UNOR4_FW_PING);
+  ASSERT_EQ(owlink_unor4_fw_has_ping("0.5.0\r\n"), OWLINK_UNOR4_FW_PING);
+  ASSERT_EQ(owlink_unor4_fw_has_ping(""), OWLINK_UNOR4_FW_UNKNOWN);
+  ASSERT_EQ(owlink_unor4_fw_has_ping("garbage"), OWLINK_UNOR4_FW_UNKNOWN);
+  ASSERT_EQ(owlink_unor4_fw_has_ping("1."), OWLINK_UNOR4_FW_UNKNOWN);
+  ASSERT_EQ(owlink_unor4_fw_has_ping("0.5.x"), OWLINK_UNOR4_FW_UNKNOWN);
+  ASSERT_EQ(owlink_unor4_fw_has_ping("123456.0.0"), OWLINK_UNOR4_FW_UNKNOWN);
+  ASSERT_EQ(owlink_unor4_fw_has_ping(NULL), OWLINK_UNOR4_FW_UNKNOWN);
+
+  /* A reply is 0 or more (the round trip); WL_PING_* (-1 to -4) are not. */
+  ASSERT_TRUE(owlink_unor4_ping_ok(0));
+  ASSERT_TRUE(owlink_unor4_ping_ok(25));
+  ASSERT_FALSE(owlink_unor4_ping_ok(-1));
+  ASSERT_FALSE(owlink_unor4_ping_ok(-2));
+  ASSERT_FALSE(owlink_unor4_ping_ok(-3));
+  ASSERT_FALSE(owlink_unor4_ping_ok(-4));
+}
+
+static void test_C06_status_health(void)
+{
+  owlink_config_t cfg = health_cfg();
+
+  /* The Health line only with health on: probes sent, failed and skipped. */
+  reset_probe(&cfg);
+  s_probe_read = OWLINK_PROBE_OK;
+  connect_now();
+  advance_to(must_first(OWLINK_EVENT_CONNECTED)->at + 1100U);
+  ASSERT_EQ(status_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_OUT("Health      : 1 probes, 0 failed, 0 skipped\n");
+  reset_probe(NULL);
+  connect_now();
+  ASSERT_EQ(status_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_NOT_OUT("Health");
+  ASSERT_LOCKING();
+}
+
 int main(void)
 {
   printf("OpenWiFiLink host tests\n");
@@ -4112,6 +4730,9 @@ int main(void)
   RUN(test_S38_no_scan);
   RUN(test_S39_scan_config_and_view);
   RUN(test_S40_scan_commits_retried);
+  RUN(test_S41_health_probes);
+  RUN(test_S42_health_rejoins);
+  RUN(test_S43_health_config_and_wait);
   RUN(test_M01_esp_reasons);
   RUN(test_M02_esp_record);
   RUN(test_M03_arduino_esp32_one_time_retry);
@@ -4123,11 +4744,14 @@ int main(void)
   RUN(test_M09_esp_leave_pending);
   RUN(test_M10_scan_buffer);
   RUN(test_M11_cyw43_scan_stale);
+  RUN(test_M12_icmp_echo);
+  RUN(test_M13_uno_r4_probe);
   RUN(test_C01_status_connected);
   RUN(test_C02_status_backoff);
   RUN(test_C03_status_failure_without_hint);
   RUN(test_C04_status_null_arguments);
   RUN(test_C05_status_several_networks);
+  RUN(test_C06_status_health);
   printf("%d tests, %d asserts, %d failures\n", s_tests_run, s_asserts, s_tests_fail);
   return (s_tests_fail == 0) ? 0 : 1;
 }

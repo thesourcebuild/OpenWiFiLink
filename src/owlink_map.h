@@ -2,7 +2,8 @@
  * @file owlink_map.h
  * @brief The ports' rules as pure functions, with no platform headers, so the host tests
  *        run the code the ports use: the platform code mappings, the ESP32 link record,
- *        the cyw43 join tracker, the UNO R4 status read and the scan buffer.
+ *        the cyw43 join tracker, the UNO R4 status read, the scan buffer, the ICMP echo and
+ *        the UNO R4 firmware check.
  *
  * The numbers are the platforms' own; each port checks at compile time that its SDK's
  * names still have them. The rules in full: docs/ports.md#port-rules.
@@ -136,6 +137,32 @@ void owlink_scan_keep(owlink_scan_entry_t *entries, uint16_t cap, uint16_t *coun
  *  last scan started: an abandoned one still active blocks it for @p stale_ms. */
 bool owlink_cyw43_scan_may_start(bool active, uint32_t started_ms, uint32_t now_ms,
                                  uint32_t stale_ms);
+
+/** An ICMP echo request's size: 8 bytes of header, 8 of payload. */
+#define OWLINK_ICMP_ECHO_SIZE 16U
+/** The bytes a port copies of a received packet to match it: a 60-byte IPv4 header at most,
+ *  then the echo. */
+#define OWLINK_ICMP_COPY_MAX 96U
+
+/** Build an echo request with @p id and @p seq, its checksum filled in. */
+void owlink_icmp_echo_build(uint8_t out[OWLINK_ICMP_ECHO_SIZE], uint16_t id, uint16_t seq);
+/** Whether @p packet (@p len bytes from the IPv4 header on) is the echo reply to @p id and
+ *  @p seq. The type, id and sequence are checked, not the checksum. */
+bool owlink_icmp_echo_match(const uint8_t *packet, size_t len, uint16_t id, uint16_t seq);
+
+/** The UNO R4 bridge firmware, as its +FWVERSION answer tells it. */
+typedef enum
+{
+  OWLINK_UNOR4_FW_UNKNOWN = 0, /**< empty or not a version (a module not answering) */
+  OWLINK_UNOR4_FW_NO_PING,     /**< below 0.5.0: no +PING */
+  OWLINK_UNOR4_FW_PING         /**< 0.5.0 or later */
+} owlink_unor4_fw_t;
+
+/** Whether the bridge firmware @p version ("0.5.0") has +PING. */
+owlink_unor4_fw_t owlink_unor4_fw_has_ping(const char *version);
+/** A +PING answer as a probe result: 0 or more (the round trip) is a reply; WL_PING_TIMEOUT,
+ *  _DEST_UNREACHABLE and _ERROR (-1 to -4) are not. */
+bool owlink_unor4_ping_ok(int32_t result);
 
 #ifdef __cplusplus
 }

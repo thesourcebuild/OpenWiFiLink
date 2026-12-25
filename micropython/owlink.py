@@ -5,9 +5,9 @@ WiFi connection manager for MicroPython: the twin of the C library in this repos
 One state machine owns the station's connection: it joins, backs off with jitter after a
 failure, waits for the driver's own recovery, and restarts the radio after repeated failures
 that a restart can help with. It never resets the board. The states, the transition table,
-the reasons, the backoff, the escalation, the networks, the traffic check, the counters and
-the status lines are the C library's; SCENARIOS.md lists the behaviour both implement, and
-the tests name its rows.
+the reasons, the backoff, the escalation, the networks, the traffic check, the health probes,
+the counters and the status lines are the C library's; SCENARIOS.md lists the behaviour both
+implement, and the tests name its rows.
 
     wlan = network.WLAN(network.STA_IF)
     wlan.active(True)                        # the boot bring-up, before link_for()
@@ -29,6 +29,13 @@ HostLink for a port without WiFi (unix: the host's network, always up).
 import os
 import sys
 import time
+
+try:
+    import select as _select  # not "select": the manager's keyword of that name
+    import socket as _socket
+except ImportError:
+    _select = None
+    _socket = None
 
 # States
 IDLE, STARTING, JOINING, CONNECTED, RECOVERING, BACKOFF, SCANNING = range(7)
@@ -65,6 +72,12 @@ SELECT_ORDER, SELECT_STRONGEST, SELECT_SEEN = range(3)
 
 # A link's scan_poll(): running, done (its results count) or failed
 SCAN_RUNNING, SCAN_DONE, SCAN_FAILED = range(3)
+
+# A link's probe_read(): no answer yet (also an abandoned probe), answered, or failed
+PROBE_RUNNING, PROBE_OK, PROBE_FAILED = range(3)
+
+# A poll's health result (the C OWLINK_HEALTH_*): nothing new, an answer, the failure limit
+_HEALTH_NONE, _HEALTH_OK, _HEALTH_LIMIT = range(3)
 
 # A round's scan: none yet, done (its results count) or of no use (list order)
 _ROUND_SCAN_NONE, _ROUND_SCAN_DONE, _ROUND_SCAN_UNUSED = range(3)
@@ -148,6 +161,19 @@ _ESP32_ERRORS = (OSError, RuntimeError)
 # or None past the last. None of the board links has it: wlan.scan() blocks
 _LINK_METHODS = ("join", "leave", "read", "radio_restart", "info")
 _SCAN_METHODS = ("scan_start", "scan_poll", "scan_entry")
+
+# The optional health probe (both or none): probe_start(target, timeout_ms) -> bool (False:
+# skipped), probe_read() -> PROBE_*. The board links have it where socket.SOCK_RAW exists
+_PROBE_METHODS = ("probe_start", "probe_read")
+
+# The probe's echo, as the C owlink_map.c builds it: id "OW", payload "OWLprobe". A received
+# packet is read up to 96 bytes (a 60-byte IPv4 header at most, then the echo), at most 4 per
+# probe_read(); ENOMEM at the send (no buffer) is a skipped probe
+_ICMP_ID = 0x4F57
+_ICMP_PAYLOAD = b"OWLprobe"
+_ICMP_COPY_MAX = 96
+_PROBE_DRAIN_MAX = 4
+_ENOMEM = 12
 
 # ESP-IDF disconnect reasons, as MicroPython's ESP32 status() passes them on
 _ESP_ASSOC_LEAVE = 8
@@ -251,6 +277,176 @@ def _ip_info(wlan, connected):
     return info
 
 
+def icmp_echo_build(ident, seq):
+    """An ICMP echo request with its checksum, as the C owlink_icmp_echo_build()."""
+    packet = bytearray(16)
+    packet[0] = 8
+    packet[4] = ident >> 8
+    packet[5] = ident & 0xFF
+    packet[6] = seq >> 8
+    packet[7] = seq & 0xFF
+    packet[8:16] = _ICMP_PAYLOAD
+    total = 0
+    for i in range(0, 16, 2):
+        total += (packet[i] << 8) | packet[i + 1]
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    total = ~total & 0xFFFF
+    packet[2] = total >> 8
+    packet[3] = total & 0xFF
+    return packet
+
+
+def icmp_echo_match(packet, ident, seq):
+    """Whether packet (from the IPv4 header on) is the echo reply to ident and seq: the type,
+    id and sequence, not the checksum (the C owlink_icmp_echo_match())."""
+    n = len(packet)
+    if n < 20 or packet[0] >> 4 != 4 or packet[9] != 1:
+        return False
+    ihl = (packet[0] & 0x0F) * 4
+    if ihl < 20 or n < ihl + 8:
+        return False
+    return (packet[ihl] == 0 and packet[ihl + 4] == ident >> 8 and
+            packet[ihl + 5] == ident & 0xFF and packet[ihl + 6] == seq >> 8 and
+            packet[ihl + 7] == seq & 0xFF)
+
+
+class _IcmpProbe:
+    """A board link's health probe: one ICMP echo at a time over a non-blocking raw socket,
+    read with ipoll(0), POLLIN only (rp2 reports POLLHUP on every raw socket). The socket is
+    closed at the reply, at the probe's deadline (also checked by the link's read()), on
+    LINK_OFF and on leave(). No exception leaves it: each close is wrapped.
+
+    On rp2 the open socket takes every incoming ICMP packet, so the board answers no ping
+    for that time (at most the timeout per period), and a foreign packet that comes first
+    takes the socket's only slot: the reply is then lost (a failed probe). ESP32 copies."""
+
+    def __init__(self, wlan, socket_mod, select_mod, now_ms, ticks_diff):
+        self._wlan = wlan
+        self._socket = socket_mod
+        self._poller = select_mod.poll()
+        self._pollin = select_mod.POLLIN
+        self._now = now_ms
+        self._ticks_diff = ticks_diff
+        self._sock = None
+        self._seq = 0
+        self._result = PROBE_RUNNING
+        self._start = 0
+        self._timeout_ms = 0
+
+    def start(self, target, timeout_ms):
+        """Send an echo to target ((0, 0, 0, 0): the gateway). False when none could be
+        sent (skipped); a send error is True, then PROBE_FAILED."""
+        self.abandon()
+        try:
+            if target == (0, 0, 0, 0):
+                host = self._wlan.ifconfig()[2]
+            else:
+                host = "%d.%d.%d.%d" % target
+            if not host or host == "0.0.0.0":
+                return False
+            self._seq = (self._seq + 1) & 0xFFFF
+            packet = icmp_echo_build(_ICMP_ID, self._seq)
+            sock = self._socket.socket(self._socket.AF_INET, self._socket.SOCK_RAW, 1)
+        except (MemoryError, OSError):
+            return False
+        self._sock = sock
+        try:
+            sock.setblocking(False)
+            self._poller.register(sock, self._pollin)
+        except (MemoryError, OSError):
+            self.close()
+            return False
+        try:
+            sock.sendto(packet, (host, 0))
+        except MemoryError:
+            self.close()
+            return False
+        except OSError as e:
+            self.close()
+            if e.args and e.args[0] == _ENOMEM:
+                return False  # no buffer: skipped
+            self._result = PROBE_FAILED
+            return True
+        self._timeout_ms = timeout_ms
+        self._start = self._now()
+        return True
+
+    def read(self):
+        """PROBE_RUNNING (also once abandoned), PROBE_OK or PROBE_FAILED: the queued packets
+        read (foreign ones skipped), then the deadline. Any exception: FAILED."""
+        if self._sock is not None:
+            try:
+                self._drain()
+            except Exception:
+                self._result = PROBE_FAILED
+                self.close()
+            self.check_deadline()
+        return self._result
+
+    def _drain(self):
+        n = 0
+        while n < _PROBE_DRAIN_MAX and self._sock is not None:
+            readable = False
+            for entry in self._poller.ipoll(0):
+                if entry[1] & self._pollin:
+                    readable = True
+            if not readable:
+                return
+            data = self._sock.recv(_ICMP_COPY_MAX)
+            n += 1
+            if icmp_echo_match(data, _ICMP_ID, self._seq):
+                self._result = PROBE_OK
+                self.close()
+
+    def check_deadline(self):
+        """A probe past its timeout: FAILED, the socket closed."""
+        if (self._sock is not None and
+                self._ticks_diff(self._now(), self._start) >= self._timeout_ms):
+            self._result = PROBE_FAILED
+            self.close()
+
+    def abandon(self):
+        """The probe no longer counts: RUNNING, the socket closed."""
+        self._result = PROBE_RUNNING
+        self.close()
+
+    def close(self):
+        sock = self._sock
+        if sock is not None:
+            self._sock = None
+            try:
+                self._poller.unregister(sock)
+            except (OSError, KeyError, ValueError):
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def _make_probe(wlan, socket_mod, select_mod, now_ms, ticks_diff):
+    """A board link's probe, or None without socket.SOCK_RAW, select.poll() or ticks."""
+    socket_mod = socket_mod or _socket
+    select_mod = select_mod or _select
+    now_ms = now_ms or getattr(time, "ticks_ms", None)
+    ticks_diff = ticks_diff or getattr(time, "ticks_diff", None)
+    if (socket_mod is None or not hasattr(socket_mod, "SOCK_RAW") or select_mod is None or
+            not hasattr(select_mod, "poll") or now_ms is None or ticks_diff is None):
+        return None
+    return _IcmpProbe(wlan, socket_mod, select_mod, now_ms, ticks_diff)
+
+
+def _probe_after_read(probe, reading):
+    """A board link's read() ends its probe on time: closed at the deadline, and abandoned
+    when the interface is off (no leave() follows that)."""
+    if probe is not None:
+        if reading[0] == LINK_OFF:
+            probe.abandon()
+        else:
+            probe.check_deadline()
+
+
 class Cyw43Link:
     """rp2 (Pico W, Pico 2 W): status() is cyw43_tcpip_link_status(), which checks the
     address itself. The chip's own rejoin after a drop shows as 1 or 2 (RECOVERING).
@@ -265,13 +461,20 @@ class Cyw43Link:
     lwIP keeps the address across a link-down and asks DHCP for it again at each link-up.
     So 3 counts as UP only if DHCP is off or has bound the address, after every join and
     rejoin; ipconfig() shows the DHCP state (MicroPython 1.24 or later; before it, 3 counts
-    at once). Until then it reads NO_IP."""
+    at once). Until then it reads NO_IP.
 
-    def __init__(self, wlan):
+    The health probe (_IcmpProbe) is offered where socket.SOCK_RAW exists; else probe_start
+    and probe_read are None. The modules and the clock can be injected, for the tests."""
+
+    def __init__(self, wlan, socket_mod=None, select_mod=None, now_ms=None, ticks_diff=None):
         self._wlan = wlan
         self._armed = False          # a join of ours, until UP
         self._await_new_link = False  # previous association still visible at our join
         self._leave_pending = False  # leave() of an association: its disassociation to come
+        self._probe = _make_probe(wlan, socket_mod, select_mod, now_ms, ticks_diff)
+        if self._probe is None:
+            self.probe_start = None
+            self.probe_read = None
 
     def join(self, ssid, password):
         self._leave_pending = False  # the join supersedes a leave still pending
@@ -287,9 +490,17 @@ class Cyw43Link:
 
     def leave(self):
         self._armed = False
+        if self._probe is not None:
+            self._probe.abandon()
         # Leaving an association (the link up: 2 or 3): its disassociation event will come
         self._leave_pending = self._leave_pending or self._wlan.status() in _CYW43_ASSOCIATED
         self._wlan.disconnect()
+
+    def probe_start(self, target, timeout_ms):
+        return self._probe.start(target, timeout_ms)
+
+    def probe_read(self):
+        return self._probe.read()
 
     def _dhcp_off_or_bound(self):
         """True unless ipconfig() shows DHCP running without a bound address (and True when
@@ -307,6 +518,11 @@ class Cyw43Link:
         return not self._await_new_link and self._dhcp_off_or_bound()
 
     def read(self):
+        reading = self._read()
+        _probe_after_read(self._probe, reading)
+        return reading
+
+    def _read(self):
         if not self._wlan.active():
             return LINK_OFF, NONE, 0
         code = self._wlan.status()
@@ -357,9 +573,11 @@ class Esp32Link:
     1.21 show STAT_CONNECTING): a code that showed before connect() and still shows after it
     is the previous attempt's. It reads as no news, never as this attempt's result, until the
     status changes; a join with no answer then ends in JOIN_TIMEOUT, which escalates. The same
-    failure again can't be told from it, and ends so too."""
+    failure again can't be told from it, and ends so too.
 
-    def __init__(self, wlan):
+    The health probe as Cyw43Link's."""
+
+    def __init__(self, wlan, socket_mod=None, select_mod=None, now_ms=None, ticks_diff=None):
         self._wlan = wlan
         self._stale = None  # the previous attempt's code, still showing after connect()
         # After leave(): STAT_GOT_IP is still the previous association's until the status
@@ -367,6 +585,10 @@ class Esp32Link:
         self._await_down = False
         self._leaving = False  # leave() done, no join since: GOT_IP is LINK_LEAVING
         wlan.config(reconnects=0)
+        self._probe = _make_probe(wlan, socket_mod, select_mod, now_ms, ticks_diff)
+        if self._probe is None:
+            self.probe_start = None
+            self.probe_read = None
 
     def join(self, ssid, password):
         self._leaving = False  # the join supersedes a leave still pending
@@ -385,6 +607,8 @@ class Esp32Link:
     def leave(self):
         self._await_down = True
         self._leaving = True
+        if self._probe is not None:
+            self._probe.abandon()
         # A driver that refuses (not started, or an internal error) is left as it is: the
         # manager backs off, and the next join() or radio restart starts from scratch
         try:
@@ -400,7 +624,18 @@ class Esp32Link:
         except _ESP32_ERRORS:
             return False
 
+    def probe_start(self, target, timeout_ms):
+        return self._probe.start(target, timeout_ms)
+
+    def probe_read(self):
+        return self._probe.read()
+
     def read(self):
+        reading = self._read()
+        _probe_after_read(self._probe, reading)
+        return reading
+
+    def _read(self):
         wlan = self._wlan
         if not wlan.active():
             return LINK_OFF, NONE, 0
@@ -489,14 +724,19 @@ class OWLink:
 
     The period, timeouts and backoff_max_ms are at most 2^28 ms (3.1 days). The timers and
     the time in state count the ms in the current state, the failure age the long clock;
-    poll() keeps both up to date, so a state can last any time."""
+    poll() keeps both up to date, so a state can last any time.
+
+    health_period_ms (0: off) pings health_target ((0, 0, 0, 0): the gateway) through the
+    link's probe while connected; health_failures failed in a row rejoin with NO_TRAFFIC.
+    A link without a probe raises ValueError then."""
 
     def __init__(self, link, ssid=None, password=None, poll_period_ms=50, start_timeout_ms=5000,
                  join_timeout_ms=20000, recovery_timeout_ms=20000, backoff_base_ms=1000,
                  backoff_max_ms=30000, jitter_pct=50, restart_after_failures=5,
                  now_ms=None, ticks_diff=None, rand32=None, networks=None,
                  leave_timeout_ms=300, select=SELECT_ORDER, prefer_last=False,
-                 scan_timeout_ms=10000):
+                 scan_timeout_ms=10000, health_period_ms=0, health_timeout_ms=5000,
+                 health_failures=2, health_target=(0, 0, 0, 0)):
         if networks is None:
             _check_credentials(ssid, password)
             networks = ((ssid, password),)
@@ -526,6 +766,25 @@ class OWLink:
             raise ValueError("invalid backoff, jitter or restart setting")
         if not 0 <= leave_timeout_ms <= _MAX_TIMER_MS:
             raise ValueError("leave_timeout_ms from 0 (no wait) to 2^28 ms")
+        probe_methods = sum(1 for name in _PROBE_METHODS
+                            if getattr(link, name, None) is not None)
+        if probe_methods not in (0, len(_PROBE_METHODS)):
+            raise ValueError("the link has part of probe_start() / probe_read()")
+        try:
+            health_target = tuple(health_target)
+        except TypeError:
+            health_target = ()
+        if len(health_target) != 4 or not all(type(b) is int and 0 <= b <= 255
+                                              for b in health_target):
+            raise ValueError("health_target is 4 ints from 0 to 255")
+        if not 0 <= health_period_ms <= _MAX_TIMER_MS:
+            raise ValueError("health_period_ms from 0 (off) to 2^28 ms")
+        if health_period_ms and (not 0 < health_timeout_ms < health_period_ms or
+                                 not 1 <= health_failures <= 255):
+            raise ValueError("with health on: health_timeout_ms from 1 to below the period, "
+                             "health_failures from 1 to 255")
+        if health_period_ms and not probe_methods:
+            raise ValueError("health_period_ms with a link that can't probe")
         self.link = link
         self._networks = networks       # (ssid, password) pairs, validated and frozen
         self._network_index = 0         # the network in use or tried next
@@ -544,6 +803,16 @@ class OWLink:
         self.prefer_last = prefer_last
         self.scan_timeout_ms = scan_timeout_ms
         self._can_scan = scan_methods != 0
+        self.health_period_ms = health_period_ms
+        self.health_timeout_ms = health_timeout_ms
+        self.health_failures = health_failures
+        self.health_target = health_target
+        # The health probes in CONNECTED (the C owlink_health.c), timed on the ticks of the
+        # probe's start and of the latest end, each within a period: small ints
+        self._probing = False   # a probe in flight
+        self._probe_tick = 0    # its start
+        self._health_tick = 0   # the next probe is due health_period_ms after this
+        self._probe_fails = 0   # failed probes in a row
         # The choice of network with a policy or prefer_last (the C owlink_select.c): rounds
         # that try each network at most once
         self._tried = bytearray((_NETWORKS_MAX + 7) // 8)  # the networks tried in this round
@@ -575,7 +844,7 @@ class OWLink:
         self.counters = {
             "join_attempts": 0, "join_successes": 0, "failures": 0, "disconnects": 0,
             "radio_restarts": 0, "failures_by_reason": [0] * len(REASON_NAMES),
-            "last_connect_ms": None,
+            "last_connect_ms": None, "probes": 0, "probe_failures": 0, "probes_skipped": 0,
         }
         self._connection = 0          # the latest entry to CONNECTED's number (0: none yet)
         self._traffic_report = None   # the application's latest traffic report
@@ -714,6 +983,7 @@ class OWLink:
                              else self._networks[self._failure_network][0]),
             "network_change_pending": self._pending_networks is not None,
             "connection": self._connection if self._state == CONNECTED else 0,
+            "health_on": self.health_period_ms != 0,
         }
 
     def info(self):
@@ -747,6 +1017,7 @@ class OWLink:
         counters = self.counters
         if from_state == CONNECTED:
             counters["disconnects"] += 1
+            self._health_leave()
         if event_id == EVENT_JOINING:
             # The network the join started on (the same one in list order), tried in this
             # round; a plain retry is used up
@@ -762,6 +1033,7 @@ class OWLink:
             if not self._traffic_unproven:
                 self._restartable = 0
             self._connection = 1 if self._connection >= _CONNECTION_MAX else self._connection + 1
+            self._health_enter(tick)  # the first probe a period from now
             self._new_round()  # a new round, this network tried in it
             self._mark(self._network_index)
             self._last_connected = self._network_index
@@ -1007,7 +1279,7 @@ class OWLink:
         elif self._state == JOINING:
             self._step_joining(tick)
         elif self._state == CONNECTED:
-            self._step_connected()
+            self._step_connected(tick)
         elif self._state == RECOVERING:
             self._step_recovering(tick)
         elif self._state == BACKOFF:
@@ -1053,15 +1325,26 @@ class OWLink:
         elif link == LINK_OFF:
             self._fail(DRIVER_ERROR, reading[2])
 
-    def _step_connected(self):
-        reading = self._leaving_is_down(self.link.read())
-        link = reading[0]
-        # Traffic reported OK, right after the read (a report made during it counts) and
-        # before the driver's rows: it proves this connection whatever the reading. After a
-        # NO_TRAFFIC failure the escalation starts over.
-        if self._take_traffic_report(_TRAFFIC_OK) and self._traffic_unproven:
+    def _traffic_proven(self):
+        """Traffic proven on this connection (the application's OK, or a probe's): after a
+        NO_TRAFFIC failure the escalation starts over, and the failed probes count from 0."""
+        if self._traffic_unproven:
             self._traffic_unproven = False
             self._restartable = 0
+        self._probe_fails = 0
+
+    def _step_connected(self, tick):
+        reading = self._leaving_is_down(self.link.read())
+        link = reading[0]
+        # Right after the read, before the driver's rows, in this order: the application's
+        # OK (a report made during the read counts), then the probe's result. An OK from
+        # either proves this connection whatever the reading. NO_TRAFFIC from either counts
+        # only when the link reads UP.
+        if self._take_traffic_report(_TRAFFIC_OK):
+            self._traffic_proven()
+        health = self._health_read(tick)
+        if health == _HEALTH_OK:
+            self._traffic_proven()
         if link == LINK_JOINING:
             self._transition(EVENT_LINK_INTERRUPTED, LINK_LOST)  # the driver rejoins by itself
         elif link == LINK_NO_IP:
@@ -1074,10 +1357,60 @@ class OWLink:
             self._fail(self._failed_reason(reading, False), reading[2])
         elif link == LINK_OFF:
             self._fail(DRIVER_ERROR, reading[2])
-        elif self._take_traffic_report(_TRAFFIC_NO_TRAFFIC):
-            # UP, but the application's check saw no traffic: rejoin
+        elif self._take_traffic_report(_TRAFFIC_NO_TRAFFIC) or health == _HEALTH_LIMIT:
+            # UP, but the application's check or the probes saw no traffic: rejoin
             self.link.leave()
             self._fail(NO_TRAFFIC, 0)
+        else:
+            self._health_start(tick)  # UP, staying: the next probe when it is due
+
+    # ---- The health probes (the C owlink_health.c) ----
+
+    def _health_enter(self, tick):
+        self._probing = False
+        self._health_tick = tick
+        self._probe_fails = 0
+
+    def _health_leave(self):
+        self._probing = False
+        self._probe_fails = 0
+
+    def _health_read(self, tick):
+        """The probe in flight, read before its timeout applies (a probe that finished keeps
+        its result): _HEALTH_OK, _HEALTH_LIMIT at health_failures in a row, or _HEALTH_NONE."""
+        if not self._probing:
+            return _HEALTH_NONE
+        probe = self.link.probe_read()
+        if probe == PROBE_OK:
+            self._probing = False
+            self._health_tick = tick
+            self._probe_fails = 0
+            return _HEALTH_OK
+        waited = self._ticks_diff(tick, self._probe_tick)
+        if probe == PROBE_FAILED or not 0 <= waited < self.health_timeout_ms:
+            self._probing = False
+            self._health_tick = tick
+            self.counters["probe_failures"] += 1
+            if self._probe_fails < 255:
+                self._probe_fails += 1
+            if self._probe_fails >= self.health_failures:
+                return _HEALTH_LIMIT
+        return _HEALTH_NONE
+
+    def _health_start(self, tick):
+        """A probe when due; one that can't be sent is skipped, tried again a period later.
+        Its start is stamped after probe_start() returns."""
+        if not self.health_period_ms or self._probing:
+            return
+        if 0 <= self._ticks_diff(tick, self._health_tick) < self.health_period_ms:
+            return
+        if self.link.probe_start(self.health_target, self.health_timeout_ms):
+            self._probing = True
+            self._probe_tick = self._now()
+            self.counters["probes"] += 1
+        else:
+            self._health_tick = tick
+            self.counters["probes_skipped"] += 1
 
     def _step_recovering(self, tick):
         reading = self._leaving_is_down(self.link.read())
@@ -1145,6 +1478,13 @@ class OWLink:
             timeout = self._backoff_ms
             if join_deferred:
                 timeout += self.leave_timeout_ms
+        elif state == CONNECTED and self.health_period_ms:
+            # The probe's deadline, or the next probe
+            if self._probing:
+                left = self.health_timeout_ms - self._ticks_diff(tick, self._probe_tick)
+            else:
+                left = self.health_period_ms - self._ticks_diff(tick, self._health_tick)
+            return max(0, min(self.poll_period_ms, left))
         else:
             return self.poll_period_ms
         return max(0, min(self.poll_period_ms, timeout - self._elapsed(tick)))
@@ -1236,6 +1576,9 @@ def status_lines(wifi):
         counters["join_attempts"], counters["join_successes"], counters["failures"]))
     lines.append("Disconnects : %d" % counters["disconnects"])
     lines.append("Restarts    : %d radio restarts" % counters["radio_restarts"])
+    if st["health_on"]:
+        lines.append("Health      : %d probes, %d failed, %d skipped" % (
+            counters["probes"], counters["probe_failures"], counters["probes_skipped"]))
     if st["state"] == BACKOFF:
         retry = st["next_retry_ms"]
         lines.append("Next retry  : in %d.%d s" % (retry // 1000, (retry % 1000) // 100))

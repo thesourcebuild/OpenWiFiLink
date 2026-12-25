@@ -14,6 +14,7 @@
 #include <stddef.h>
 #include <string.h>
 #include "owlink.h"
+#include "owlink_health.h"
 #include "owlink_select.h"
 
 /* The backoff exponent stops growing here; the delay is capped at backoff_max_ms long
@@ -84,8 +85,8 @@ static owlink_result_t owlink_give(const owlink_t *m, owlink_result_t result)
   return given;
 }
 
-/* The poller's take: a failure is counted; a success stores the failures counted since
- * (counters are written under the lock). */
+/* The poller's take: a failure is counted; a success stores the failures and the health
+ * probes counted since (counters are written under the lock). */
 static bool owlink_poller_lock(owlink_t *m)
 {
   bool held = owlink_lock(m);
@@ -94,6 +95,12 @@ static bool owlink_poller_lock(owlink_t *m)
   {
     m->counters.lock_failures += m->lock_failures_unsaved;
     m->lock_failures_unsaved = 0U;
+    m->counters.probes += m->probes_unsaved;
+    m->probes_unsaved = 0U;
+    m->counters.probe_failures += m->probe_failures_unsaved;
+    m->probe_failures_unsaved = 0U;
+    m->counters.probes_skipped += m->probes_skipped_unsaved;
+    m->probes_skipped_unsaved = 0U;
   }
   else
   {
@@ -321,6 +328,7 @@ static void owlink_account_locked(owlink_t *m, owlink_state_t from,
   if (from == OWLINK_STATE_CONNECTED)
   {
     m->counters.disconnects++;
+    owlink_health_leave(m);
   }
 
   switch (id)
@@ -344,7 +352,8 @@ static void owlink_account_locked(owlink_t *m, owlink_state_t from,
       m->restartable_failures = 0U;
     }
     m->connection = (m->connection == UINT32_MAX) ? 1U : (m->connection + 1U);
-    /* A new round, this network tried in it. */
+    /* A new round, this network tried in it; the first health probe a period from now. */
+    owlink_health_enter(m, now);
     owlink_select_new_round(m);
     owlink_select_mark(m, m->network_index);
     m->has_last = true;
@@ -728,23 +737,38 @@ static uint8_t owlink_take_traffic_report(owlink_t *m)
   return kind;
 }
 
-static void owlink_step_connected(owlink_t *m)
+/* Traffic proven on this connection (the application's OK, or a health probe's): after a
+ * NO_TRAFFIC failure the escalation starts over, and the failed probes count from 0. */
+static void owlink_traffic_proven(owlink_t *m)
 {
-  owlink_link_status_t link;
-  uint8_t report;
-
-  owlink_read_link(m, &link);
-  owlink_leaving_is_down(&link);
-  /* The application's report, taken once, right after the read (a report made during it
-   * counts) and before the driver's rows. OK proves this connection whatever the reading:
-   * after a NO_TRAFFIC failure the escalation starts over. NO_TRAFFIC counts only when the
-   * link reads UP; otherwise the driver's row wins and the report goes with this connection
-   * (the next one gets a new number). */
-  report = owlink_take_traffic_report(m);
-  if ((report == OWLINK_TRAFFIC_OK) && m->traffic_unproven)
+  if (m->traffic_unproven)
   {
     m->traffic_unproven = false;
     m->restartable_failures = 0U;
+  }
+  m->probe_fail_count = 0U;
+}
+
+static void owlink_step_connected(owlink_t *m, uint64_t now)
+{
+  owlink_link_status_t link;
+  uint8_t report;
+  uint8_t health;
+
+  owlink_read_link(m, &link);
+  owlink_leaving_is_down(&link);
+  /* Right after the read, in this order: the application's report (taken once), then the
+   * probe's result. An OK from either proves this connection; NO_TRAFFIC from either counts
+   * only when the link reads UP (else the driver's row wins). */
+  report = owlink_take_traffic_report(m);
+  if (report == OWLINK_TRAFFIC_OK)
+  {
+    owlink_traffic_proven(m);
+  }
+  health = owlink_health_read(m, now);
+  if (health == OWLINK_HEALTH_OK)
+  {
+    owlink_traffic_proven(m);
   }
 
   if (link.link == OWLINK_LINK_JOINING)
@@ -773,14 +797,16 @@ static void owlink_step_connected(owlink_t *m)
   {
     owlink_fail(m, OWLINK_REASON_DRIVER_ERROR, link.raw);
   }
+  else if ((report == OWLINK_TRAFFIC_NO_TRAFFIC) || (health == OWLINK_HEALTH_LIMIT))
+  {
+    /* UP, but the application's check or the health probes saw no traffic: rejoin. */
+    owlink_leave(m);
+    owlink_fail(m, OWLINK_REASON_NO_TRAFFIC, 0);
+  }
   else
   {
-    /* UP, but the application's check may have seen no traffic: rejoin. */
-    if (report == OWLINK_TRAFFIC_NO_TRAFFIC)
-    {
-      owlink_leave(m);
-      owlink_fail(m, OWLINK_REASON_NO_TRAFFIC, 0);
-    }
+    /* UP, staying: the next health probe when it is due. */
+    owlink_health_start(m, now);
   }
 }
 
@@ -921,7 +947,7 @@ static bool owlink_step(owlink_t *m, uint64_t now, bool run, bool change, bool *
       owlink_step_joining(m, now);
       break;
     case OWLINK_STATE_CONNECTED:
-      owlink_step_connected(m);
+      owlink_step_connected(m, now);
       break;
     case OWLINK_STATE_RECOVERING:
       owlink_step_recovering(m, now);
@@ -947,13 +973,15 @@ static bool owlink_step(owlink_t *m, uint64_t now, bool run, bool change, bool *
 }
 
 /* Use the state's deadline unless this step deferred a join: then the leave deadline
- * applies instead. A newly entered BACKOFF may already be due. */
+ * applies instead. A newly entered BACKOFF may already be due. In CONNECTED, the health
+ * probe's (its timeout, or the next start). */
 static uint32_t owlink_next_wait(const owlink_t *m, uint64_t now, bool join_deferred)
 {
   uint32_t wait = m->cfg.poll_period_ms;
   uint64_t timeout = 0U;
   bool timed = true;
   uint64_t elapsed;
+  uint64_t due;
 
   switch (m->state)
   {
@@ -981,7 +1009,22 @@ static uint32_t owlink_next_wait(const owlink_t *m, uint64_t now, bool join_defe
     break;
   }
 
-  if (timed)
+  if ((m->state == OWLINK_STATE_CONNECTED) && owlink_health_due(m, &due))
+  {
+    if (now >= due)
+    {
+      wait = 0U;
+    }
+    else if ((due - now) < wait)
+    {
+      wait = (uint32_t)(due - now);
+    }
+    else
+    {
+      /* The poll period comes first. */
+    }
+  }
+  else if (timed)
   {
     elapsed = owlink_in_state(m, now);
     if (elapsed >= timeout)
@@ -1063,10 +1106,11 @@ static owlink_result_t owlink_check_port(const owlink_port_t *port)
                     (port->scan_entry != NULL);
     bool scan_all = (port->scan_start != NULL) && (port->scan_poll != NULL) &&
                     (port->scan_entry != NULL);
+    bool probe_half = (port->probe_start == NULL) != (port->probe_read == NULL);
 
     if ((port->join == NULL) || (port->leave == NULL) || (port->link_status == NULL) ||
         (port->radio_restart == NULL) || (port->now_ms == NULL) || (port->rand32 == NULL) ||
-        (port->info == NULL) || (scan_any && !scan_all))
+        (port->info == NULL) || (scan_any && !scan_all) || probe_half)
     {
       result = OWLINK_ERR_PORT;
     }
@@ -1076,18 +1120,23 @@ static owlink_result_t owlink_check_port(const owlink_port_t *port)
 }
 
 /* No zero period, timeout or backoff base, a base at most the maximum, a jitter of at most
- * 100 %, a known policy, and a scan timeout with a policy that scans (else OWLINK_ERR_CONFIG). */
+ * 100 %, a known policy, a scan timeout with a policy that scans, and with health on a probe
+ * timeout below the period and at least one failure (else OWLINK_ERR_CONFIG). */
 static owlink_result_t owlink_check_config(const owlink_config_t *cfg)
 {
   owlink_result_t result = OWLINK_ERR_CONFIG;
   bool scans = (cfg->select == (uint8_t)OWLINK_SELECT_STRONGEST) ||
                (cfg->select == (uint8_t)OWLINK_SELECT_SEEN);
+  bool health_ok = (cfg->health_period_ms == 0U) ||
+                   ((cfg->health_timeout_ms != 0U) &&
+                    (cfg->health_timeout_ms < cfg->health_period_ms) &&
+                    (cfg->health_failures != 0U));
 
   if ((cfg->poll_period_ms != 0U) && (cfg->start_timeout_ms != 0U) &&
       (cfg->join_timeout_ms != 0U) && (cfg->recovery_timeout_ms != 0U) &&
       (cfg->backoff_base_ms != 0U) && (cfg->backoff_base_ms <= cfg->backoff_max_ms) &&
       (cfg->jitter_pct <= 100U) && (cfg->select < (uint8_t)OWLINK_SELECT_COUNT) &&
-      (!scans || (cfg->scan_timeout_ms != 0U)))
+      (!scans || (cfg->scan_timeout_ms != 0U)) && health_ok)
   {
     result = OWLINK_OK;
   }
@@ -1172,6 +1221,10 @@ owlink_result_t owlink_config_defaults(owlink_config_t *cfg)
     cfg->select = (uint8_t)OWLINK_SELECT_ORDER;
     cfg->prefer_last = false;
     cfg->scan_timeout_ms = 10000U;
+    cfg->health_period_ms = 0U;
+    cfg->health_timeout_ms = 5000U;
+    cfg->health_failures = 2U;
+    (void)memset(cfg->health_target, 0, sizeof(cfg->health_target));
     result = OWLINK_OK;
   }
 
@@ -1179,9 +1232,9 @@ owlink_result_t owlink_config_defaults(owlink_config_t *cfg)
 }
 
 /* The common part of owlink_init() and owlink_init_networks(). It checks, in order: the
- * manager, the port, the configuration (@p cfg NULL: the defaults), then owlink_init()'s
- * network @p single, or (@p single NULL) the list @p networks of @p count. *m is written only
- * when every check passed. */
+ * manager, the port, the configuration (@p cfg NULL: the defaults), health probes on a port
+ * without them (OWLINK_ERR_UNSUPPORTED), then owlink_init()'s network @p single, or (@p single
+ * NULL) the list @p networks of @p count. *m is written only when every check passed. */
 static owlink_result_t owlink_init_manager(owlink_t *m, const owlink_port_t *port,
                                            const owlink_config_t *cfg,
                                            const owlink_network_t *single,
@@ -1199,6 +1252,10 @@ static owlink_result_t owlink_init_manager(owlink_t *m, const owlink_port_t *por
   {
     config = *cfg;
     result = owlink_check_config(&config);
+  }
+  if ((result == OWLINK_OK) && (config.health_period_ms != 0U) && (port->probe_start == NULL))
+  {
+    result = OWLINK_ERR_UNSUPPORTED; /* health probes on a port that can't send one */
   }
   if (result == OWLINK_OK)
   {
@@ -1515,6 +1572,7 @@ owlink_result_t owlink_get_status(const owlink_t *m, owlink_status_t *out)
       }
       out->network_change_pending = m->change_pending;
       out->connection = (m->state == OWLINK_STATE_CONNECTED) ? m->connection : 0U;
+      out->health_on = (m->cfg.health_period_ms != 0U);
       tick_ms = m->tick_ms;
       clock_ms = m->clock_ms;
       state_ms = m->state_ms;

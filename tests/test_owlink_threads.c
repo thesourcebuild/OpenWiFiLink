@@ -275,6 +275,7 @@ static int s_flips;        /* T02: link changes made by flipper */
 
 static owlink_link_t s_link; /* the fake port's link reading */
 static uint32_t s_rand;
+static uint32_t s_probe_reads; /* T02: probe_read() calls */
 
 static owlink_event_id_t s_event_id[MAX_EVENTS];
 static uint64_t s_event_ms[MAX_EVENTS];
@@ -490,6 +491,29 @@ static bool fp_scan_entry(void *ctx, uint16_t index, owlink_scan_entry_t *out)
   return found;
 }
 
+/* The health probe (T02): always sent; every third answer fails. */
+static bool fp_probe_start(void *ctx, const uint8_t target[4], uint32_t timeout_ms)
+{
+  (void)ctx;
+  (void)target;
+  (void)timeout_ms;
+  not_under_lock();
+  return true;
+}
+
+static owlink_probe_read_t fp_probe_read(void *ctx)
+{
+  uint32_t n;
+
+  (void)ctx;
+  not_under_lock();
+  test_lock_take();
+  s_probe_reads++;
+  n = s_probe_reads;
+  test_lock_give();
+  return ((n % 3U) == 0U) ? OWLINK_PROBE_FAILED : OWLINK_PROBE_OK;
+}
+
 static void on_event(void *user, const owlink_event_t *event)
 {
   (void)user;
@@ -504,8 +528,9 @@ static void on_event(void *user, const owlink_event_t *event)
   test_lock_give();
 }
 
-/* A fresh manager on the fake port, with the adapter's lock wrapped by test_lock(). */
-static void fresh_manager(void)
+/* A fresh manager on the fake port, with the adapter's lock wrapped by test_lock(); with
+ * @p health, a probe every 200 ms (T02 only: its polls would hide T01's wake). */
+static void fresh_manager(bool health)
 {
   owlink_port_t port;
   owlink_config_t cfg;
@@ -521,9 +546,16 @@ static void fresh_manager(void)
   port.scan_start = fp_scan_start;
   port.scan_poll = fp_scan_poll;
   port.scan_entry = fp_scan_entry;
+  port.probe_start = fp_probe_start;
+  port.probe_read = fp_probe_read;
   CHECK(owlink_config_defaults(&cfg) == OWLINK_OK);
   cfg.poll_period_ms = POLL_PERIOD_MS;
   cfg.select = (uint8_t)OWLINK_SELECT_STRONGEST; /* a scan with the requester's two networks */
+  if (health)
+  {
+    cfg.health_period_ms = 200U;
+    cfg.health_timeout_ms = 100U;
+  }
 
   set_link(OWLINK_LINK_DOWN);
   test_lock_take();
@@ -579,7 +611,8 @@ static void status_reader(void)
     s_status_reads++;
     if ((result != OWLINK_OK) || (st.network_count == 0U) || (st.network >= st.network_count) ||
         (st.state >= OWLINK_STATE_COUNT) || !known_ssid(st.ssid) ||
-        (scan_result != OWLINK_OK) || !known_ssid(entry.ssid))
+        (scan_result != OWLINK_OK) || !known_ssid(entry.ssid) || !st.health_on ||
+        (st.counters.probe_failures > st.counters.probes))
     {
       s_status_bad++;
     }
@@ -733,7 +766,7 @@ static void test_T01_wake_latency(void)
   int mark;
 
   printf("T01 the wake reaches the manager before its poll period\n");
-  fresh_manager();
+  fresh_manager(false);
   CHECK(thread_start(&poll_thread));
   CHECK(owlink_start(&s_wifi) == OWLINK_OK);
   ext_wake();
@@ -774,7 +807,7 @@ static void test_T02_stress(void)
   int flips;
 
   printf("T02 the lock under requests, reports, status reads and wakes from four threads\n");
-  fresh_manager();
+  fresh_manager(true);
   test_lock_take();
   s_lock_takes = 0;
   s_polls = 0;

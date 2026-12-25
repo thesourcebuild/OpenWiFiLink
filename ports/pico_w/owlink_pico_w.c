@@ -15,6 +15,7 @@
 #include "lwip/dhcp.h"
 #include "lwip/prot/dhcp.h"
 #endif
+#include "owlink_lwip_ping.h"
 #include "owlink_map.h"
 #include "owlink_pico_w.h"
 
@@ -139,6 +140,9 @@ static void pico_leave(void *ctx)
   associated = (netif_is_link_up(&cyw43_state.netif[CYW43_ITF_STA]) != 0U);
   owlink_cyw43_leave(&s_join, associated);
   pico_scan_abandon_locked();
+#if OWLINK_LWIP_PING_ON
+  owlink_lwip_ping_abandon();
+#endif
   cyw43_arch_lwip_end();
   (void)cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
 }
@@ -339,6 +343,68 @@ static bool pico_scan_entry(void *ctx, uint16_t index, owlink_scan_entry_t *out)
   return found;
 }
 
+#if OWLINK_LWIP_PING_ON
+/* The probe module's hooks: lwIP's own lock (recursive in every arch mode, and held when the
+ * reply arrives), and the wake hook when a probe ends. */
+static void pico_ping_lock(void *arg)
+{
+  (void)arg;
+  cyw43_arch_lwip_begin();
+}
+
+static void pico_ping_unlock(void *arg)
+{
+  (void)arg;
+  cyw43_arch_lwip_end();
+}
+
+#if OWLINK_PICO_W_WAKE
+static void pico_ping_notify(void *arg)
+{
+  (void)arg;
+  if (s_wake_fn != NULL)
+  {
+    s_wake_fn(s_wake_arg);
+  }
+}
+#endif
+
+/* An echo to @p target, or (0.0.0.0) to the station's gateway; false without one. The core
+ * times the probe (@p timeout_ms unused). */
+static bool pico_probe_start(void *ctx, const uint8_t target[4], uint32_t timeout_ms)
+{
+  uint8_t to[4];
+  bool sent = false;
+
+  (void)ctx;
+  (void)timeout_ms;
+  cyw43_arch_lwip_begin();
+  (void)memcpy(to, target, sizeof(to));
+  if ((to[0] == 0U) && (to[1] == 0U) && (to[2] == 0U) && (to[3] == 0U))
+  {
+    const ip4_addr_t *gw = netif_ip4_gw(&cyw43_state.netif[CYW43_ITF_STA]);
+
+    to[0] = ip4_addr1(gw);
+    to[1] = ip4_addr2(gw);
+    to[2] = ip4_addr3(gw);
+    to[3] = ip4_addr4(gw);
+  }
+  if ((to[0] != 0U) || (to[1] != 0U) || (to[2] != 0U) || (to[3] != 0U))
+  {
+    sent = owlink_lwip_ping_start(to);
+  }
+  cyw43_arch_lwip_end();
+
+  return sent;
+}
+
+static owlink_probe_read_t pico_probe_read(void *ctx)
+{
+  (void)ctx;
+  return owlink_lwip_ping_read();
+}
+#endif
+
 owlink_result_t owlink_pico_w_set_wake(owlink_wake_fn_t fn, void *arg)
 {
   owlink_result_t result = OWLINK_ERR_UNSUPPORTED;
@@ -384,6 +450,15 @@ owlink_result_t owlink_pico_w_port(owlink_port_t *port)
     port->scan_start = pico_scan_start;
     port->scan_poll = pico_scan_poll;
     port->scan_entry = pico_scan_entry;
+#if OWLINK_LWIP_PING_ON
+#if OWLINK_PICO_W_WAKE
+    owlink_lwip_ping_setup(pico_ping_lock, pico_ping_unlock, pico_ping_notify, NULL);
+#else
+    owlink_lwip_ping_setup(pico_ping_lock, pico_ping_unlock, NULL, NULL);
+#endif
+    port->probe_start = pico_probe_start;
+    port->probe_read = pico_probe_read;
+#endif
     result = OWLINK_OK;
   }
 

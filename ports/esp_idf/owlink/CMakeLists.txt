@@ -6,11 +6,13 @@
 # component's folder as the component's, so the other ports, the tests and the examples stay
 # out of it.
 idf_component_register(SRCS "../../../src/owlink.c"
+                            "../../../src/owlink_health.c"
                             "../../../src/owlink_map.c"
                             "../../../src/owlink_select.c"
                             "../../../src/owlink_status.c"
                             "../owlink_esp_idf.c"
                        INCLUDE_DIRS "../../../src" ".."
                        REQUIRES esp_wifi esp_netif esp_event
-                       # esp_timer_get_time(): only a private requirement of esp_wifi
-                       PRIV_REQUIRES esp_timer)
+                       # esp_timer_get_time(): only a private requirement of esp_wifi;
+                       # esp_ping (the health probe) is lwIP's
+                       PRIV_REQUIRES esp_timer lwip)

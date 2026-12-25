@@ -14,6 +14,7 @@
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "ping/ping_sock.h"
 #include "owlink_map.h"
 #include "owlink_esp_idf.h"
 
@@ -77,6 +78,13 @@ static uint32_t s_scan_starts = 0U;
 static uint32_t s_scan_dones = 0U;
 /* Only the event-loop task uses it: the results gathered at SCAN_DONE, then copied. */
 static owlink_scan_entry_t s_scan_staging[OWLINK_ESP_IDF_SCAN_MAX];
+
+/* The health probe, under s_mux: one esp_ping session per probe, results only from the stored
+ * one, at most OWLINK_ESP_IDF_PING_LIVE_MAX alive (docs/ports.md#probes). */
+#define OWLINK_ESP_IDF_PING_LIVE_MAX 2U
+static esp_ping_handle_t s_ping = NULL;
+static owlink_probe_read_t s_ping_result = OWLINK_PROBE_RUNNING;
+static uint8_t s_ping_live = 0U;
 
 /* Call the wake hook: the event handlers call this after their critical section, in the
  * event-loop task. */
@@ -252,6 +260,70 @@ static void esp_on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *
   }
 }
 
+/* esp_ping's callbacks, in the session's own task, before its end: the stored session's
+ * result only. */
+static void esp_on_ping_success(esp_ping_handle_t hdl, void *args)
+{
+  (void)args;
+  portENTER_CRITICAL(&s_mux);
+  if ((s_ping != NULL) && (hdl == s_ping))
+  {
+    s_ping_result = OWLINK_PROBE_OK;
+  }
+  portEXIT_CRITICAL(&s_mux);
+}
+
+static void esp_on_ping_timeout(esp_ping_handle_t hdl, void *args)
+{
+  (void)args;
+  portENTER_CRITICAL(&s_mux);
+  if ((s_ping != NULL) && (hdl == s_ping))
+  {
+    s_ping_result = OWLINK_PROBE_FAILED;
+  }
+  portEXIT_CRITICAL(&s_mux);
+}
+
+/* The session's end: deleted here, under s_mux (esp_ping_stop() writes the same flags); its
+ * task frees it later. The stored one's end wakes the manager. */
+static void esp_on_ping_end(esp_ping_handle_t hdl, void *args)
+{
+  bool current;
+
+  (void)args;
+  portENTER_CRITICAL(&s_mux);
+  current = (s_ping != NULL) && (hdl == s_ping);
+  if (current)
+  {
+    s_ping = NULL;
+    if (s_ping_result == OWLINK_PROBE_RUNNING)
+    {
+      s_ping_result = OWLINK_PROBE_FAILED;
+    }
+  }
+  if (s_ping_live > 0U)
+  {
+    s_ping_live--;
+  }
+  (void)esp_ping_delete_session(hdl);
+  portEXIT_CRITICAL(&s_mux);
+  if (current)
+  {
+    esp_notify();
+  }
+}
+
+/* Under s_mux: the stored session (if any) is stopped and forgotten; its end still comes. */
+static void esp_ping_abandon_locked(void)
+{
+  if (s_ping != NULL)
+  {
+    (void)esp_ping_stop(s_ping);
+    s_ping = NULL;
+  }
+  s_ping_result = OWLINK_PROBE_RUNNING;
+}
+
 void owlink_esp_idf_set_wake(owlink_wake_fn_t fn, void *arg)
 {
   portENTER_CRITICAL(&s_mux);
@@ -300,9 +372,85 @@ static void esp_leave(void *ctx)
    * event (reason 8) and any late event change nothing. */
   portENTER_CRITICAL(&s_mux);
   owlink_esp_on_leave(&s_rec);
+  esp_ping_abandon_locked();
   portEXIT_CRITICAL(&s_mux);
   esp_scan_abandon();
   (void)esp_wifi_disconnect();
+}
+
+/* An echo to @p target, or (0.0.0.0) to the station's gateway, through a new esp_ping session;
+ * false (skipped) without a gateway, at the session cap, or when no session could be made. */
+static bool esp_probe_start(void *ctx, const uint8_t target[4], uint32_t timeout_ms)
+{
+  esp_ping_config_t config = ESP_PING_DEFAULT_CONFIG();
+  esp_ping_callbacks_t cbs;
+  esp_ping_handle_t hdl = NULL;
+  esp_netif_ip_info_t ip;
+  uint8_t to[4];
+  bool room;
+  bool sent = false;
+
+  (void)ctx;
+  (void)memcpy(to, target, sizeof(to));
+  if ((to[0] == 0U) && (to[1] == 0U) && (to[2] == 0U) && (to[3] == 0U) &&
+      (esp_netif_get_ip_info(s_netif, &ip) == ESP_OK))
+  {
+    to[0] = esp_ip4_addr1(&ip.gw);
+    to[1] = esp_ip4_addr2(&ip.gw);
+    to[2] = esp_ip4_addr3(&ip.gw);
+    to[3] = esp_ip4_addr4(&ip.gw);
+  }
+  portENTER_CRITICAL(&s_mux);
+  room = (s_ping_live < OWLINK_ESP_IDF_PING_LIVE_MAX);
+  portEXIT_CRITICAL(&s_mux);
+  if (room && ((to[0] != 0U) || (to[1] != 0U) || (to[2] != 0U) || (to[3] != 0U)))
+  {
+    config.count = 1U;
+    config.interval_ms = 0U;
+    config.timeout_ms = timeout_ms;
+    IP_ADDR4(&config.target_addr, to[0], to[1], to[2], to[3]);
+    (void)memset(&cbs, 0, sizeof(cbs));
+    cbs.on_ping_success = esp_on_ping_success;
+    cbs.on_ping_timeout = esp_on_ping_timeout;
+    cbs.on_ping_end = esp_on_ping_end;
+    /* Made outside s_mux (it allocates and creates a task); stored before the start, since
+     * the session's task may end it before esp_ping_start() returns. */
+    if (esp_ping_new_session(&config, &cbs, &hdl) == ESP_OK)
+    {
+      portENTER_CRITICAL(&s_mux);
+      esp_ping_abandon_locked();
+      s_ping = hdl;
+      s_ping_live++;
+      portEXIT_CRITICAL(&s_mux);
+      sent = (esp_ping_start(hdl) == ESP_OK);
+      if (!sent)
+      {
+        /* Never started, so no end callback: forgotten and deleted here. */
+        portENTER_CRITICAL(&s_mux);
+        if (s_ping == hdl)
+        {
+          s_ping = NULL;
+        }
+        s_ping_live--;
+        (void)esp_ping_delete_session(hdl);
+        portEXIT_CRITICAL(&s_mux);
+      }
+    }
+  }
+
+  return sent;
+}
+
+static owlink_probe_read_t esp_probe_read(void *ctx)
+{
+  owlink_probe_read_t result;
+
+  (void)ctx;
+  portENTER_CRITICAL(&s_mux);
+  result = s_ping_result;
+  portEXIT_CRITICAL(&s_mux);
+
+  return result;
 }
 
 /* Start a scan (all channels, the driver's defaults); its end is WIFI_EVENT_SCAN_DONE. */
@@ -538,6 +686,8 @@ owlink_result_t owlink_esp_idf_port(owlink_port_t *port)
       port->scan_start = esp_scan_start;
       port->scan_poll = esp_scan_poll;
       port->scan_entry = esp_scan_entry;
+      port->probe_start = esp_probe_start;
+      port->probe_read = esp_probe_read;
     }
   }
 

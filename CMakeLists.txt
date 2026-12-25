@@ -133,6 +133,7 @@ endif()
 # ---------------------------------------------------------------------------------------
 add_library(owlink STATIC
   src/owlink.c
+  src/owlink_health.c
   src/owlink_map.c
   src/owlink_select.c
   src/owlink_status.c)

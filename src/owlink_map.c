@@ -387,3 +387,126 @@ bool owlink_cyw43_scan_may_start(bool active, uint32_t started_ms, uint32_t now_
 {
   return !active || ((uint32_t)(now_ms - started_ms) >= stale_ms);
 }
+
+/* The echo's payload: fixed, so the C and Python tests share their vectors. */
+static const uint8_t icmp_payload[OWLINK_ICMP_ECHO_SIZE - 8U] = {
+  (uint8_t)'O', (uint8_t)'W', (uint8_t)'L', (uint8_t)'p',
+  (uint8_t)'r', (uint8_t)'o', (uint8_t)'b', (uint8_t)'e'};
+
+/* The Internet checksum of @p len bytes (RFC 1071), as it goes in the header. */
+static uint16_t icmp_checksum(const uint8_t *data, size_t len)
+{
+  uint32_t sum = 0U;
+  size_t i;
+
+  for (i = 0U; (i + 1U) < len; i += 2U)
+  {
+    sum += ((uint32_t)data[i] << 8U) | (uint32_t)data[i + 1U];
+  }
+  if ((len & 1U) != 0U)
+  {
+    sum += (uint32_t)data[len - 1U] << 8U;
+  }
+  while ((sum >> 16U) != 0U)
+  {
+    sum = (sum & 0xFFFFU) + (sum >> 16U);
+  }
+
+  return (uint16_t)(~sum & 0xFFFFU);
+}
+
+void owlink_icmp_echo_build(uint8_t out[OWLINK_ICMP_ECHO_SIZE], uint16_t id, uint16_t seq)
+{
+  uint16_t sum;
+
+  out[0] = 8U; /* echo request, code 0 */
+  out[1] = 0U;
+  out[2] = 0U;
+  out[3] = 0U;
+  out[4] = (uint8_t)(id >> 8U);
+  out[5] = (uint8_t)(id & 0xFFU);
+  out[6] = (uint8_t)(seq >> 8U);
+  out[7] = (uint8_t)(seq & 0xFFU);
+  (void)memcpy(&out[8], icmp_payload, sizeof(icmp_payload));
+  sum = icmp_checksum(out, OWLINK_ICMP_ECHO_SIZE);
+  out[2] = (uint8_t)(sum >> 8U);
+  out[3] = (uint8_t)(sum & 0xFFU);
+}
+
+bool owlink_icmp_echo_match(const uint8_t *packet, size_t len, uint16_t id, uint16_t seq)
+{
+  bool match = false;
+
+  /* IPv4, protocol 1 (ICMP), then the echo after a header of IHL words. */
+  if ((len >= 20U) && (((uint32_t)packet[0] >> 4U) == 4U) && (packet[9] == 1U))
+  {
+    size_t ihl = (size_t)((uint32_t)packet[0] & 0x0FU) * 4U;
+
+    if ((ihl >= 20U) && (len >= (ihl + 8U)))
+    {
+      const uint8_t *icmp = &packet[ihl];
+
+      match = (icmp[0] == 0U) && (icmp[4] == (uint8_t)(id >> 8U)) &&
+              (icmp[5] == (uint8_t)(id & 0xFFU)) && (icmp[6] == (uint8_t)(seq >> 8U)) &&
+              (icmp[7] == (uint8_t)(seq & 0xFFU));
+    }
+  }
+
+  return match;
+}
+
+/* A decimal number of 1 to 5 digits at text[*pos] into *value, *pos moved past it. */
+static bool fw_number(const char *text, size_t *pos, uint32_t *value)
+{
+  size_t digits = 0U;
+
+  *value = 0U;
+  while ((text[*pos] >= '0') && (text[*pos] <= '9'))
+  {
+    if (digits < 5U)
+    {
+      *value = (*value * 10U) + (uint32_t)(text[*pos] - '0');
+    }
+    digits++;
+    (*pos)++;
+  }
+
+  return (digits > 0U) && (digits <= 5U);
+}
+
+owlink_unor4_fw_t owlink_unor4_fw_has_ping(const char *version)
+{
+  owlink_unor4_fw_t fw = OWLINK_UNOR4_FW_UNKNOWN;
+  size_t pos = 0U;
+  uint32_t major = 0U;
+  uint32_t minor = 0U;
+  uint32_t patch = 0U;
+  bool ok = (version != NULL) && fw_number(version, &pos, &major) && (version[pos] == '.');
+
+  if (ok)
+  {
+    pos++;
+    ok = fw_number(version, &pos, &minor);
+  }
+  if (ok && (version[pos] == '.'))
+  {
+    pos++;
+    ok = fw_number(version, &pos, &patch);
+  }
+  while (ok && ((version[pos] == ' ') || (version[pos] == '\r') || (version[pos] == '\n')))
+  {
+    pos++;
+  }
+  if (ok && (version[pos] == '\0'))
+  {
+    /* +PING came with 0.5.0. */
+    fw = ((major > 0U) || (minor >= 5U)) ? OWLINK_UNOR4_FW_PING : OWLINK_UNOR4_FW_NO_PING;
+  }
+
+  return fw;
+}
+
+bool owlink_unor4_ping_ok(int32_t result)
+{
+  return result >= 0;
+}

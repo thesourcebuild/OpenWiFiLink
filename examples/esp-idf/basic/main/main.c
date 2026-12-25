@@ -62,13 +62,15 @@ static const owlink_network_t s_networks[2] = {{WIFI_SSID, WIFI_PASSWORD},
 /* A scan came before the coming join (the callback prints its results then). */
 static bool s_scanned = false;
 
-/* The defaults, with a scan first and the stronger network joined. */
+/* The defaults, with a scan first and the stronger network joined, and a ping to the gateway
+ * every 30 s while connected. */
 static const owlink_config_t *example_config(void)
 {
   static owlink_config_t cfg;
 
   (void)owlink_config_defaults(&cfg);
   cfg.select = (uint8_t)OWLINK_SELECT_STRONGEST;
+  cfg.health_period_ms = 30000U;
   return &cfg;
 }
 
