@@ -14,6 +14,7 @@
 #include <stddef.h>
 #include <string.h>
 #include "owlink.h"
+#include "owlink_select.h"
 
 /* The backoff exponent stops growing here; the delay is capped at backoff_max_ms long
  * before, so this only bounds the doubling loop. */
@@ -274,6 +275,9 @@ static owlink_state_t owlink_event_state(owlink_event_id_t id)
   case OWLINK_EVENT_FAILED:
     state = OWLINK_STATE_BACKOFF;
     break;
+  case OWLINK_EVENT_SCANNING:
+    state = OWLINK_STATE_SCANNING;
+    break;
   case OWLINK_EVENT_STOPPED:
   default:
     /* DISCONNECTED never enters a state: owlink_transition() raises it on its own. */
@@ -285,8 +289,9 @@ static owlink_state_t owlink_event_state(owlink_event_id_t id)
 }
 
 /* Carry out a pending change of networks (the caller holds the lock): the latest request
- * becomes the list, from its first network, and the failure's network is unknown in it. The
- * earlier list is no longer used: the event names were copied before. */
+ * becomes the list, from its first network, in a new round; the failure's network and the
+ * last connected are unknown in it. The earlier list is no longer used: the event names were
+ * copied before. */
 static void owlink_swap_networks_locked(owlink_t *m)
 {
   if (m->change_pending)
@@ -298,7 +303,10 @@ static void owlink_swap_networks_locked(owlink_t *m)
     m->networks = m->pending_networks;
     m->network_count = m->pending_count;
     m->network_index = 0U;
+    m->order_next = 0U;
     m->has_failure_network = false;
+    m->has_last = false;
+    owlink_select_new_round(m);
     m->change_pending = false;
   }
 }
@@ -318,7 +326,12 @@ static void owlink_account_locked(owlink_t *m, owlink_state_t from,
   switch (id)
   {
   case OWLINK_EVENT_JOINING:
+    /* The network the join started on (the same one in list order), tried in this round; a
+     * plain retry is used up. */
     m->counters.join_attempts++;
+    m->network_index = m->join_index;
+    owlink_select_mark(m, m->join_index);
+    m->plain_retry = false;
     break;
   case OWLINK_EVENT_CONNECTED:
     /* Connected: the backoff starts over, and so does the escalation, unless this
@@ -331,6 +344,11 @@ static void owlink_account_locked(owlink_t *m, owlink_state_t from,
       m->restartable_failures = 0U;
     }
     m->connection = (m->connection == UINT32_MAX) ? 1U : (m->connection + 1U);
+    /* A new round, this network tried in it. */
+    owlink_select_new_round(m);
+    owlink_select_mark(m, m->network_index);
+    m->has_last = true;
+    m->last_connected = m->network_index;
     m->counters.has_connected = true;
     m->counters.last_connect_ms = now;
     if (from == OWLINK_STATE_JOINING)
@@ -361,17 +379,37 @@ static void owlink_account_locked(owlink_t *m, owlink_state_t from,
     m->counters.failures_by_reason[reason]++;
     m->has_failure_network = true;
     m->failure_network = m->network_index;
-    if ((from == OWLINK_STATE_JOINING) || (reason == OWLINK_REASON_NO_TRAFFIC))
+    if (owlink_select_rounds(m))
+    {
+      /* In rounds the next join chooses (owlink_select.c): list order would go on from
+       * order_next, and a failure after a connection (not NO_TRAFFIC) retries this network. */
+      m->order_next = ((from == OWLINK_STATE_JOINING) || (reason == OWLINK_REASON_NO_TRAFFIC))
+                          ? (uint8_t)(((uint32_t)m->network_index + 1U) %
+                                      (uint32_t)m->network_count)
+                          : m->network_index;
+      m->plain_retry = ((from == OWLINK_STATE_CONNECTED) ||
+                        (from == OWLINK_STATE_RECOVERING)) &&
+                       (reason != OWLINK_REASON_NO_TRAFFIC);
+    }
+    else if ((from == OWLINK_STATE_JOINING) || (reason == OWLINK_REASON_NO_TRAFFIC))
     {
       /* A join that didn't connect, or a network that carries no traffic: the next one. A
        * failure after a connection otherwise retries the same network first. */
       m->network_index =
           (uint8_t)(((uint32_t)m->network_index + 1U) % (uint32_t)m->network_count);
     }
+    else
+    {
+      /* A failure after a connection: the same network first. */
+    }
     break;
   case OWLINK_EVENT_RADIO_RESTARTED:
     m->counters.radio_restarts++;
     m->restartable_failures = 0U;
+    owlink_select_new_round(m);
+    break;
+  case OWLINK_EVENT_INTERFACE_OFF:
+    owlink_select_new_round(m);
     break;
   case OWLINK_EVENT_STOPPED:
     /* Stopped: the next start() begins with a fresh backoff and escalation count, on the
@@ -380,10 +418,12 @@ static void owlink_account_locked(owlink_t *m, owlink_state_t from,
     m->restartable_failures = 0U;
     m->traffic_unproven = false;
     m->network_index = 0U;
+    m->order_next = 0U;
     owlink_swap_networks_locked(m);
     break;
   case OWLINK_EVENT_STARTED:
     /* A pending change of networks is carried out now: it starts on the new list. */
+    owlink_select_new_round(m);
     owlink_swap_networks_locked(m);
     break;
   case OWLINK_EVENT_NETWORK_CHANGED:
@@ -391,10 +431,11 @@ static void owlink_account_locked(owlink_t *m, owlink_state_t from,
     m->backoff_n = 0U;
     m->restartable_failures = 0U;
     m->traffic_unproven = false;
+    owlink_select_new_round(m);
     owlink_swap_networks_locked(m);
     break;
   default:
-    /* LINK_INTERRUPTED, INTERFACE_OFF: the state change only. */
+    /* LINK_INTERRUPTED, SCANNING: the state change only. */
     break;
   }
 }
@@ -450,7 +491,8 @@ static bool owlink_transition(owlink_t *m, owlink_event_id_t id,
       event.raw = raw;
       event.retry_ms = retry_ms;
       event.connection = connection;
-      event.ssid = ((id == OWLINK_EVENT_STARTED) || (id == OWLINK_EVENT_NETWORK_CHANGED))
+      event.ssid = ((id == OWLINK_EVENT_STARTED) || (id == OWLINK_EVENT_NETWORK_CHANGED) ||
+                    (id == OWLINK_EVENT_JOINING))
                        ? ssid_after
                        : ssid_before;
       cb(user, &event);
@@ -507,14 +549,19 @@ static void owlink_leave(const owlink_t *m)
   m->port.leave(m->port.ctx);
 }
 
-/* Start a join of the current network and enter JOINING; a join that could not start is a
- * driver error. When JOINING's commit fails, a join that couldn't start leaves its leave()
- * and FAILED owed to the retry (pending_then_driver_error), so no FAILED is ever committed
- * without its JOINING. */
+/* Start a join of the network chosen now (owlink_select.c; in list order the current one) and
+ * enter JOINING, whose commit stores it (join_index, kept for a retried commit); a join that
+ * could not start is a driver error. When JOINING's commit fails, a join that couldn't start
+ * leaves its leave() and FAILED owed to the retry (pending_then_driver_error), so no FAILED is
+ * ever committed without its JOINING. */
 static void owlink_begin_join(owlink_t *m)
 {
-  const owlink_network_t *network = owlink_network(m, m->network_index);
-  bool started = m->port.join(m->port.ctx, network->ssid, network->password);
+  const owlink_network_t *network;
+  bool started;
+
+  m->join_index = owlink_select_next(m);
+  network = owlink_network(m, m->join_index);
+  started = m->port.join(m->port.ctx, network->ssid, network->password);
 
   if (owlink_transition(m, OWLINK_EVENT_JOINING, OWLINK_REASON_NONE, 0, 0U))
   {
@@ -558,6 +605,27 @@ static bool owlink_retry_commit(owlink_t *m)
   return !m->commit_pending;
 }
 
+/* A join is due: a scan first when the policy wants one and the port starts it (SCANNING),
+ * else the join of the network chosen now. A scan that couldn't start leaves the round in
+ * list order. */
+static void owlink_join_or_scan(owlink_t *m)
+{
+  owlink_select_prepare(m);
+  if (!owlink_select_wants_scan(m))
+  {
+    owlink_begin_join(m);
+  }
+  else if (m->port.scan_start(m->port.ctx))
+  {
+    (void)owlink_transition(m, OWLINK_EVENT_SCANNING, OWLINK_REASON_NONE, 0, 0U);
+  }
+  else
+  {
+    m->round_scan = OWLINK_ROUND_SCAN_UNUSED;
+    owlink_begin_join(m);
+  }
+}
+
 /*---------------------------------------------------------------------------------------
  * One step per state (the transition table, first matching row wins)
  *-------------------------------------------------------------------------------------*/
@@ -594,7 +662,7 @@ static bool owlink_step_starting(owlink_t *m, uint64_t now)
   }
   else if (link.link != OWLINK_LINK_OFF)
   {
-    owlink_begin_join(m);
+    owlink_join_or_scan(m);
   }
   else if (elapsed >= m->cfg.start_timeout_ms)
   {
@@ -779,12 +847,46 @@ static bool owlink_step_backoff(owlink_t *m, uint64_t now)
       }
       else
       {
-        owlink_begin_join(m);
+        owlink_join_or_scan(m);
       }
     }
   }
 
   return join_deferred;
+}
+
+/* A scan before the choice: the interface going off is a failure (no leave(): it is off), and
+ * the round stays unscanned so the next choice scans again. A scan that ended, failed or timed
+ * out leads to the join; only one that reported DONE counts for this round's choices. */
+static void owlink_step_scanning(owlink_t *m, uint64_t now)
+{
+  owlink_link_status_t link;
+
+  owlink_read_link(m, &link);
+  if (link.link == OWLINK_LINK_OFF)
+  {
+    owlink_fail(m, OWLINK_REASON_DRIVER_ERROR, link.raw);
+  }
+  else
+  {
+    owlink_scan_poll_t scan = m->port.scan_poll(m->port.ctx);
+
+    if (scan == OWLINK_SCAN_DONE)
+    {
+      m->round_scan = OWLINK_ROUND_SCAN_DONE;
+      owlink_begin_join(m);
+    }
+    else if ((scan == OWLINK_SCAN_FAILED) ||
+             (owlink_in_state(m, now) >= m->cfg.scan_timeout_ms))
+    {
+      m->round_scan = OWLINK_ROUND_SCAN_UNUSED;
+      owlink_begin_join(m);
+    }
+    else
+    {
+      /* Still scanning. */
+    }
+  }
 }
 
 /* The requests first, in this order: stop, start, a change of networks (@p run and @p change,
@@ -827,6 +929,9 @@ static bool owlink_step(owlink_t *m, uint64_t now, bool run, bool change, bool *
     case OWLINK_STATE_BACKOFF:
       *join_deferred = owlink_step_backoff(m, now);
       break;
+    case OWLINK_STATE_SCANNING:
+      owlink_step_scanning(m, now);
+      break;
     default:
       /* IDLE without a start: only a pending change of networks to make. */
       if (change && owlink_poller_lock(m))
@@ -860,6 +965,9 @@ static uint32_t owlink_next_wait(const owlink_t *m, uint64_t now, bool join_defe
     break;
   case OWLINK_STATE_RECOVERING:
     timeout = m->cfg.recovery_timeout_ms;
+    break;
+  case OWLINK_STATE_SCANNING:
+    timeout = m->cfg.scan_timeout_ms;
     break;
   case OWLINK_STATE_BACKOFF:
     timeout = m->backoff_ms;
@@ -939,7 +1047,8 @@ static owlink_result_t owlink_check_credentials(const owlink_port_t *port, const
   return result;
 }
 
-/* A port (else OWLINK_ERR_NULL) with every function (else OWLINK_ERR_PORT). */
+/* A port (else OWLINK_ERR_NULL) with every required function, and the optional scan functions
+ * all or none (else OWLINK_ERR_PORT). */
 static owlink_result_t owlink_check_port(const owlink_port_t *port)
 {
   owlink_result_t result = OWLINK_OK;
@@ -948,30 +1057,37 @@ static owlink_result_t owlink_check_port(const owlink_port_t *port)
   {
     result = OWLINK_ERR_NULL;
   }
-  else if ((port->join == NULL) || (port->leave == NULL) || (port->link_status == NULL) ||
-           (port->radio_restart == NULL) || (port->now_ms == NULL) || (port->rand32 == NULL) ||
-           (port->info == NULL))
-  {
-    result = OWLINK_ERR_PORT;
-  }
   else
   {
-    /* A complete port. */
+    bool scan_any = (port->scan_start != NULL) || (port->scan_poll != NULL) ||
+                    (port->scan_entry != NULL);
+    bool scan_all = (port->scan_start != NULL) && (port->scan_poll != NULL) &&
+                    (port->scan_entry != NULL);
+
+    if ((port->join == NULL) || (port->leave == NULL) || (port->link_status == NULL) ||
+        (port->radio_restart == NULL) || (port->now_ms == NULL) || (port->rand32 == NULL) ||
+        (port->info == NULL) || (scan_any && !scan_all))
+    {
+      result = OWLINK_ERR_PORT;
+    }
   }
 
   return result;
 }
 
-/* No zero period, timeout or backoff base, a base at most the maximum and a jitter of at most
- * 100 % (else OWLINK_ERR_CONFIG). */
+/* No zero period, timeout or backoff base, a base at most the maximum, a jitter of at most
+ * 100 %, a known policy, and a scan timeout with a policy that scans (else OWLINK_ERR_CONFIG). */
 static owlink_result_t owlink_check_config(const owlink_config_t *cfg)
 {
   owlink_result_t result = OWLINK_ERR_CONFIG;
+  bool scans = (cfg->select == (uint8_t)OWLINK_SELECT_STRONGEST) ||
+               (cfg->select == (uint8_t)OWLINK_SELECT_SEEN);
 
   if ((cfg->poll_period_ms != 0U) && (cfg->start_timeout_ms != 0U) &&
       (cfg->join_timeout_ms != 0U) && (cfg->recovery_timeout_ms != 0U) &&
       (cfg->backoff_base_ms != 0U) && (cfg->backoff_base_ms <= cfg->backoff_max_ms) &&
-      (cfg->jitter_pct <= 100U))
+      (cfg->jitter_pct <= 100U) && (cfg->select < (uint8_t)OWLINK_SELECT_COUNT) &&
+      (!scans || (cfg->scan_timeout_ms != 0U)))
   {
     result = OWLINK_OK;
   }
@@ -1035,8 +1151,8 @@ static owlink_result_t owlink_check_manager(const owlink_t *m)
  * API
  *-------------------------------------------------------------------------------------*/
 
-/* The number of owlink_result_t codes, OWLINK_OK to OWLINK_ERR_PLATFORM. */
-#define OWLINK_RESULT_COUNT 14U
+/* The number of owlink_result_t codes, OWLINK_OK to OWLINK_ERR_NO_ENTRY. */
+#define OWLINK_RESULT_COUNT 15U
 
 owlink_result_t owlink_config_defaults(owlink_config_t *cfg)
 {
@@ -1053,6 +1169,9 @@ owlink_result_t owlink_config_defaults(owlink_config_t *cfg)
     cfg->jitter_pct = 50U;
     cfg->restart_after_failures = 5U;
     cfg->leave_timeout_ms = 300U;
+    cfg->select = (uint8_t)OWLINK_SELECT_ORDER;
+    cfg->prefer_last = false;
+    cfg->scan_timeout_ms = 10000U;
     result = OWLINK_OK;
   }
 
@@ -1436,6 +1555,36 @@ owlink_result_t owlink_get_info(const owlink_t *m, owlink_info_t *out)
   return result;
 }
 
+owlink_result_t owlink_get_scan_entry(const owlink_t *m, uint16_t index, owlink_scan_entry_t *out)
+{
+  owlink_result_t result = OWLINK_ERR_NULL;
+
+  if (out != NULL)
+  {
+    (void)memset(out, 0, sizeof(*out));
+    result = owlink_check_manager(m);
+    if (result != OWLINK_OK)
+    {
+      /* NULL or not initialised. */
+    }
+    else if (m->port.scan_entry == NULL)
+    {
+      result = OWLINK_ERR_UNSUPPORTED;
+    }
+    else if (!m->port.scan_entry(m->port.ctx, index, out))
+    {
+      (void)memset(out, 0, sizeof(*out));
+      result = OWLINK_ERR_NO_ENTRY;
+    }
+    else
+    {
+      out->ssid[OWLINK_SSID_MAX_LEN] = '\0'; /* terminated, whatever the port wrote */
+    }
+  }
+
+  return result;
+}
+
 bool owlink_is_connected(const owlink_t *m)
 {
   bool connected = false;
@@ -1498,7 +1647,7 @@ const char *owlink_result_name(owlink_result_t result)
   static const char *const names[OWLINK_RESULT_COUNT] = {
       "OK", "ERR_NULL", "ERR_NOT_INIT", "ERR_SSID", "ERR_PASSWORD",
       "ERR_NETWORKS", "ERR_CONFIG", "ERR_PORT", "ERR_LOCK", "ERR_UNLOCK",
-      "ERR_NOT_CONNECTED", "ERR_STALE", "ERR_UNSUPPORTED", "ERR_PLATFORM"};
+      "ERR_NOT_CONNECTED", "ERR_STALE", "ERR_UNSUPPORTED", "ERR_PLATFORM", "ERR_NO_ENTRY"};
   const char *name = "?";
 
   /* Compared unsigned: a negative value (MSVC's enums are signed) is out of range too. */
@@ -1513,7 +1662,7 @@ const char *owlink_result_name(owlink_result_t result)
 const char *owlink_state_name(owlink_state_t state)
 {
   static const char *const names[OWLINK_STATE_COUNT] = {
-      "IDLE", "STARTING", "JOINING", "CONNECTED", "RECOVERING", "BACKOFF"};
+      "IDLE", "STARTING", "JOINING", "CONNECTED", "RECOVERING", "BACKOFF", "SCANNING"};
   const char *name = "?";
 
   if ((unsigned int)state < (unsigned int)OWLINK_STATE_COUNT) /* a negative value too */
@@ -1545,7 +1694,7 @@ const char *owlink_event_name(owlink_event_id_t id)
   static const char *const names[OWLINK_EVENT_COUNT] = {
       "STARTED", "JOINING", "CONNECTED", "LINK_INTERRUPTED",
       "FAILED", "RADIO_RESTARTED", "INTERFACE_OFF", "STOPPED", "DISCONNECTED",
-      "NETWORK_CHANGED"};
+      "NETWORK_CHANGED", "SCANNING"};
   const char *name = "?";
 
   if ((unsigned int)id < (unsigned int)OWLINK_EVENT_COUNT) /* a negative value too */

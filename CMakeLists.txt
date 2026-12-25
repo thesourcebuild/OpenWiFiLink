@@ -134,6 +134,7 @@ endif()
 add_library(owlink STATIC
   src/owlink.c
   src/owlink_map.c
+  src/owlink_select.c
   src/owlink_status.c)
 add_library(OpenWiFiLink::owlink ALIAS owlink)
 target_include_directories(owlink PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)

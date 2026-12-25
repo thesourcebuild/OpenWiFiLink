@@ -317,3 +317,73 @@ void owlink_wl_link(int32_t status, bool has_address, owlink_link_status_t *out)
     break;
   }
 }
+
+/*---------------------------------------------------------------------------------------
+ * Scans (the ports' buffers)
+ *-------------------------------------------------------------------------------------*/
+
+void owlink_scan_set_ssid(owlink_scan_entry_t *entry, const uint8_t *ssid, size_t len)
+{
+  size_t n = (len > OWLINK_SSID_MAX_LEN) ? OWLINK_SSID_MAX_LEN : len;
+
+  (void)memcpy(entry->ssid, ssid, n);
+  entry->ssid[n] = '\0';
+}
+
+void owlink_scan_keep(owlink_scan_entry_t *entries, uint16_t cap, uint16_t *count,
+                      const owlink_scan_entry_t *entry)
+{
+  uint16_t i;
+  uint16_t weakest = 0U;
+  bool known = false; /* the same access point is already kept */
+  bool place = false;
+  uint16_t slot = 0U;
+
+  for (i = 0U; (i < *count) && !known; i++)
+  {
+    if (memcmp(entries[i].bssid, entry->bssid, sizeof(entry->bssid)) == 0)
+    {
+      /* The same access point again: the stronger reading stays. */
+      known = true;
+      place = entry->rssi_dbm > entries[i].rssi_dbm;
+      slot = i;
+    }
+    else if (entries[i].rssi_dbm < entries[weakest].rssi_dbm)
+    {
+      weakest = i;
+    }
+    else
+    {
+      /* Not weaker. */
+    }
+  }
+  if (known)
+  {
+    /* Decided above. */
+  }
+  else if (*count < cap)
+  {
+    place = true;
+    slot = *count;
+    (*count)++;
+  }
+  else if ((cap > 0U) && (entry->rssi_dbm > entries[weakest].rssi_dbm))
+  {
+    place = true;
+    slot = weakest;
+  }
+  else
+  {
+    /* Full, and not stronger than the weakest kept. */
+  }
+  if (place)
+  {
+    entries[slot] = *entry;
+  }
+}
+
+bool owlink_cyw43_scan_may_start(bool active, uint32_t started_ms, uint32_t now_ms,
+                                 uint32_t stale_ms)
+{
+  return !active || ((uint32_t)(now_ms - started_ms) >= stale_ms);
+}

@@ -57,6 +57,17 @@ static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static owlink_esp_record_t s_rec;
 static bool s_registered = false;
 
+/* The scan: the core's results (_scanResult, which its event task frees and reallocates at
+ * SCAN_DONE) are copied only by the poller, in scan_poll() once scanComplete() reports the
+ * end, into this buffer under s_mux; scan_entry() reads only the buffer. The port never calls
+ * scanDelete(): scanNetworks(true) clears the old results itself. */
+#define OWLINK_ESP32_SCAN_MAX 16U
+static owlink_scan_entry_t s_scan[OWLINK_ESP32_SCAN_MAX];
+static uint16_t s_scan_count = 0U;
+static owlink_scan_entry_t s_scan_staging[OWLINK_ESP32_SCAN_MAX]; /* the poller's own */
+static bool s_scan_active = false; /* the poller's own: a scan of ours not yet ended */
+static bool s_scan_done = false;   /* the poller's own: the latest scan's results are in */
+
 /* Registered on ESP-IDF's default loop for WIFI_EVENT with ESP_EVENT_ANY_ID, not through
  * WiFi.onEvent(): those callbacks run later, from the core's own event queue, after
  * esp_netif has cleared the address. The port registers it right after Network.begin(),
@@ -102,11 +113,23 @@ static void esp32_on_wifi_event(void *arg, esp_event_base_t base, int32_t id, vo
   portEXIT_CRITICAL(&s_mux);
 }
 
+/* Abandon a scan of ours still running (leave(), join()): esp_wifi_connect() fails while the
+ * driver scans, and scanDelete() alone stops nothing. */
+static void esp32_scan_abandon(void)
+{
+  if (s_scan_active)
+  {
+    s_scan_active = false;
+    (void)esp_wifi_scan_stop();
+  }
+}
+
 /* WiFi.STA.connect() reports whether the join started. WiFi.begin() can't: on success it
  * returns the stored status, which can still be WL_CONNECT_FAILED from the last attempt. */
 static bool esp32_join(void *ctx, const char *ssid, const char *password)
 {
   (void)ctx;
+  esp32_scan_abandon();
   /* Not associated, no kept failure, no leave pending, and this SSID joined, before the
    * core's call: the previous association (or the core's own retry) and late events never
    * count as this join's. There is no waiting here: while our leave()'s DISCONNECTED hasn't
@@ -127,7 +150,101 @@ static void esp32_leave(void *ctx)
   portENTER_CRITICAL(&s_mux);
   owlink_esp_on_leave(&s_rec);
   portEXIT_CRITICAL(&s_mux);
+  esp32_scan_abandon();
   (void)WiFi.disconnect();
+}
+
+/* Not while the core still scans (an abandoned scan's SCAN_DONE hasn't reached it): the
+ * round then goes in list order. scanNetworks(true) also answers WIFI_SCAN_RUNNING in the
+ * moment a scan is ending; that scan's results then count, seconds old. */
+static bool esp32_scan_start(void *ctx)
+{
+  bool started = false;
+
+  (void)ctx;
+  s_scan_done = false;
+  if (WiFi.scanComplete() != WIFI_SCAN_RUNNING)
+  {
+    portENTER_CRITICAL(&s_mux);
+    s_scan_count = 0U;
+    portEXIT_CRITICAL(&s_mux);
+    started = (WiFi.scanNetworks(true) == WIFI_SCAN_RUNNING);
+  }
+  s_scan_active = started;
+
+  return started;
+}
+
+/* From the poller only: at the end, the core's results are copied into the buffer. */
+static owlink_scan_poll_t esp32_scan_poll(void *ctx)
+{
+  owlink_scan_poll_t result = OWLINK_SCAN_FAILED;
+  owlink_scan_entry_t entry;
+  uint16_t staged = 0U;
+  int16_t n;
+  int16_t i;
+  uint8_t *bssid;
+
+  (void)ctx;
+  if (s_scan_active)
+  {
+    n = WiFi.scanComplete();
+    if (n == WIFI_SCAN_RUNNING)
+    {
+      result = OWLINK_SCAN_RUNNING;
+    }
+    else if (n < 0)
+    {
+      s_scan_active = false;
+    }
+    else
+    {
+      for (i = 0; i < n; i++)
+      {
+        String ssid = WiFi.SSID((uint8_t)i);
+
+        (void)memset(&entry, 0, sizeof(entry));
+        owlink_scan_set_ssid(&entry, (const uint8_t *)ssid.c_str(), ssid.length());
+        bssid = WiFi.BSSID((uint8_t)i);
+        if (bssid != NULL)
+        {
+          (void)memcpy(entry.bssid, bssid, sizeof(entry.bssid));
+        }
+        entry.rssi_dbm = (int16_t)WiFi.RSSI((uint8_t)i);
+        entry.channel = (uint8_t)WiFi.channel((uint8_t)i);
+        entry.open = (WiFi.encryptionType((uint8_t)i) == WIFI_AUTH_OPEN);
+        owlink_scan_keep(s_scan_staging, OWLINK_ESP32_SCAN_MAX, &staged, &entry);
+      }
+      portENTER_CRITICAL(&s_mux);
+      (void)memcpy(s_scan, s_scan_staging, sizeof(s_scan));
+      s_scan_count = staged;
+      portEXIT_CRITICAL(&s_mux);
+      s_scan_active = false;
+      s_scan_done = true;
+    }
+  }
+  if (s_scan_done)
+  {
+    result = OWLINK_SCAN_DONE;
+  }
+
+  return result;
+}
+
+static bool esp32_scan_entry(void *ctx, uint16_t index, owlink_scan_entry_t *out)
+{
+  bool found;
+
+  (void)ctx;
+  portENTER_CRITICAL(&s_mux);
+  found = index < s_scan_count;
+  if (found)
+  {
+    *out = s_scan[index];
+  }
+  portEXIT_CRITICAL(&s_mux);
+
+  return found;
 }
 
 static void esp32_link_status(void *ctx, owlink_link_status_t *out)
@@ -238,6 +355,9 @@ owlink_result_t owlink_arduino_port(owlink_port_t *port)
       port->now_ms = esp32_now_ms;
       port->rand32 = esp32_rand32;
       port->info = esp32_info;
+      port->scan_start = esp32_scan_start;
+      port->scan_poll = esp32_scan_poll;
+      port->scan_entry = esp32_scan_entry;
       result = OWLINK_OK;
     }
     else

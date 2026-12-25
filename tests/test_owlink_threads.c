@@ -459,6 +459,37 @@ static void fp_info(void *ctx, owlink_info_t *out)
   memset(out, 0, sizeof(*out));
 }
 
+/* The scan: always done, NetA at -60 and NetB at -50 (T02 joins the stronger). */
+static bool fp_scan_start(void *ctx)
+{
+  (void)ctx;
+  not_under_lock();
+  return true;
+}
+
+static owlink_scan_poll_t fp_scan_poll(void *ctx)
+{
+  (void)ctx;
+  not_under_lock();
+  return OWLINK_SCAN_DONE;
+}
+
+static bool fp_scan_entry(void *ctx, uint16_t index, owlink_scan_entry_t *out)
+{
+  bool found = index < 2U;
+
+  (void)ctx;
+  not_under_lock();
+  if (found)
+  {
+    memset(out, 0, sizeof(*out));
+    (void)snprintf(out->ssid, sizeof(out->ssid), "%s", (index == 0U) ? "NetA" : "NetB");
+    out->bssid[5] = (uint8_t)index;
+    out->rssi_dbm = (index == 0U) ? (int16_t)-60 : (int16_t)-50;
+  }
+  return found;
+}
+
 static void on_event(void *user, const owlink_event_t *event)
 {
   (void)user;
@@ -487,8 +518,12 @@ static void fresh_manager(void)
   port.now_ms = fp_now_ms;
   port.rand32 = fp_rand32;
   port.info = fp_info;
+  port.scan_start = fp_scan_start;
+  port.scan_poll = fp_scan_poll;
+  port.scan_entry = fp_scan_entry;
   CHECK(owlink_config_defaults(&cfg) == OWLINK_OK);
   cfg.poll_period_ms = POLL_PERIOD_MS;
+  cfg.select = (uint8_t)OWLINK_SELECT_STRONGEST; /* a scan with the requester's two networks */
 
   set_link(OWLINK_LINK_DOWN);
   test_lock_take();
@@ -532,15 +567,19 @@ static bool known_ssid(const char *ssid)
 static void status_reader(void)
 {
   owlink_status_t st;
+  owlink_scan_entry_t entry;
   owlink_result_t result;
+  owlink_result_t scan_result;
 
   while (!stop_requested())
   {
     result = owlink_get_status(&s_wifi, &st);
+    scan_result = owlink_get_scan_entry(&s_wifi, 1U, &entry);
     test_lock_take();
     s_status_reads++;
     if ((result != OWLINK_OK) || (st.network_count == 0U) || (st.network >= st.network_count) ||
-        (st.state >= OWLINK_STATE_COUNT) || !known_ssid(st.ssid))
+        (st.state >= OWLINK_STATE_COUNT) || !known_ssid(st.ssid) ||
+        (scan_result != OWLINK_OK) || !known_ssid(entry.ssid))
     {
       s_status_bad++;
     }

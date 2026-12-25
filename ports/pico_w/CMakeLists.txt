@@ -15,6 +15,7 @@ add_library(owlink_pico_w INTERFACE)
 target_sources(owlink_pico_w INTERFACE
         ${CMAKE_CURRENT_LIST_DIR}/../../src/owlink.c
         ${CMAKE_CURRENT_LIST_DIR}/../../src/owlink_map.c
+        ${CMAKE_CURRENT_LIST_DIR}/../../src/owlink_select.c
         ${CMAKE_CURRENT_LIST_DIR}/../../src/owlink_status.c
         ${CMAKE_CURRENT_LIST_DIR}/owlink_pico_w.c
         )

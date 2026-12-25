@@ -10,6 +10,7 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <pico/critical_section.h>
 #include <pico/cyw43_arch.h>
 #include "owlink_map.h"
 #include "owlink_arduino.h"
@@ -47,6 +48,141 @@ static const char *rp2040_keep_password(const char *password)
   return s_password;
 }
 
+/* The scan, as the Pico SDK port does it: cyw43_wifi_scan() with the port's own callback and
+ * buffer (the core's WiFi.scanNetworks() keeps a std::map its callback writes while
+ * scanNetworks() may clear it). The callback runs in the driver's context (under FreeRTOS the
+ * core's lwIP task), so the buffer is guarded by s_crit, a spin lock with interrupts off,
+ * set up once in owlink_arduino_port(). cyw43 has no cancel: abandoning bumps the scan's
+ * number (the callback's env), and a new scan waits out a stale one. */
+#define OWLINK_RP2040_SCAN_MAX 16U
+#define OWLINK_RP2040_SCAN_STALE_MS 10000U
+#define RP2040_SCAN_IDLE 0U
+#define RP2040_SCAN_RUNNING 1U
+#define RP2040_SCAN_DONE 2U
+static critical_section_t s_crit;
+static bool s_crit_ready = false;
+static owlink_scan_entry_t s_scan[OWLINK_RP2040_SCAN_MAX];
+static uint16_t s_scan_count = 0U;
+static uintptr_t s_scan_number = 0U;
+static uint8_t s_scan_state = RP2040_SCAN_IDLE;
+static uint32_t s_scan_started_ms = 0U;
+
+/* A scan still running is abandoned: its late results are dropped. */
+static void rp2040_scan_abandon(void)
+{
+  critical_section_enter_blocking(&s_crit);
+  if (s_scan_state == RP2040_SCAN_RUNNING)
+  {
+    s_scan_number++;
+    s_scan_state = RP2040_SCAN_IDLE;
+  }
+  critical_section_exit(&s_crit);
+}
+
+/* A scan result, in the driver's context: kept when it belongs to the current scan. */
+static int rp2040_scan_result(void *env, const cyw43_ev_scan_result_t *result)
+{
+  owlink_scan_entry_t entry;
+
+  if (result != NULL)
+  {
+    (void)memset(&entry, 0, sizeof(entry));
+    owlink_scan_set_ssid(&entry, result->ssid, result->ssid_len);
+    (void)memcpy(entry.bssid, result->bssid, sizeof(entry.bssid));
+    entry.rssi_dbm = result->rssi;
+    entry.channel = (uint8_t)result->channel;
+    entry.open = (result->auth_mode == 0U);
+    critical_section_enter_blocking(&s_crit);
+    if (((uintptr_t)env == s_scan_number) && (s_scan_state == RP2040_SCAN_RUNNING))
+    {
+      owlink_scan_keep(s_scan, OWLINK_RP2040_SCAN_MAX, &s_scan_count, &entry);
+    }
+    critical_section_exit(&s_crit);
+  }
+
+  return 0;
+}
+
+/* The driver call is made outside s_crit (it takes the driver's own lock). */
+static bool rp2040_scan_start(void *ctx)
+{
+  cyw43_wifi_scan_options_t opts;
+  uint32_t now = (uint32_t)millis();
+  uintptr_t number = 0U;
+  bool may_start;
+  bool started = false;
+
+  (void)ctx;
+  (void)memset(&opts, 0, sizeof(opts));
+  critical_section_enter_blocking(&s_crit);
+  may_start = owlink_cyw43_scan_may_start(cyw43_wifi_scan_active(&cyw43_state),
+                                          s_scan_started_ms, now, OWLINK_RP2040_SCAN_STALE_MS);
+  if (may_start)
+  {
+    s_scan_number++;
+    number = s_scan_number;
+    s_scan_count = 0U;
+    s_scan_started_ms = now;
+    s_scan_state = RP2040_SCAN_RUNNING;
+  }
+  critical_section_exit(&s_crit);
+  if (may_start)
+  {
+    started = (cyw43_wifi_scan(&cyw43_state, &opts, (void *)number, rp2040_scan_result) == 0);
+    if (!started)
+    {
+      rp2040_scan_abandon();
+    }
+  }
+
+  return started;
+}
+
+/* The end shows only as cyw43_wifi_scan_active() turning false: polled. */
+static owlink_scan_poll_t rp2040_scan_poll(void *ctx)
+{
+  owlink_scan_poll_t result = OWLINK_SCAN_FAILED;
+  bool active = cyw43_wifi_scan_active(&cyw43_state);
+
+  (void)ctx;
+  critical_section_enter_blocking(&s_crit);
+  if ((s_scan_state == RP2040_SCAN_RUNNING) && !active)
+  {
+    s_scan_state = RP2040_SCAN_DONE;
+  }
+  if (s_scan_state == RP2040_SCAN_RUNNING)
+  {
+    result = OWLINK_SCAN_RUNNING;
+  }
+  else if (s_scan_state == RP2040_SCAN_DONE)
+  {
+    result = OWLINK_SCAN_DONE;
+  }
+  else
+  {
+    /* Abandoned or never started. */
+  }
+  critical_section_exit(&s_crit);
+
+  return result;
+}
+
+static bool rp2040_scan_entry(void *ctx, uint16_t index, owlink_scan_entry_t *out)
+{
+  bool found;
+
+  (void)ctx;
+  critical_section_enter_blocking(&s_crit);
+  found = index < s_scan_count;
+  if (found)
+  {
+    *out = s_scan[index];
+  }
+  critical_section_exit(&s_crit);
+
+  return found;
+}
+
 static int32_t rp2040_link_code(void)
 {
   return (int32_t)cyw43_wifi_link_status(&cyw43_state, CYW43_ITF_STA);
@@ -63,6 +199,7 @@ static bool rp2040_join(void *ctx, const char *ssid, const char *password)
   bool started = false;
 
   (void)ctx;
+  rp2040_scan_abandon();
   if (password != NULL)
   {
     started = (WiFi.beginNoBlock(ssid, rp2040_keep_password(password)) != WL_IDLE_STATUS);
@@ -86,6 +223,7 @@ static void rp2040_leave(void *ctx)
 {
   (void)ctx;
   owlink_cyw43_leave(&s_join, rp2040_link_code() == (int32_t)CYW43_LINK_JOIN);
+  rp2040_scan_abandon();
   (void)WiFi.disconnect();
 }
 
@@ -115,6 +253,7 @@ static void rp2040_radio_restart(void *ctx)
 {
   (void)ctx;
   owlink_cyw43_disarm(&s_join);
+  rp2040_scan_abandon();
   (void)WiFi.powerOff();
   (void)WiFi.powerOn(false);
 }
@@ -156,6 +295,11 @@ owlink_result_t owlink_arduino_port(owlink_port_t *port)
 
   if (port != NULL)
   {
+    if (!s_crit_ready)
+    {
+      critical_section_init(&s_crit); /* once: this function may run again */
+      s_crit_ready = true;
+    }
     owlink_cyw43_disarm(&s_join);
     /* No retries inside the core's join code: the manager is the only owner. */
     WiFi.setTimeout(0);
@@ -169,6 +313,9 @@ owlink_result_t owlink_arduino_port(owlink_port_t *port)
     port->now_ms = rp2040_now_ms;
     port->rand32 = rp2040_rand32;
     port->info = rp2040_info;
+    port->scan_start = rp2040_scan_start;
+    port->scan_poll = rp2040_scan_poll;
+    port->scan_entry = rp2040_scan_entry;
     /* arduino-pico's CYW43 shim (CYW43shim.cpp, 6.5.0 and its master branch) calls strlen()
      * on the NULL password of an open network, which is undefined: join secured ones only. */
     port->no_open_networks = true;

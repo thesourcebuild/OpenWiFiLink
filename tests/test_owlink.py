@@ -82,13 +82,45 @@ class FakeLink:
         return {"ip": "192.168.1.23", "rssi": -54, "channel": None}
 
 
+class FakeScanLink(FakeLink):
+    """FakeLink with the optional scan: its results, what scan_poll() answers, and whether
+    scan_start() starts one."""
+
+    def __init__(self, log):
+        super().__init__(log)
+        self.scan_results = []
+        self.scan_start_ok = True
+        self.scan_answer = w.SCAN_DONE
+        self.scan_starts = 0
+
+    def add(self, ssid, rssi):
+        self.scan_results.append({"ssid": ssid, "bssid": bytes([0, 0, 0, 0, 0,
+                                                                len(self.scan_results)]),
+                                  "rssi_dbm": rssi, "channel": 6, "open": False})
+
+    def scan_start(self):
+        self.scan_starts += 1
+        self.log.append("scan")
+        return self.scan_start_ok
+
+    def scan_poll(self):
+        return self.scan_answer
+
+    def scan_entry(self, index):
+        if index < len(self.scan_results):
+            return dict(self.scan_results[index])
+        return None
+
+
 class Rig:
     """A manager on the fake clock and link, recording its transitions."""
 
-    def __init__(self, start=1000, link=None, networks=None, **config):
+    def __init__(self, start=1000, link=None, networks=None, scan=False, **config):
         self.log = []
         self.clock = Clock(start)
-        self.link = link if link is not None else FakeLink(self.log)
+        if link is None:
+            link = FakeScanLink(self.log) if scan else FakeLink(self.log)
+        self.link = link
         self.rand = 0
         self.events = []  # the Events, each with .tick: the fake clock when it came
         self.stop_in_cb = False
@@ -631,8 +663,9 @@ def test_S20_init_and_config():
     m = make()
     assert (m.poll_period_ms, m.start_timeout_ms, m.join_timeout_ms, m.recovery_timeout_ms,
             m.backoff_base_ms, m.backoff_max_ms, m.jitter_pct,
-            m.restart_after_failures, m.leave_timeout_ms) == \
-        (50, 5000, 20000, 20000, 1000, 30000, 50, 5, 300)
+            m.restart_after_failures, m.leave_timeout_ms, m.select, m.prefer_last,
+            m.scan_timeout_ms) == \
+        (50, 5000, 20000, 20000, 1000, 30000, 50, 5, 300, w.SELECT_ORDER, False, 10000)
     assert not rejects(leave_timeout_ms=0)        # no wait
     assert rejects(leave_timeout_ms=-1)
     assert rejects(leave_timeout_ms=(1 << 28) + 1)
@@ -773,16 +806,21 @@ def check_event(ev, event_id, reason=w.NONE, raw=0, retry_ms=0):
 
 
 def test_S24_events():
-    r = Rig(join_timeout_ms=1000, restart_after_failures=1)
+    # Two networks with SELECT_STRONGEST on the scanning link, so the first join comes after a
+    # scan (TestNet is seen, NetB isn't)
+    r = Rig(join_timeout_ms=1000, restart_after_failures=1, scan=True,
+            networks=[("TestNet", "secret-pass"), ("NetB", None)], select=w.SELECT_STRONGEST)
+    r.link.add("TestNet", -40)
     r.connect_now()
-    assert len(r.events) == 3
+    assert len(r.events) == 4
     check_event(r.events[0], w.EVENT_STARTED)
-    check_event(r.events[1], w.EVENT_JOINING)
-    check_event(r.events[2], w.EVENT_CONNECTED)
+    check_event(r.events[1], w.EVENT_SCANNING)
+    check_event(r.events[2], w.EVENT_JOINING)
+    check_event(r.events[3], w.EVENT_CONNECTED)
 
     r.set_link(w.LINK_NO_IP, w.NONE, 2)
     r.advance(60)
-    check_event(r.events[3], w.EVENT_DISCONNECTED, w.IP_LOST)
+    check_event(r.events[4], w.EVENT_DISCONNECTED, w.IP_LOST)
     check_event(r.last_event(), w.EVENT_LINK_INTERRUPTED, w.IP_LOST)
     r.set_link(w.LINK_FAILED, w.AUTH_FAILED, 202)
     r.advance(60)
@@ -795,8 +833,10 @@ def test_S24_events():
     check_event(r.first_event(w.EVENT_RADIO_RESTARTED), w.EVENT_RADIO_RESTARTED)
     assert r.logged("restart", "cb:RADIO_RESTARTED")
 
-    # A failure that doesn't escalate, then the interface off when the backoff ends
-    r.advance(60)
+    # A failure that doesn't escalate, then the interface off when the backoff ends (after
+    # the restart the round starts over: SCANNING, then JOINING)
+    r.advance(110)
+    assert r.state() == w.JOINING
     r.set_link(w.LINK_FAILED, w.AUTH_FAILED, 202)
     r.advance(60)
     r.set_link(w.LINK_OFF)
@@ -816,7 +856,7 @@ def test_S24_events():
         assert r.first_event(event_id) is not None, w.EVENT_NAMES[event_id]
     assert w.EVENT_NAMES == ("STARTED", "JOINING", "CONNECTED", "LINK_INTERRUPTED", "FAILED",
                              "RADIO_RESTARTED", "INTERFACE_OFF", "STOPPED", "DISCONNECTED",
-                             "NETWORK_CHANGED")
+                             "NETWORK_CHANGED", "SCANNING")
 
 
 def test_S25_disconnected():
@@ -2363,6 +2403,296 @@ def test_C05_status_several_networks():
     out = "\n".join(w.status_lines(r.mgr)) + "\n"
     assert "Last failure: AUTH_FAILED (code 202), 0 s ago\n" in out
     assert " on " not in out
+
+
+# ---- Choosing the network (S36 to S39) ----
+
+def scan_rig(select=w.SELECT_STRONGEST, prefer_last=False, networks=None, **config):
+    """Three networks (or networks) on the scanning link; the scan sees NetB at -70 and NetC
+    at -50 (NetA isn't seen) unless the test clears it."""
+    r = Rig(scan=True, networks=THREE if networks is None else networks, select=select,
+            prefer_last=prefer_last, **config)
+    r.link.add("NetB", -70)
+    r.link.add("NetC", -50)
+    return r
+
+
+def run_until_join(r):
+    joins = r.link.joins
+    guard = 0
+    while r.link.joins == joins and guard < 2000:
+        r.advance(50)
+        guard += 1
+    assert r.link.joins > joins
+
+
+def fail_and_rejoin(r):
+    """The join in progress fails (AP_NOT_FOUND, which never escalates), then the next join."""
+    r.set_link(w.LINK_FAILED, w.AP_NOT_FOUND, 201)
+    r.advance(60)
+    assert r.last_event().id == w.EVENT_FAILED
+    r.set_link(w.LINK_DOWN)
+    run_until_join(r)
+
+
+def joined(r):
+    return [ssid for ssid, _ in r.link.joined]
+
+
+def connect_b_after_c(prefer_last=False):
+    """STRONGEST: NetC's join fails, then NetB connects."""
+    r = scan_rig(prefer_last=prefer_last)
+    r.join_now()
+    fail_and_rejoin(r)
+    assert joined(r) == ["NetC", "NetB"]
+    r.set_link(w.LINK_UP)
+    r.advance(60)
+    assert r.state() == w.CONNECTED and r.status()["ssid"] == "NetB"
+    return r
+
+
+def count_events(r, event_id):
+    return sum(1 for e in r.events if e.id == event_id)
+
+
+def test_S36_choose_by_scan():
+    # STRONGEST: a scan first, then NetC, NetB, NetA (unseen); every network tried, a new
+    # round scans again. STARTED and SCANNING name the list's first, JOINING the chosen
+    r = scan_rig()
+    r.join_now()
+    assert r.link.scan_starts == 1 and r.state() == w.JOINING
+    assert r.link.joined[0] == ("NetC", None)
+    assert r.first_event(w.EVENT_STARTED).ssid == "NetA"
+    assert r.first_event(w.EVENT_SCANNING).ssid == "NetA"
+    assert r.first_event(w.EVENT_JOINING).ssid == "NetC"
+    assert r.status()["ssid"] == "NetC" and r.status()["network"] == 2
+    fail_and_rejoin(r)
+    fail_and_rejoin(r)
+    assert r.link.scan_starts == 1
+    assert r.link.joined[1:] == [("NetB", "pass-b"), ("NetA", "pass-a")]
+    fail_and_rejoin(r)
+    assert r.link.scan_starts == 2 and joined(r)[3] == "NetC"
+    assert count_events(r, w.EVENT_SCANNING) == 2
+    assert r.counter("failures") == 3 and r.status()["failure_ssid"] == "NetA"
+
+    # SEEN: the seen networks in list order (NetB, NetC), then NetA
+    r = scan_rig(select=w.SELECT_SEEN)
+    r.join_now()
+    fail_and_rejoin(r)
+    fail_and_rejoin(r)
+    assert joined(r) == ["NetB", "NetC", "NetA"] and r.link.scan_starts == 1
+
+    # prefer_last: NetB connected last, so after stop() and start() it goes first, with no
+    # scan; when its join fails, a scan and the strongest untried, NetC
+    r = connect_b_after_c(prefer_last=True)
+    r.mgr.stop()
+    r.advance(60)
+    scans = r.link.scan_starts
+    r.join_now()
+    assert r.link.scan_starts == scans and joined(r)[-1] == "NetB"
+    fail_and_rejoin(r)
+    assert r.link.scan_starts == scans + 1 and joined(r)[-1] == "NetC"
+
+    # A change of networks forgets the last connected: the first join comes from a scan
+    r = connect_b_after_c(prefer_last=True)
+    scans = r.link.scan_starts
+    assert r.mgr.set_networks(THREE)
+    r.set_link(w.LINK_DOWN)
+    run_until_join(r)
+    assert r.first_event(w.EVENT_NETWORK_CHANGED) is not None
+    assert r.link.scan_starts == scans + 1 and joined(r)[-1] == "NetC"
+
+
+def test_S37_rounds():
+    # Connected to NetB: a drop retries NetB with no scan; when that join fails, a scan and
+    # the strongest untried (NetC)
+    r = connect_b_after_c()
+    scans = r.link.scan_starts
+    r.set_link(w.LINK_DOWN)
+    r.advance(60)
+    check_event(r.last_event(), w.EVENT_FAILED, w.LINK_LOST, 0, 500)
+    run_until_join(r)
+    assert r.link.scan_starts == scans and joined(r)[-1] == "NetB"
+    fail_and_rejoin(r)
+    assert r.link.scan_starts == scans + 1 and joined(r)[-1] == "NetC"
+
+    # NO_TRAFFIC on NetB: the next choice excludes NetB, with prefer_last too
+    for prefer_last in (False, True):
+        r = connect_b_after_c(prefer_last)
+        assert r.mgr.report_no_traffic(r.status()["connection"])
+        r.advance(60)
+        check_event(r.last_event(), w.EVENT_FAILED, w.NO_TRAFFIC, 0, 500)
+        r.set_link(w.LINK_DOWN)
+        run_until_join(r)
+        assert joined(r)[-1] == "NetC", prefer_last
+
+    # Connected, then the interface off past the backoff: INTERFACE_OFF starts a new round
+    r = connect_b_after_c()
+    scans = r.link.scan_starts
+    r.set_link(w.LINK_OFF)
+    r.advance(1000)
+    assert r.first_event(w.EVENT_INTERFACE_OFF) is not None
+    r.set_link(w.LINK_DOWN)
+    run_until_join(r)
+    assert r.link.scan_starts == scans + 1 and joined(r)[-1] == "NetC"
+
+    # A STARTING timeout, then BACKOFF: the round is fresh
+    r = scan_rig()
+    r.mgr.start()
+    r.set_link(w.LINK_OFF)
+    r.advance(5100)
+    assert r.state() == w.BACKOFF
+    assert r.counter("failures_by_reason")[w.DRIVER_ERROR] == 1
+    r.set_link(w.LINK_DOWN)
+    run_until_join(r)
+    assert r.link.scan_starts == 1 and joined(r) == ["NetC"]
+
+    # ORDER with prefer_last, before anything connected: S29's order exactly (A, B, C, A, B,
+    # then C after the radio restart), the same as ORDER alone
+    for prefer_last in (False, True):
+        r = Rig(networks=THREE, join_timeout_ms=1000, prefer_last=prefer_last)
+        r.join_now()
+        r.set_link(w.LINK_JOINING, w.NONE, 1)
+        r.run_failures(5)
+        r.run_restarts(1)
+        run_until_join(r)
+        assert joined(r) == ["NetA", "NetB", "NetC", "NetA", "NetB", "NetC"], prefer_last
+
+    # RADIO_RESTARTED starts a new round: a scan again
+    r = scan_rig(join_timeout_ms=1000, restart_after_failures=1)
+    r.join_now()
+    r.set_link(w.LINK_JOINING, w.NONE, 1)
+    r.run_restarts(1)
+    run_until_join(r)
+    assert r.link.scan_starts == 2 and joined(r)[-1] == "NetC"
+
+    # No scan when only one untried network is left
+    r = scan_rig(networks=[("NetA", "pass-a"), ("NetB", "pass-b")])
+    r.link.scan_results = []
+    r.link.add("NetA", -50)
+    r.join_now()
+    r.set_link(w.LINK_UP)
+    r.advance(60)
+    r.set_link(w.LINK_DOWN)
+    r.advance(60)
+    run_until_join(r)
+    fail_and_rejoin(r)
+    assert joined(r) == ["NetA", "NetA", "NetB"] and r.link.scan_starts == 1
+
+
+def test_S38_no_scan():
+    # One network: no scan, even with STRONGEST. ORDER on a scanning link: no scan
+    r = scan_rig(networks=[("NetA", "pass-a")])
+    r.join_now()
+    assert r.link.scan_starts == 0 and r.state() == w.JOINING
+    r = scan_rig(select=w.SELECT_ORDER)
+    r.join_now()
+    assert r.link.scan_starts == 0 and joined(r) == ["NetA"]
+
+    # STRONGEST on a link that can't scan: list order, no SCANNING
+    r = Rig(networks=THREE, select=w.SELECT_STRONGEST)
+    r.join_now()
+    fail_and_rejoin(r)
+    assert joined(r) == ["NetA", "NetB"] and count_events(r, w.EVENT_SCANNING) == 0
+    assert r.mgr.get_scan_entry(0) is None
+
+    # A scan that can't start: list order for the round, no failure
+    r = scan_rig()
+    r.link.scan_start_ok = False
+    r.join_now()
+    assert r.link.scan_starts == 1 and count_events(r, w.EVENT_SCANNING) == 0
+    assert joined(r) == ["NetA"] and r.counter("failures") == 0
+    fail_and_rejoin(r)
+    assert joined(r) == ["NetA", "NetB"] and r.link.scan_starts == 1
+
+    # A scan that fails: SCANNING, then list order, no failure
+    r = scan_rig()
+    r.link.scan_answer = w.SCAN_FAILED
+    r.join_now()
+    assert count_events(r, w.EVENT_SCANNING) == 1 and joined(r) == ["NetA"]
+    assert r.counter("failures") == 0
+
+    # A scan that never ends: at scan_timeout_ms, list order; the wait never passes it
+    r = scan_rig(scan_timeout_ms=1000)
+    r.link.scan_answer = w.SCAN_RUNNING
+    r.mgr.start()
+    r.set_link(w.LINK_DOWN)
+    r.advance(60)
+    assert r.state() == w.SCANNING
+    r.clock.add(990 - r.status()["time_in_state_ms"])
+    assert r.mgr.poll() <= 10
+    r.advance(20)
+    assert r.state() == w.JOINING and joined(r) == ["NetA"] and r.counter("failures") == 0
+
+    # During SCANNING: the status shows the latest network; the interface off is FAILED
+    # DRIVER_ERROR with no leave(), and the next choice scans again
+    r = scan_rig()
+    r.link.scan_answer = w.SCAN_RUNNING
+    r.mgr.start()
+    r.set_link(w.LINK_DOWN)
+    r.advance(60)
+    assert r.state() == w.SCANNING and r.status()["ssid"] == "NetA"
+    leaves = r.link.leaves
+    r.set_link(w.LINK_OFF)
+    r.advance(60)
+    check_event(r.last_event(), w.EVENT_FAILED, w.DRIVER_ERROR, 0, 500)
+    assert r.link.leaves == leaves
+    r.set_link(w.LINK_DOWN)
+    r.link.scan_answer = w.SCAN_DONE
+    run_until_join(r)
+    assert r.link.scan_starts == 2 and joined(r) == ["NetC"]
+
+    # stop() and a change of networks during SCANNING: leave(), and no FAILED
+    r = scan_rig()
+    r.link.scan_answer = w.SCAN_RUNNING
+    r.mgr.start()
+    r.set_link(w.LINK_DOWN)
+    r.advance(60)
+    r.mgr.stop()
+    r.advance(60)
+    assert r.last_event().id == w.EVENT_STOPPED and r.link.leaves == 1
+    r.mgr.start()
+    r.advance(110)
+    assert r.state() == w.SCANNING
+    assert r.mgr.set_networks(THREE)
+    r.advance(60)
+    assert r.first_event(w.EVENT_NETWORK_CHANGED) is not None and r.link.leaves == 2
+    assert count_events(r, w.EVENT_FAILED) == 0
+
+
+def test_S39_scan_config_and_view():
+    # A policy out of range, or a policy that scans without a scan timeout: ValueError.
+    # ORDER (prefer_last too) needs no scan timeout
+    def rejects(**config):
+        try:
+            w.OWLink(FakeScanLink([]), "NetA", "pass-a", now_ms=lambda: 0,
+                     ticks_diff=fake_ticks_diff, **config)
+        except ValueError:
+            return True
+        return False
+
+    assert rejects(select=3)
+    assert rejects(select=w.SELECT_STRONGEST, scan_timeout_ms=0)
+    assert rejects(select=w.SELECT_SEEN, scan_timeout_ms=0)
+    assert not rejects(select=w.SELECT_ORDER, prefer_last=True, scan_timeout_ms=0)
+
+    # The scan methods all or none
+    for name in ("scan_start", "scan_poll", "scan_entry"):
+        link = FakeScanLink([])
+        setattr(link, name, None)
+        try:
+            w.OWLink(link, "NetA", "pass-a", now_ms=lambda: 0, ticks_diff=fake_ticks_diff)
+        except ValueError:
+            continue
+        raise AssertionError(name)
+
+    # The application's view: the link's results; None past the last or without a scan
+    r = scan_rig()
+    entry = r.mgr.get_scan_entry(0)
+    assert entry["ssid"] == "NetB" and entry["rssi_dbm"] == -70 and entry["channel"] == 6
+    assert set(entry) == {"ssid", "bssid", "rssi_dbm", "channel", "open"}
+    assert r.mgr.get_scan_entry(2) is None
+    assert Rig().mgr.get_scan_entry(0) is None
 
 
 def main():

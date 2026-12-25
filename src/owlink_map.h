@@ -2,7 +2,7 @@
  * @file owlink_map.h
  * @brief The ports' rules as pure functions, with no platform headers, so the host tests
  *        run the code the ports use: the platform code mappings, the ESP32 link record,
- *        the cyw43 join tracker and the UNO R4 status read.
+ *        the cyw43 join tracker, the UNO R4 status read and the scan buffer.
  *
  * The numbers are the platforms' own; each port checks at compile time that its SDK's
  * names still have them. The rules in full: docs/ports.md#port-rules.
@@ -112,9 +112,8 @@ void owlink_cyw43_disarm(owlink_cyw43_join_t *join);
 /** The port's leave(): disarmed; @p associated (a disassociation event will come) makes the
  *  tracker read LEAVING until the code falls to DOWN. */
 void owlink_cyw43_leave(owlink_cyw43_join_t *join, bool associated);
-/** Whether code 3 counts as UP: not while leaving, nor while DHCP runs without having bound
- *  the address (lwIP keeps it across a link-down and confirms it again at each link-up).
- *  Changes nothing (for the port's info()). */
+/** Whether code 3 counts as UP: not while leaving, nor while DHCP runs unbound (lwIP keeps the
+ *  address across a link-down, then confirms it). Changes nothing (for the port's info()). */
 bool owlink_cyw43_counts_up(const owlink_cyw43_join_t *join, int32_t code,
                             bool dhcp_running, bool dhcp_bound);
 /** A cyw43 link code as a link reading (outside -3..3: DOWN); @p dhcp_running / @p dhcp_bound:
@@ -125,6 +124,18 @@ void owlink_cyw43_link(owlink_cyw43_join_t *join, int32_t code, bool dhcp_runnin
 /** A UNO R4 status (the bridge firmware's cached value) and the live address as a link
  *  reading: 3 UP or NO_IP, 1/4/5/255 FAILED, the rest DOWN. docs/ports.md#uno-r4-status */
 void owlink_wl_link(int32_t status, bool has_address, owlink_link_status_t *out);
+
+/** Copy @p len bytes of @p ssid (at most OWLINK_SSID_MAX_LEN; not terminated, as cyw43 gives
+ *  it) into @p entry's SSID, terminated. */
+void owlink_scan_set_ssid(owlink_scan_entry_t *entry, const uint8_t *ssid, size_t len);
+/** Keep @p entry in a port's scan buffer (@p count of @p cap): one per BSSID, the stronger; a
+ *  full buffer swaps its weakest for a stronger one. docs/ports.md#scanning */
+void owlink_scan_keep(owlink_scan_entry_t *entries, uint16_t cap, uint16_t *count,
+                      const owlink_scan_entry_t *entry);
+/** cyw43: whether a scan may start, from cyw43_wifi_scan_active() (@p active) and when the
+ *  last scan started: an abandoned one still active blocks it for @p stale_ms. */
+bool owlink_cyw43_scan_may_start(bool active, uint32_t started_ms, uint32_t now_ms,
+                                 uint32_t stale_ms);
 
 #ifdef __cplusplus
 }

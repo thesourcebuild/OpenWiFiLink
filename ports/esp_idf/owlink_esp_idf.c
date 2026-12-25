@@ -60,6 +60,24 @@ static bool s_ip_registered = false;
 static owlink_wake_fn_t s_wake_fn = NULL;
 static void *s_wake_arg = NULL;
 
+/* The scan (owlink_map.h's buffer), under s_mux: filled in the event-loop task at SCAN_DONE,
+ * read by the poller and by owlink_get_scan_entry() in any task. A SCAN_DONE is the current
+ * scan's when it is the one the starts are waiting for (a stopped scan posts one too); the
+ * counts start over at STA_START and STA_STOP, so one lost with a stopped interface can't
+ * make every later scan look late. */
+#define OWLINK_ESP_IDF_SCAN_MAX 16U
+#define ESP_SCAN_IDLE 0U
+#define ESP_SCAN_RUNNING 1U
+#define ESP_SCAN_DONE 2U
+#define ESP_SCAN_FAILED 3U
+static owlink_scan_entry_t s_scan[OWLINK_ESP_IDF_SCAN_MAX];
+static uint16_t s_scan_count = 0U;
+static uint8_t s_scan_state = ESP_SCAN_IDLE;
+static uint32_t s_scan_starts = 0U;
+static uint32_t s_scan_dones = 0U;
+/* Only the event-loop task uses it: the results gathered at SCAN_DONE, then copied. */
+static owlink_scan_entry_t s_scan_staging[OWLINK_ESP_IDF_SCAN_MAX];
+
 /* Call the wake hook: the event handlers call this after their critical section, in the
  * event-loop task. */
 static void esp_notify(void)
@@ -77,6 +95,86 @@ static void esp_notify(void)
   }
 }
 
+/* The length of a scan record's SSID (terminated within its 33 bytes; strnlen() isn't C99). */
+static size_t esp_ssid_len(const uint8_t *ssid, size_t size)
+{
+  size_t n = 0U;
+
+  while ((n < size) && (ssid[n] != 0U))
+  {
+    n++;
+  }
+
+  return n;
+}
+
+/* WIFI_EVENT_SCAN_DONE, in the event-loop task: the current scan's results go to the buffer
+ * (the driver's list is read here, outside the critical section); a stale one's list is only
+ * freed. */
+static void esp_on_scan_done(const wifi_event_sta_scan_done_t *done)
+{
+  wifi_ap_record_t ap;
+  owlink_scan_entry_t entry;
+  uint16_t staged = 0U;
+  uint16_t i;
+  bool current;
+
+  portENTER_CRITICAL(&s_mux);
+  s_scan_dones++;
+  current = (s_scan_state == ESP_SCAN_RUNNING) && (s_scan_dones == s_scan_starts);
+  portEXIT_CRITICAL(&s_mux);
+  if (current && (done != NULL) && (done->status == 0U))
+  {
+    for (i = 0U; (i < (uint16_t)done->number) && (esp_wifi_scan_get_ap_record(&ap) == ESP_OK);
+         i++)
+    {
+      (void)memset(&entry, 0, sizeof(entry));
+      owlink_scan_set_ssid(&entry, ap.ssid, esp_ssid_len(ap.ssid, sizeof(ap.ssid)));
+      (void)memcpy(entry.bssid, ap.bssid, sizeof(entry.bssid));
+      entry.rssi_dbm = (int16_t)ap.rssi;
+      entry.channel = ap.primary;
+      entry.open = (ap.authmode == WIFI_AUTH_OPEN);
+      owlink_scan_keep(s_scan_staging, OWLINK_ESP_IDF_SCAN_MAX, &staged, &entry);
+    }
+  }
+  (void)esp_wifi_clear_ap_list(); /* whatever is left, also a stale scan's */
+
+  portENTER_CRITICAL(&s_mux);
+  if (current && (s_scan_state == ESP_SCAN_RUNNING) && (s_scan_dones == s_scan_starts))
+  {
+    if ((done != NULL) && (done->status == 0U))
+    {
+      (void)memcpy(s_scan, s_scan_staging, sizeof(s_scan));
+      s_scan_count = staged;
+      s_scan_state = ESP_SCAN_DONE;
+    }
+    else
+    {
+      s_scan_state = ESP_SCAN_FAILED;
+    }
+  }
+  portEXIT_CRITICAL(&s_mux);
+}
+
+/* Abandon a scan still running (leave(), join()): esp_wifi_connect() fails while the driver
+ * scans. The stop posts a SCAN_DONE, which esp_on_scan_done() then treats as stale. */
+static void esp_scan_abandon(void)
+{
+  bool running;
+
+  portENTER_CRITICAL(&s_mux);
+  running = (s_scan_state == ESP_SCAN_RUNNING);
+  if (running)
+  {
+    s_scan_state = ESP_SCAN_IDLE;
+  }
+  portEXIT_CRITICAL(&s_mux);
+  if (running)
+  {
+    (void)esp_wifi_scan_stop();
+  }
+}
+
 /* Registered before the station netif is created (owlink_esp_idf_create_sta_netif()):
  * ESP-IDF runs an event's handlers in registration order, so this runs before esp_netif's
  * disconnect handler and the port records "not associated" before the address is cleared. */
@@ -87,14 +185,30 @@ static void esp_on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void
 
   (void)arg;
   (void)base;
+  if (id == WIFI_EVENT_SCAN_DONE)
+  {
+    /* Not in the critical section: it reads the driver's list. */
+    esp_on_scan_done((const wifi_event_sta_scan_done_t *)data);
+  }
   portENTER_CRITICAL(&s_mux);
   switch (id)
   {
   case WIFI_EVENT_STA_START:
-    owlink_esp_on_start(&s_rec);
-    break;
   case WIFI_EVENT_STA_STOP:
-    owlink_esp_on_stop(&s_rec);
+    if (id == WIFI_EVENT_STA_START)
+    {
+      owlink_esp_on_start(&s_rec);
+    }
+    else
+    {
+      owlink_esp_on_stop(&s_rec);
+    }
+    s_scan_starts = 0U;
+    s_scan_dones = 0U;
+    if (s_scan_state == ESP_SCAN_RUNNING)
+    {
+      s_scan_state = ESP_SCAN_FAILED;
+    }
     break;
   case WIFI_EVENT_STA_CONNECTED:
     /* With its SSID: a late event of the previous network changes nothing. */
@@ -118,7 +232,8 @@ static void esp_on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void
   }
   portEXIT_CRITICAL(&s_mux);
   if ((id == WIFI_EVENT_STA_START) || (id == WIFI_EVENT_STA_STOP) ||
-      (id == WIFI_EVENT_STA_CONNECTED) || (id == WIFI_EVENT_STA_DISCONNECTED))
+      (id == WIFI_EVENT_STA_CONNECTED) || (id == WIFI_EVENT_STA_DISCONNECTED) ||
+      (id == WIFI_EVENT_SCAN_DONE))
   {
     esp_notify();
   }
@@ -153,6 +268,7 @@ static bool esp_join(void *ctx, const char *ssid, const char *password)
   bool started = false;
 
   (void)ctx;
+  esp_scan_abandon();
   /* Not associated, no kept failure, no leave pending, and this SSID joined, before the
    * driver call: the previous association and its late events never count as this join's.
    * There is no waiting here: while our leave()'s DISCONNECTED hasn't come, link_status()
@@ -185,7 +301,70 @@ static void esp_leave(void *ctx)
   portENTER_CRITICAL(&s_mux);
   owlink_esp_on_leave(&s_rec);
   portEXIT_CRITICAL(&s_mux);
+  esp_scan_abandon();
   (void)esp_wifi_disconnect();
+}
+
+/* Start a scan (all channels, the driver's defaults); its end is WIFI_EVENT_SCAN_DONE. */
+static bool esp_scan_start(void *ctx)
+{
+  bool started;
+
+  (void)ctx;
+  portENTER_CRITICAL(&s_mux);
+  s_scan_state = ESP_SCAN_RUNNING;
+  s_scan_count = 0U;
+  s_scan_starts++;
+  portEXIT_CRITICAL(&s_mux);
+  started = (esp_wifi_scan_start(NULL, false) == ESP_OK);
+  if (!started)
+  {
+    portENTER_CRITICAL(&s_mux);
+    s_scan_state = ESP_SCAN_IDLE;
+    s_scan_starts--;
+    portEXIT_CRITICAL(&s_mux);
+  }
+
+  return started;
+}
+
+static owlink_scan_poll_t esp_scan_poll(void *ctx)
+{
+  owlink_scan_poll_t result;
+
+  (void)ctx;
+  portENTER_CRITICAL(&s_mux);
+  if (s_scan_state == ESP_SCAN_RUNNING)
+  {
+    result = OWLINK_SCAN_RUNNING;
+  }
+  else if (s_scan_state == ESP_SCAN_DONE)
+  {
+    result = OWLINK_SCAN_DONE;
+  }
+  else
+  {
+    result = OWLINK_SCAN_FAILED;
+  }
+  portEXIT_CRITICAL(&s_mux);
+
+  return result;
+}
+
+static bool esp_scan_entry(void *ctx, uint16_t index, owlink_scan_entry_t *out)
+{
+  bool found;
+
+  (void)ctx;
+  portENTER_CRITICAL(&s_mux);
+  found = index < s_scan_count;
+  if (found)
+  {
+    *out = s_scan[index];
+  }
+  portEXIT_CRITICAL(&s_mux);
+
+  return found;
 }
 
 static void esp_link_status(void *ctx, owlink_link_status_t *out)
@@ -356,6 +535,9 @@ owlink_result_t owlink_esp_idf_port(owlink_port_t *port)
       port->now_ms = esp_now_ms;
       port->rand32 = esp_rand32;
       port->info = esp_info;
+      port->scan_start = esp_scan_start;
+      port->scan_poll = esp_scan_poll;
+      port->scan_entry = esp_scan_entry;
     }
   }
 

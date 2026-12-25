@@ -6,4 +6,8 @@
 #define WIFI_SSID "YOUR_WIFI_SSID"
 #define WIFI_PASSWORD "YOUR_WIFI_PASSWORD"
 
+/* Optional: a second network. The manager scans and joins the stronger of the two it sees. */
+#define WIFI_SSID2 ""
+#define WIFI_PASSWORD2 ""
+
 #endif

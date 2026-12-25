@@ -252,6 +252,61 @@ static uint32_t fp_rand32(void *ctx)
   return s_rand;
 }
 
+/* The fake scan (S36 on): the port's results, what scan_poll() answers, and whether
+ * scan_start() starts one. */
+#define MAX_SCAN 16
+static owlink_scan_entry_t s_scan[MAX_SCAN];
+static int s_scan_count;
+static bool s_scan_start_ok;
+static owlink_scan_poll_t s_scan_poll;
+static int s_calls_scan_start;
+static int s_calls_scan_poll;
+
+static bool fp_scan_start(void *ctx)
+{
+  (void)ctx;
+  port_call();
+  s_calls_scan_start++;
+  log_add("scan;");
+  arm_lock_failure();
+  return s_scan_start_ok;
+}
+
+static owlink_scan_poll_t fp_scan_poll(void *ctx)
+{
+  (void)ctx;
+  port_call();
+  s_calls_scan_poll++;
+  return s_scan_poll;
+}
+
+static bool fp_scan_entry(void *ctx, uint16_t index, owlink_scan_entry_t *out)
+{
+  bool found = (int)index < s_scan_count;
+
+  (void)ctx;
+  port_call();
+  if (found)
+  {
+    *out = s_scan[index];
+  }
+  return found;
+}
+
+/* A scan result: @p ssid at @p rssi dBm. */
+static void scan_add(const char *ssid, int16_t rssi)
+{
+  if (s_scan_count < MAX_SCAN)
+  {
+    memset(&s_scan[s_scan_count], 0, sizeof(s_scan[0]));
+    (void)snprintf(s_scan[s_scan_count].ssid, sizeof(s_scan[0].ssid), "%s", ssid);
+    s_scan[s_scan_count].bssid[5] = (uint8_t)s_scan_count;
+    s_scan[s_scan_count].rssi_dbm = rssi;
+    s_scan[s_scan_count].channel = 6U;
+    s_scan_count++;
+  }
+}
+
 /* The manager's lock (owlink_set_lock()): taking it twice, or giving back one not held,
  * is an error. S32 makes it fail on demand (a failed take holds nothing). */
 static bool fp_lock(void *arg, bool lock)
@@ -456,6 +511,11 @@ static void reset_at(const owlink_config_t *cfg, uint32_t clock)
   s_set_network_in_disconnected = NULL;
   s_reuse_buffer_in_disconnected = false;
   s_reuse_saw_copy = false;
+  s_scan_count = 0;
+  s_scan_start_ok = true;
+  s_scan_poll = OWLINK_SCAN_DONE;
+  s_calls_scan_start = 0;
+  s_calls_scan_poll = 0;
   ASSERT_EQ(owlink_init(&s_mgr, &port, cfg, "TestNet", "secret-pass"), OWLINK_OK);
   after_init();
 }
@@ -470,6 +530,28 @@ static void reset_networks(const owlink_config_t *cfg, const owlink_network_t *n
                            uint8_t count)
 {
   owlink_port_t port = fake_port();
+
+  reset(cfg);
+  ASSERT_EQ(owlink_init_networks(&s_mgr, &port, cfg, networks, count), OWLINK_OK);
+  after_init();
+}
+
+/* The fake port with the fake scan. */
+static owlink_port_t scan_port(void)
+{
+  owlink_port_t port = fake_port();
+
+  port.scan_start = fp_scan_start;
+  port.scan_poll = fp_scan_poll;
+  port.scan_entry = fp_scan_entry;
+  return port;
+}
+
+/* A fresh manager on the scanning port with a list of networks (no scan results yet). */
+static void reset_scan(const owlink_config_t *cfg, const owlink_network_t *networks,
+                       uint8_t count)
+{
+  owlink_port_t port = scan_port();
 
   reset(cfg);
   ASSERT_EQ(owlink_init_networks(&s_mgr, &port, cfg, networks, count), OWLINK_OK);
@@ -1141,23 +1223,29 @@ static void test_S24_events(void)
   static const char *const names[OWLINK_EVENT_COUNT] = {
       "STARTED", "JOINING",         "CONNECTED",     "LINK_INTERRUPTED",
       "FAILED",  "RADIO_RESTARTED", "INTERFACE_OFF", "STOPPED", "DISCONNECTED",
-      "NETWORK_CHANGED"};
+      "NETWORK_CHANGED", "SCANNING"};
+  static const owlink_network_t two[2] = {{"TestNet", "secret-pass"}, {"NetB", NULL}};
   owlink_config_t cfg;
   int id;
 
+  /* Two networks with STRONGEST on the scanning port, so the first join comes after a scan
+   * (TestNet is seen, NetB isn't). */
   ASSERT_EQ(owlink_config_defaults(&cfg), OWLINK_OK);
   cfg.join_timeout_ms = 1000U;
   cfg.restart_after_failures = 1U;
-  reset(&cfg);
+  cfg.select = (uint8_t)OWLINK_SELECT_STRONGEST;
+  reset_scan(&cfg, two, 2U);
+  scan_add("TestNet", -40);
   connect_now();
-  ASSERT_EQ(s_event_count, 3);
+  ASSERT_EQ(s_event_count, 4);
   check_event(&s_events[0], OWLINK_EVENT_STARTED, OWLINK_REASON_NONE, 0, 0U);
-  check_event(&s_events[1], OWLINK_EVENT_JOINING, OWLINK_REASON_NONE, 0, 0U);
-  check_event(&s_events[2], OWLINK_EVENT_CONNECTED, OWLINK_REASON_NONE, 0, 0U);
+  check_event(&s_events[1], OWLINK_EVENT_SCANNING, OWLINK_REASON_NONE, 0, 0U);
+  check_event(&s_events[2], OWLINK_EVENT_JOINING, OWLINK_REASON_NONE, 0, 0U);
+  check_event(&s_events[3], OWLINK_EVENT_CONNECTED, OWLINK_REASON_NONE, 0, 0U);
 
   set_link(OWLINK_LINK_NO_IP, OWLINK_REASON_NONE, 2);
   advance(60U);
-  check_event(&s_events[3], OWLINK_EVENT_DISCONNECTED, OWLINK_REASON_IP_LOST, 0,
+  check_event(&s_events[4], OWLINK_EVENT_DISCONNECTED, OWLINK_REASON_IP_LOST, 0,
               0U);
   check_event(last_event(), OWLINK_EVENT_LINK_INTERRUPTED, OWLINK_REASON_IP_LOST,
               0, 0U);
@@ -1174,8 +1262,10 @@ static void test_S24_events(void)
               OWLINK_EVENT_RADIO_RESTARTED, OWLINK_REASON_NONE, 0, 0U);
   ASSERT_TRUE(strstr(s_log, "restart;cb:RADIO_RESTARTED;") != NULL);
 
-  /* A failure that doesn't escalate, then the interface off when the backoff ends. */
-  advance(60U);
+  /* A failure that doesn't escalate, then the interface off when the backoff ends (after the
+   * restart the round starts over: SCANNING, then JOINING). */
+  advance(110U);
+  ASSERT_EQ(state(), OWLINK_STATE_JOINING);
   set_link(OWLINK_LINK_FAILED, OWLINK_REASON_AUTH_FAILED, 202);
   advance(60U);
   set_link(OWLINK_LINK_OFF, OWLINK_REASON_NONE, 0);
@@ -2015,6 +2105,9 @@ static void test_S20_init_and_config(void)
   ASSERT_EQ(cfg.jitter_pct, 50);
   ASSERT_EQ(cfg.restart_after_failures, 5);
   ASSERT_EQ(cfg.leave_timeout_ms, 300);
+  ASSERT_EQ(cfg.select, OWLINK_SELECT_ORDER);
+  ASSERT_FALSE(cfg.prefer_last);
+  ASSERT_EQ(cfg.scan_timeout_ms, 10000);
 
   ASSERT_EQ(owlink_init(&m, &port, NULL, "TestNet", NULL), OWLINK_OK);
   ASSERT_EQ(m.cfg.poll_period_ms, cfg.poll_period_ms);
@@ -2927,15 +3020,15 @@ static bool is_pattern(const owlink_t *m)
 /* S33: every function's result codes, in the order it checks (docs/api.md); C only. */
 static void test_S33_result_codes(void)
 {
-  static const char *const names[14] = {
+  static const char *const names[15] = {
       "OK",         "ERR_NULL", "ERR_NOT_INIT", "ERR_SSID",         "ERR_PASSWORD",
       "ERR_NETWORKS", "ERR_CONFIG", "ERR_PORT",  "ERR_LOCK",         "ERR_UNLOCK",
-      "ERR_NOT_CONNECTED", "ERR_STALE", "ERR_UNSUPPORTED", "ERR_PLATFORM"};
-  static const owlink_result_t codes[14] = {
+      "ERR_NOT_CONNECTED", "ERR_STALE", "ERR_UNSUPPORTED", "ERR_PLATFORM", "ERR_NO_ENTRY"};
+  static const owlink_result_t codes[15] = {
       OWLINK_OK,          OWLINK_ERR_NULL,     OWLINK_ERR_NOT_INIT, OWLINK_ERR_SSID,
       OWLINK_ERR_PASSWORD, OWLINK_ERR_NETWORKS, OWLINK_ERR_CONFIG,   OWLINK_ERR_PORT,
       OWLINK_ERR_LOCK,    OWLINK_ERR_UNLOCK,   OWLINK_ERR_NOT_CONNECTED, OWLINK_ERR_STALE,
-      OWLINK_ERR_UNSUPPORTED, OWLINK_ERR_PLATFORM};
+      OWLINK_ERR_UNSUPPORTED, OWLINK_ERR_PLATFORM, OWLINK_ERR_NO_ENTRY};
   static const owlink_network_t two[2] = {{"NetA", "pass-a"}, {"NetB", "pass-b"}};
   /* A good entry, then a bad password, then a bad SSID: the first bad one counts. */
   static const owlink_network_t bad_entries[3] = {
@@ -2954,14 +3047,14 @@ static void test_S33_result_codes(void)
   int mode;
   int i;
 
-  /* owlink_result_name(): the numbers are fixed (OWLINK_OK 0, then 1 to 13 as listed); each
+  /* owlink_result_name(): the numbers are fixed (OWLINK_OK 0, then 1 to 14 as listed); each
    * name is the constant's without OWLINK_; "?" out of range, a negative value too. */
-  for (i = 0; i < 14; i++)
+  for (i = 0; i < 15; i++)
   {
     ASSERT_EQ(codes[i], i);
     ASSERT_TRUE(strcmp(owlink_result_name(codes[i]), names[i]) == 0);
   }
-  ASSERT_TRUE(strcmp(owlink_result_name((owlink_result_t)14), "?") == 0);
+  ASSERT_TRUE(strcmp(owlink_result_name((owlink_result_t)15), "?") == 0);
   ASSERT_TRUE(strcmp(owlink_result_name((owlink_result_t)-1), "?") == 0);
 
   /* owlink_config_defaults(). */
@@ -3443,6 +3536,539 @@ static void test_S35_blocking_take(void)
   ASSERT_LOCKING();
 }
 
+/*=======================================================================================
+ * Choosing the network (S36 to S40)
+ *=======================================================================================*/
+
+/* The defaults with @p select and @p prefer_last. */
+static owlink_config_t policy(owlink_select_t select, bool prefer_last)
+{
+  owlink_config_t cfg;
+
+  ASSERT_EQ(owlink_config_defaults(&cfg), OWLINK_OK);
+  cfg.select = (uint8_t)select;
+  cfg.prefer_last = prefer_last;
+  return cfg;
+}
+
+/* Run until the next join starts (bounded). */
+static void run_until_join(void)
+{
+  int joins = s_calls_join;
+  int guard = 0;
+
+  while ((s_calls_join == joins) && (guard < 2000))
+  {
+    advance(50U);
+    guard++;
+  }
+  ASSERT_TRUE(s_calls_join > joins);
+}
+
+/* The join in progress fails (AP_NOT_FOUND, which never escalates), then the next join. */
+static void fail_and_rejoin(void)
+{
+  set_link(OWLINK_LINK_FAILED, OWLINK_REASON_AP_NOT_FOUND, 201);
+  advance(60U);
+  ASSERT_EQ(last_event()->id, OWLINK_EVENT_FAILED);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  run_until_join();
+}
+
+/* Join @p k (from 0) went to @p ssid. */
+static bool joined(int k, const char *ssid)
+{
+  return (k >= 0) && (k < s_calls_join) && (k < MAX_JOINS) && ssid_is(s_join_ssid[k], ssid);
+}
+
+/* STRONGEST (and @p prefer_last) over a scan of NetB -70 and NetC -50 (NetA unseen): NetC's
+ * join fails, then NetB connects. */
+static void connect_b_after_c(bool prefer_last)
+{
+  owlink_config_t cfg = policy(OWLINK_SELECT_STRONGEST, prefer_last);
+
+  reset_scan(&cfg, s_three, 3U);
+  scan_add("NetB", -70);
+  scan_add("NetC", -50);
+  join_now();
+  ASSERT_TRUE(joined(0, "NetC"));
+  fail_and_rejoin();
+  ASSERT_TRUE(joined(1, "NetB"));
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_TRUE(ssid_is(status().ssid, "NetB"));
+}
+
+static void test_S36_choose_by_scan(void)
+{
+  owlink_config_t cfg;
+  int scans;
+
+  /* STRONGEST: a scan first, then NetC (-50), NetB (-70), NetA (unseen); every network tried,
+   * a new round scans again. STARTED and SCANNING name the list's first, JOINING the chosen. */
+  cfg = policy(OWLINK_SELECT_STRONGEST, false);
+  reset_scan(&cfg, s_three, 3U);
+  scan_add("NetB", -70);
+  scan_add("NetC", -50);
+  join_now();
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_EQ(state(), OWLINK_STATE_JOINING);
+  check_join(0, "NetC", NULL);
+  ASSERT_TRUE(ssid_is(first_event(OWLINK_EVENT_STARTED)->ssid, "NetA"));
+  ASSERT_TRUE(ssid_is(first_event(OWLINK_EVENT_SCANNING)->ssid, "NetA"));
+  ASSERT_TRUE(ssid_is(first_event(OWLINK_EVENT_JOINING)->ssid, "NetC"));
+  ASSERT_TRUE(ssid_is(status().ssid, "NetC"));
+  ASSERT_EQ(status().network, 2);
+  fail_and_rejoin();
+  fail_and_rejoin();
+  ASSERT_EQ(s_calls_scan_start, 1);
+  check_join(1, "NetB", "pass-b");
+  check_join(2, "NetA", "pass-a");
+  fail_and_rejoin();
+  ASSERT_EQ(s_calls_scan_start, 2);
+  check_join(3, "NetC", NULL);
+  ASSERT_EQ(count_events(OWLINK_EVENT_SCANNING), 2);
+  ASSERT_EQ(status().counters.failures, 3);
+  ASSERT_TRUE(ssid_is(status().failure_ssid, "NetA"));
+
+  /* SEEN: the same scan, the seen networks in list order (NetB, NetC), then NetA. */
+  cfg = policy(OWLINK_SELECT_SEEN, false);
+  reset_scan(&cfg, s_three, 3U);
+  scan_add("NetB", -70);
+  scan_add("NetC", -50);
+  join_now();
+  fail_and_rejoin();
+  fail_and_rejoin();
+  ASSERT_TRUE(joined(0, "NetB"));
+  ASSERT_TRUE(joined(1, "NetC"));
+  ASSERT_TRUE(joined(2, "NetA"));
+  ASSERT_EQ(s_calls_scan_start, 1);
+
+  /* prefer_last: NetB connected last, so after stop() and start() it goes first, with no
+   * scan; when its join fails, a scan and the strongest untried, NetC. */
+  connect_b_after_c(true);
+  ASSERT_EQ(owlink_stop(&s_mgr), OWLINK_OK);
+  advance(60U);
+  scans = s_calls_scan_start;
+  join_now();
+  ASSERT_EQ(s_calls_scan_start, scans);
+  ASSERT_TRUE(joined(s_calls_join - 1, "NetB"));
+  fail_and_rejoin();
+  ASSERT_EQ(s_calls_scan_start, scans + 1);
+  ASSERT_TRUE(joined(s_calls_join - 1, "NetC"));
+
+  /* A change of networks forgets the last connected: the same list again, and the first join
+   * comes from a scan (NetC), not NetB. */
+  connect_b_after_c(true);
+  scans = s_calls_scan_start;
+  ASSERT_EQ(owlink_set_networks(&s_mgr, s_three, 3U), OWLINK_OK);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  run_until_join();
+  ASSERT_EQ(first_event(OWLINK_EVENT_NETWORK_CHANGED) != NULL, true);
+  ASSERT_EQ(s_calls_scan_start, scans + 1);
+  ASSERT_TRUE(joined(s_calls_join - 1, "NetC"));
+  ASSERT_LOCKING();
+}
+
+static void test_S37_rounds(void)
+{
+  static const owlink_network_t two[2] = {{"NetA", "pass-a"}, {"NetB", "pass-b"}};
+  static const char *const s29_order[6] = {"NetA", "NetB", "NetC", "NetA", "NetB", "NetC"};
+  owlink_config_t cfg;
+  int scans;
+  int i;
+  int k;
+
+  /* Connected to NetB: a drop retries NetB with no scan; when that join fails, a scan and the
+   * strongest untried (NetC: NetB is tried in this round). */
+  connect_b_after_c(false);
+  scans = s_calls_scan_start;
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  check_event(last_event(), OWLINK_EVENT_FAILED, OWLINK_REASON_LINK_LOST, 0, 500U);
+  run_until_join();
+  ASSERT_EQ(s_calls_scan_start, scans);
+  ASSERT_TRUE(joined(s_calls_join - 1, "NetB"));
+  fail_and_rejoin();
+  ASSERT_EQ(s_calls_scan_start, scans + 1);
+  ASSERT_TRUE(joined(s_calls_join - 1, "NetC"));
+
+  /* NO_TRAFFIC on NetB: the next choice excludes NetB, with prefer_last too. */
+  for (i = 0; i < 2; i++)
+  {
+    connect_b_after_c(i == 1);
+    ASSERT_EQ(owlink_report_no_traffic(&s_mgr, status().connection), OWLINK_OK);
+    advance(60U);
+    check_event(last_event(), OWLINK_EVENT_FAILED, OWLINK_REASON_NO_TRAFFIC, 0, 500U);
+    set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+    run_until_join();
+    ASSERT_TRUE(joined(s_calls_join - 1, "NetC"));
+  }
+
+  /* Connected, then the interface off past the backoff: INTERFACE_OFF starts a new round, so
+   * the next join comes from a scan (NetC), not the plain retry of NetB. */
+  connect_b_after_c(false);
+  scans = s_calls_scan_start;
+  set_link(OWLINK_LINK_OFF, OWLINK_REASON_NONE, 0);
+  advance(1000U);
+  ASSERT_TRUE(first_event(OWLINK_EVENT_INTERFACE_OFF) != NULL);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  run_until_join();
+  ASSERT_EQ(s_calls_scan_start, scans + 1);
+  ASSERT_TRUE(joined(s_calls_join - 1, "NetC"));
+
+  /* A STARTING timeout, then BACKOFF: the round is fresh (a scan, NetC). */
+  cfg = policy(OWLINK_SELECT_STRONGEST, false);
+  reset_scan(&cfg, s_three, 3U);
+  scan_add("NetB", -70);
+  scan_add("NetC", -50);
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  set_link(OWLINK_LINK_OFF, OWLINK_REASON_NONE, 0);
+  advance(5100U);
+  ASSERT_EQ(state(), OWLINK_STATE_BACKOFF);
+  ASSERT_EQ(status().counters.failures_by_reason[OWLINK_REASON_DRIVER_ERROR], 1);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  run_until_join();
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_TRUE(joined(0, "NetC"));
+
+  /* ORDER with prefer_last, before anything connected: S29's order exactly (A, B, C, A, B,
+   * then C after the radio restart), the same as ORDER alone. */
+  for (i = 0; i < 2; i++)
+  {
+    cfg = policy(OWLINK_SELECT_ORDER, i == 1);
+    cfg.join_timeout_ms = 1000U;
+    reset_networks(&cfg, s_three, 3U);
+    join_now();
+    set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 1);
+    run_failures(5U);
+    run_restarts(1);
+    run_until_join();
+    ASSERT_EQ(s_calls_join, 6);
+    for (k = 0; k < 6; k++)
+    {
+      ASSERT_TRUE(joined(k, s29_order[k]));
+    }
+  }
+
+  /* RADIO_RESTARTED starts a new round: a scan again. */
+  cfg = policy(OWLINK_SELECT_STRONGEST, false);
+  cfg.join_timeout_ms = 1000U;
+  cfg.restart_after_failures = 1U;
+  reset_scan(&cfg, s_three, 3U);
+  scan_add("NetB", -70);
+  scan_add("NetC", -50);
+  join_now();
+  set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 1);
+  run_restarts(1);
+  run_until_join();
+  ASSERT_EQ(s_calls_scan_start, 2);
+  ASSERT_TRUE(joined(s_calls_join - 1, "NetC"));
+
+  /* No scan when only one untried network is left: NetA connected, then dropped, its plain
+   * retry fails: NetB, with no scan. */
+  cfg = policy(OWLINK_SELECT_STRONGEST, false);
+  reset_scan(&cfg, two, 2U);
+  scan_add("NetA", -50);
+  join_now();
+  ASSERT_TRUE(joined(0, "NetA"));
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  run_until_join();
+  ASSERT_TRUE(joined(1, "NetA"));
+  fail_and_rejoin();
+  ASSERT_TRUE(joined(2, "NetB"));
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_LOCKING();
+}
+
+static void test_S38_no_scan(void)
+{
+  static const owlink_network_t one[1] = {{"NetA", "pass-a"}};
+  owlink_config_t cfg;
+  uint64_t in_state;
+  int leaves;
+
+  /* One network: no scan, even with STRONGEST. ORDER on a scanning port: no scan. */
+  cfg = policy(OWLINK_SELECT_STRONGEST, false);
+  reset_scan(&cfg, one, 1U);
+  join_now();
+  ASSERT_EQ(s_calls_scan_start, 0);
+  ASSERT_EQ(state(), OWLINK_STATE_JOINING);
+  cfg = policy(OWLINK_SELECT_ORDER, false);
+  reset_scan(&cfg, s_three, 3U);
+  join_now();
+  ASSERT_EQ(s_calls_scan_start, 0);
+  ASSERT_TRUE(joined(0, "NetA"));
+
+  /* STRONGEST on a port that can't scan: list order, no SCANNING. */
+  cfg = policy(OWLINK_SELECT_STRONGEST, false);
+  reset_networks(&cfg, s_three, 3U);
+  join_now();
+  fail_and_rejoin();
+  ASSERT_TRUE(joined(0, "NetA"));
+  ASSERT_TRUE(joined(1, "NetB"));
+  ASSERT_EQ(count_events(OWLINK_EVENT_SCANNING), 0);
+
+  /* A scan that can't start: list order for the round (no second try), no failure. */
+  cfg = policy(OWLINK_SELECT_STRONGEST, false);
+  reset_scan(&cfg, s_three, 3U);
+  scan_add("NetC", -50);
+  s_scan_start_ok = false;
+  join_now();
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_EQ(count_events(OWLINK_EVENT_SCANNING), 0);
+  ASSERT_TRUE(joined(0, "NetA"));
+  ASSERT_EQ(status().counters.failures, 0);
+  fail_and_rejoin();
+  ASSERT_TRUE(joined(1, "NetB"));
+  ASSERT_EQ(s_calls_scan_start, 1);
+
+  /* A scan that fails: SCANNING, then list order, no failure. */
+  reset_scan(&cfg, s_three, 3U);
+  scan_add("NetC", -50);
+  s_scan_poll = OWLINK_SCAN_FAILED;
+  join_now();
+  ASSERT_EQ(count_events(OWLINK_EVENT_SCANNING), 1);
+  ASSERT_TRUE(joined(0, "NetA"));
+  ASSERT_EQ(status().counters.failures, 0);
+
+  /* A scan that never ends: at scan_timeout_ms, list order; the wait never passes it. */
+  cfg.scan_timeout_ms = 1000U;
+  reset_scan(&cfg, s_three, 3U);
+  scan_add("NetC", -50);
+  s_scan_poll = OWLINK_SCAN_RUNNING;
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_SCANNING);
+  in_state = status().time_in_state_ms;
+  s_clock += 990U - (uint32_t)in_state;
+  ASSERT_TRUE(owlink_poll(&s_mgr) <= 10U);
+  advance(20U);
+  ASSERT_EQ(state(), OWLINK_STATE_JOINING);
+  ASSERT_TRUE(joined(0, "NetA"));
+  ASSERT_EQ(status().counters.failures, 0);
+
+  /* During SCANNING: the status shows the latest network; the interface off is FAILED
+   * DRIVER_ERROR with no leave(), and the next choice scans again. */
+  cfg = policy(OWLINK_SELECT_STRONGEST, false);
+  reset_scan(&cfg, s_three, 3U);
+  scan_add("NetC", -50);
+  s_scan_poll = OWLINK_SCAN_RUNNING;
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_SCANNING);
+  ASSERT_TRUE(ssid_is(status().ssid, "NetA"));
+  leaves = s_calls_leave;
+  set_link(OWLINK_LINK_OFF, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  check_event(last_event(), OWLINK_EVENT_FAILED, OWLINK_REASON_DRIVER_ERROR, 0, 500U);
+  ASSERT_EQ(s_calls_leave, leaves);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  s_scan_poll = OWLINK_SCAN_DONE;
+  run_until_join();
+  ASSERT_EQ(s_calls_scan_start, 2);
+  ASSERT_TRUE(joined(0, "NetC"));
+
+  /* stop() and a change of networks during SCANNING: leave(), and no FAILED. */
+  reset_scan(&cfg, s_three, 3U);
+  s_scan_poll = OWLINK_SCAN_RUNNING;
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(owlink_stop(&s_mgr), OWLINK_OK);
+  advance(60U);
+  ASSERT_EQ(last_event()->id, OWLINK_EVENT_STOPPED);
+  ASSERT_EQ(s_calls_leave, 1);
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  advance(110U);
+  ASSERT_EQ(state(), OWLINK_STATE_SCANNING);
+  ASSERT_EQ(owlink_set_networks(&s_mgr, s_three, 3U), OWLINK_OK);
+  advance(60U);
+  ASSERT_TRUE(first_event(OWLINK_EVENT_NETWORK_CHANGED) != NULL);
+  ASSERT_EQ(s_calls_leave, 2);
+  ASSERT_EQ(count_events(OWLINK_EVENT_FAILED), 0);
+  ASSERT_LOCKING();
+}
+
+static void test_S39_scan_config_and_view(void)
+{
+  owlink_config_t cfg;
+  owlink_port_t port;
+  owlink_t m;
+  owlink_scan_entry_t entry;
+
+  /* A policy out of range, or a policy that scans without a scan timeout: OWLINK_ERR_CONFIG.
+   * ORDER (prefer_last too) needs no scan timeout. */
+  port = scan_port();
+  cfg = policy(OWLINK_SELECT_ORDER, false);
+  cfg.select = (uint8_t)OWLINK_SELECT_COUNT;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg = policy(OWLINK_SELECT_STRONGEST, false);
+  cfg.scan_timeout_ms = 0U;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg = policy(OWLINK_SELECT_SEEN, false);
+  cfg.scan_timeout_ms = 0U;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg = policy(OWLINK_SELECT_ORDER, true);
+  cfg.scan_timeout_ms = 0U;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+
+  /* The scan functions all or none: OWLINK_ERR_PORT. */
+  port = scan_port();
+  port.scan_start = NULL;
+  ASSERT_EQ(owlink_init(&m, &port, NULL, "NetA", "pass-a"), OWLINK_ERR_PORT);
+  port = scan_port();
+  port.scan_poll = NULL;
+  ASSERT_EQ(owlink_init(&m, &port, NULL, "NetA", "pass-a"), OWLINK_ERR_PORT);
+  port = scan_port();
+  port.scan_entry = NULL;
+  ASSERT_EQ(owlink_init(&m, &port, NULL, "NetA", "pass-a"), OWLINK_ERR_PORT);
+
+  /* The application's view: the port's results; OWLINK_ERR_NO_ENTRY past the last (zeroed);
+   * OWLINK_ERR_UNSUPPORTED without a scanning port; OWLINK_ERR_NULL and OWLINK_ERR_NOT_INIT. */
+  cfg = policy(OWLINK_SELECT_STRONGEST, false);
+  reset_scan(&cfg, s_three, 3U);
+  scan_add("NetB", -70);
+  ASSERT_EQ(owlink_get_scan_entry(&s_mgr, 0U, &entry), OWLINK_OK);
+  ASSERT_TRUE(ssid_is(entry.ssid, "NetB"));
+  ASSERT_EQ(entry.rssi_dbm, -70);
+  ASSERT_EQ(entry.channel, 6);
+  memset(&entry, 0xA5, sizeof(entry));
+  ASSERT_EQ(owlink_get_scan_entry(&s_mgr, 1U, &entry), OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(entry.rssi_dbm, 0);
+  ASSERT_TRUE(ssid_is(entry.ssid, ""));
+  ASSERT_EQ(owlink_get_scan_entry(&s_mgr, 0U, NULL), OWLINK_ERR_NULL);
+  ASSERT_EQ(owlink_get_scan_entry(NULL, 0U, &entry), OWLINK_ERR_NULL);
+  memset(&m, 0, sizeof(m));
+  ASSERT_EQ(owlink_get_scan_entry(&m, 0U, &entry), OWLINK_ERR_NOT_INIT);
+  reset(NULL);
+  ASSERT_EQ(owlink_get_scan_entry(&s_mgr, 0U, &entry), OWLINK_ERR_UNSUPPORTED);
+  ASSERT_EQ(s_lock_errors, 0);
+}
+
+static void test_S40_scan_commits_retried(void)
+{
+  owlink_config_t cfg = policy(OWLINK_SELECT_STRONGEST, false);
+
+  /* SCANNING's commit fails (the take after scan_start()): retried alone, one scan_start(). */
+  reset_scan(&cfg, s_three, 3U);
+  scan_add("NetB", -70);
+  scan_add("NetC", -50);
+  s_scan_poll = OWLINK_SCAN_RUNNING;
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(10U);
+  s_lock_fail_after_port = true;
+  advance(200U);
+  ASSERT_EQ(state(), OWLINK_STATE_SCANNING);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_EQ(count_events(OWLINK_EVENT_SCANNING), 1);
+  ASSERT_TRUE(status().counters.lock_failures >= 1U);
+
+  /* JOINING's commit fails after the choice: the retry keeps the chosen network. */
+  s_lock_fail_after_port = true;
+  s_scan_poll = OWLINK_SCAN_DONE;
+  advance(200U);
+  ASSERT_EQ(state(), OWLINK_STATE_JOINING);
+  ASSERT_EQ(s_calls_join, 1);
+  check_join(0, "NetC", NULL);
+  ASSERT_TRUE(ssid_is(status().ssid, "NetC"));
+  ASSERT_TRUE(ssid_is(last_event()->ssid, "NetC"));
+  ASSERT_EQ(count_events(OWLINK_EVENT_JOINING), 1);
+
+  /* FAILED's commit from SCANNING (the interface off) fails: retried alone. */
+  reset_scan(&cfg, s_three, 3U);
+  s_scan_poll = OWLINK_SCAN_RUNNING;
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_SCANNING);
+  set_link(OWLINK_LINK_OFF, OWLINK_REASON_NONE, 0);
+  fail_take_at(2);
+  advance(60U);
+  advance(100U);
+  ASSERT_EQ(state(), OWLINK_STATE_BACKOFF);
+  ASSERT_EQ(count_events(OWLINK_EVENT_FAILED), 1);
+  ASSERT_EQ(status().counters.failures_by_reason[OWLINK_REASON_DRIVER_ERROR], 1);
+  ASSERT_TRUE(status().counters.lock_failures >= 1U);
+  ASSERT_LOCKING();
+}
+
+/* A scan result for the buffer tests: BSSID ending in @p id, at @p rssi dBm. */
+static owlink_scan_entry_t scan_result(uint8_t id, int16_t rssi)
+{
+  owlink_scan_entry_t entry;
+
+  memset(&entry, 0, sizeof(entry));
+  entry.bssid[5] = id;
+  entry.rssi_dbm = rssi;
+  return entry;
+}
+
+static void test_M10_scan_buffer(void)
+{
+  static const char text33[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456"; /* 33 bytes, then NUL */
+  const uint8_t *raw33 = (const uint8_t *)text33;
+  owlink_scan_entry_t buf[3];
+  owlink_scan_entry_t entry;
+  uint16_t count = 0U;
+
+  /* One entry per BSSID: a weaker repeat is dropped, a stronger one replaces it. */
+  entry = scan_result(1U, -60);
+  owlink_scan_keep(buf, 3U, &count, &entry);
+  entry = scan_result(1U, -70);
+  owlink_scan_keep(buf, 3U, &count, &entry);
+  ASSERT_EQ(count, 1);
+  ASSERT_EQ(buf[0].rssi_dbm, -60);
+  entry = scan_result(1U, -50);
+  owlink_scan_keep(buf, 3U, &count, &entry);
+  ASSERT_EQ(count, 1);
+  ASSERT_EQ(buf[0].rssi_dbm, -50);
+
+  /* Full: a stronger result replaces the weakest; a weaker one is dropped. */
+  entry = scan_result(2U, -80);
+  owlink_scan_keep(buf, 3U, &count, &entry);
+  entry = scan_result(3U, -65);
+  owlink_scan_keep(buf, 3U, &count, &entry);
+  ASSERT_EQ(count, 3);
+  entry = scan_result(4U, -90);
+  owlink_scan_keep(buf, 3U, &count, &entry);
+  ASSERT_EQ(buf[1].bssid[5], 2);
+  entry = scan_result(5U, -55);
+  owlink_scan_keep(buf, 3U, &count, &entry);
+  ASSERT_EQ(count, 3);
+  ASSERT_EQ(buf[1].bssid[5], 5);
+  ASSERT_EQ(buf[1].rssi_dbm, -55);
+  ASSERT_EQ(buf[0].bssid[5], 1);
+  ASSERT_EQ(buf[2].bssid[5], 3);
+
+  /* The SSID: copied with its length, at most 32 bytes, always terminated. */
+  owlink_scan_set_ssid(&entry, (const uint8_t *)"NetA-and-more", 4U);
+  ASSERT_TRUE(ssid_is(entry.ssid, "NetA"));
+  owlink_scan_set_ssid(&entry, raw33, 33U);
+  ASSERT_EQ(strlen(entry.ssid), 32);
+  ASSERT_EQ(entry.ssid[31], '5');
+  owlink_scan_set_ssid(&entry, raw33, 0U);
+  ASSERT_TRUE(ssid_is(entry.ssid, ""));
+}
+
+static void test_M11_cyw43_scan_stale(void)
+{
+  /* No scan active: it may start. One still active (an abandoned scan): not before stale_ms
+   * after it started, then yes, also across the 2^32 wrap. */
+  ASSERT_TRUE(owlink_cyw43_scan_may_start(false, 0U, 0U, 10000U));
+  ASSERT_FALSE(owlink_cyw43_scan_may_start(true, 1000U, 10999U, 10000U));
+  ASSERT_TRUE(owlink_cyw43_scan_may_start(true, 1000U, 11000U, 10000U));
+  ASSERT_FALSE(owlink_cyw43_scan_may_start(true, UINT32_MAX - 100U, 9898U, 10000U));
+  ASSERT_TRUE(owlink_cyw43_scan_may_start(true, UINT32_MAX - 100U, 9899U, 10000U));
+}
+
 int main(void)
 {
   printf("OpenWiFiLink host tests\n");
@@ -3481,6 +4107,11 @@ int main(void)
   RUN(test_S33_result_codes);
   RUN(test_S34_port_without_open_networks);
   RUN(test_S35_blocking_take);
+  RUN(test_S36_choose_by_scan);
+  RUN(test_S37_rounds);
+  RUN(test_S38_no_scan);
+  RUN(test_S39_scan_config_and_view);
+  RUN(test_S40_scan_commits_retried);
   RUN(test_M01_esp_reasons);
   RUN(test_M02_esp_record);
   RUN(test_M03_arduino_esp32_one_time_retry);
@@ -3490,6 +4121,8 @@ int main(void)
   RUN(test_M07_esp_events_of_another_network);
   RUN(test_M08_cyw43_address_until_dhcp_confirms);
   RUN(test_M09_esp_leave_pending);
+  RUN(test_M10_scan_buffer);
+  RUN(test_M11_cyw43_scan_stale);
   RUN(test_C01_status_connected);
   RUN(test_C02_status_backoff);
   RUN(test_C03_status_failure_without_hint);

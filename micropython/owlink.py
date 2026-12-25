@@ -31,8 +31,9 @@ import sys
 import time
 
 # States
-IDLE, STARTING, JOINING, CONNECTED, RECOVERING, BACKOFF = range(6)
-STATE_NAMES = ("IDLE", "STARTING", "JOINING", "CONNECTED", "RECOVERING", "BACKOFF")
+IDLE, STARTING, JOINING, CONNECTED, RECOVERING, BACKOFF, SCANNING = range(7)
+STATE_NAMES = ("IDLE", "STARTING", "JOINING", "CONNECTED", "RECOVERING", "BACKOFF",
+               "SCANNING")
 
 # Reasons, kept apart from the state
 (NONE, AUTH_FAILED, AP_NOT_FOUND, ASSOC_FAILED, CONNECT_FAILED, DHCP_TIMEOUT, JOIN_TIMEOUT,
@@ -50,13 +51,26 @@ LINK_OFF, LINK_DOWN, LINK_JOINING, LINK_NO_IP, LINK_UP, LINK_FAILED, LINK_LEAVIN
 # CONNECTED also raises EVENT_DISCONNECTED first
 (EVENT_STARTED, EVENT_JOINING, EVENT_CONNECTED, EVENT_LINK_INTERRUPTED, EVENT_FAILED,
  EVENT_RADIO_RESTARTED, EVENT_INTERFACE_OFF, EVENT_STOPPED, EVENT_DISCONNECTED,
- EVENT_NETWORK_CHANGED) = range(10)
+ EVENT_NETWORK_CHANGED, EVENT_SCANNING) = range(11)
 EVENT_NAMES = ("STARTED", "JOINING", "CONNECTED", "LINK_INTERRUPTED", "FAILED",
                "RADIO_RESTARTED", "INTERFACE_OFF", "STOPPED", "DISCONNECTED",
-               "NETWORK_CHANGED")
+               "NETWORK_CHANGED", "SCANNING")
 # The state each event enters (EVENT_DISCONNECTED enters none)
 _EVENT_STATES = (STARTING, JOINING, CONNECTED, RECOVERING, BACKOFF, STARTING, STARTING, IDLE,
-                 None, STARTING)
+                 None, STARTING, SCANNING)
+
+# How the next network is chosen (select=): list order (the default); a scan first, then the
+# networks seen strongest first, or in list order; the unseen ones (hidden too) after them
+SELECT_ORDER, SELECT_STRONGEST, SELECT_SEEN = range(3)
+
+# A link's scan_poll(): running, done (its results count) or failed
+SCAN_RUNNING, SCAN_DONE, SCAN_FAILED = range(3)
+
+# A round's scan: none yet, done (its results count) or of no use (list order)
+_ROUND_SCAN_NONE, _ROUND_SCAN_DONE, _ROUND_SCAN_UNUSED = range(3)
+
+# The most scan results read for one choice (a link's buffer holds far fewer)
+_SELECT_ENTRIES_MAX = 64
 
 
 class Event:
@@ -68,18 +82,19 @@ class Event:
       EVENT_FAILED (a failure: BACKOFF until retry_ms has passed), EVENT_RADIO_RESTARTED
       (repeated failures restarted the radio), EVENT_INTERFACE_OFF (the backoff ended with the
       interface off), EVENT_STOPPED (stop() carried out), EVENT_DISCONNECTED (left
-      CONNECTED: raised just before the event of the transition that left it) or
+      CONNECTED: raised just before the event of the transition that left it),
       EVENT_NETWORK_CHANGED (set_network() / set_networks() carried out while running:
-      STARTING, joining the new first network)
+      STARTING, on the new list) or EVENT_SCANNING (a scan before choosing the network)
     - reason: FAILED: the failure; LINK_INTERRUPTED: LINK_LOST (the driver rejoins) or
       IP_LOST (DHCP renews); DISCONNECTED: the reason of the event that follows
     - raw: FAILED (and the DISCONNECTED before it): the platform's own code
     - retry_ms: FAILED: time until the next attempt
     - connection: CONNECTED: the connection's number, for report_no_traffic() and
       report_traffic_ok(); every entry to CONNECTED gets a new one
-    - ssid: the network the event concerns: STARTED and NETWORK_CHANGED the one it joins
-      first; every other event the network the manager was on when the transition began
-      (FAILED the one that failed, STOPPED and a DISCONNECTED the one it left)
+    - ssid: the network the event concerns: STARTED and NETWORK_CHANGED the list's first,
+      JOINING the one joined; every other event the network the manager was on when the
+      transition began (FAILED the one that failed, STOPPED and a DISCONNECTED the one it
+      left)
     """
 
     def __init__(self, event_id, reason=NONE, raw=0, retry_ms=0, connection=0, ssid=None):
@@ -128,8 +143,11 @@ _FOLD_MS = 3600000
 # names, RuntimeError for the rest, ESP_FAIL among them (network_common.c)
 _ESP32_ERRORS = (OSError, RuntimeError)
 
-# The methods a link provides
+# The methods a link provides, and the optional scan (all three or none): scan_start() ->
+# bool, scan_poll() -> SCAN_*, scan_entry(i) -> a dict (ssid, bssid, rssi_dbm, channel, open)
+# or None past the last. None of the board links has it: wlan.scan() blocks
 _LINK_METHODS = ("join", "leave", "read", "radio_restart", "info")
+_SCAN_METHODS = ("scan_start", "scan_poll", "scan_entry")
 
 # ESP-IDF disconnect reasons, as MicroPython's ESP32 status() passes them on
 _ESP_ASSOC_LEAVE = 8
@@ -477,7 +495,8 @@ class OWLink:
                  join_timeout_ms=20000, recovery_timeout_ms=20000, backoff_base_ms=1000,
                  backoff_max_ms=30000, jitter_pct=50, restart_after_failures=5,
                  now_ms=None, ticks_diff=None, rand32=None, networks=None,
-                 leave_timeout_ms=300):
+                 leave_timeout_ms=300, select=SELECT_ORDER, prefer_last=False,
+                 scan_timeout_ms=10000):
         if networks is None:
             _check_credentials(ssid, password)
             networks = ((ssid, password),)
@@ -488,6 +507,13 @@ class OWLink:
         for name in _LINK_METHODS:
             if not hasattr(link, name):
                 raise ValueError("the link has no " + name + "()")
+        scan_methods = sum(1 for name in _SCAN_METHODS if getattr(link, name, None) is not None)
+        if scan_methods not in (0, len(_SCAN_METHODS)):
+            raise ValueError("the link has part of scan_start() / scan_poll() / scan_entry()")
+        if select not in (SELECT_ORDER, SELECT_STRONGEST, SELECT_SEEN):
+            raise ValueError("select is SELECT_ORDER, SELECT_STRONGEST or SELECT_SEEN")
+        if select != SELECT_ORDER and not 0 < scan_timeout_ms <= _MAX_TIMER_MS:
+            raise ValueError("scan_timeout_ms from 1 to 2^28 ms with a policy that scans")
         for value in (poll_period_ms, start_timeout_ms, join_timeout_ms, recovery_timeout_ms,
                       backoff_base_ms):
             if value <= 0:
@@ -514,6 +540,18 @@ class OWLink:
         self.jitter_pct = jitter_pct
         self.restart_after_failures = restart_after_failures
         self.leave_timeout_ms = leave_timeout_ms
+        self.select = select
+        self.prefer_last = prefer_last
+        self.scan_timeout_ms = scan_timeout_ms
+        self._can_scan = scan_methods != 0
+        # The choice of network with a policy or prefer_last (the C owlink_select.c): rounds
+        # that try each network at most once
+        self._tried = bytearray((_NETWORKS_MAX + 7) // 8)  # the networks tried in this round
+        self._round_scan = _ROUND_SCAN_NONE
+        self._plain_retry = False   # the next join retries _network_index
+        self._order_next = 0        # list order's next network
+        self._last_connected = None  # the network that last connected (forgotten on a change)
+        self._join_index = 0        # the network the latest join started on
         self._now = now_ms or time.ticks_ms
         self._ticks_diff = ticks_diff or time.ticks_diff
         self._rand32 = rand32 or _urandom32
@@ -548,7 +586,8 @@ class OWLink:
 
     @property
     def ssid(self):
-        """The network in use or tried next (read-only)."""
+        """The network in use, or tried next (with a choosing policy, the latest tried until
+        the next join chooses). Read-only."""
         return self._networks[self._network_index][0]
 
     def set_event_cb(self, cb):
@@ -609,6 +648,13 @@ class OWLink:
         self._poll_tick = tick
         self._wait_ms = wait
         return wait
+
+    def get_scan_entry(self, index):
+        """Result index of the link's latest (or current) scan: a dict with ssid, bssid,
+        rssi_dbm, channel and open; None past the last, or when the link can't scan."""
+        if not self._can_scan:
+            return None
+        return self.link.scan_entry(index)
 
     def is_connected(self):
         return self._state == CONNECTED
@@ -702,7 +748,12 @@ class OWLink:
         if from_state == CONNECTED:
             counters["disconnects"] += 1
         if event_id == EVENT_JOINING:
+            # The network the join started on (the same one in list order), tried in this
+            # round; a plain retry is used up
             counters["join_attempts"] += 1
+            self._network_index = self._join_index
+            self._mark(self._join_index)
+            self._plain_retry = False
         elif event_id == EVENT_CONNECTED:
             # Connected: the backoff starts over, and so does the escalation, unless this
             # connection follows a NO_TRAFFIC failure (a hung driver "connects" on every
@@ -711,6 +762,9 @@ class OWLink:
             if not self._traffic_unproven:
                 self._restartable = 0
             self._connection = 1 if self._connection >= _CONNECTION_MAX else self._connection + 1
+            self._new_round()  # a new round, this network tried in it
+            self._mark(self._network_index)
+            self._last_connected = self._network_index
             counters["last_connect_ms"] = now
             if from_state == JOINING:
                 counters["join_successes"] += 1
@@ -730,27 +784,41 @@ class OWLink:
             counters["failures"] += 1
             counters["failures_by_reason"][reason] += 1
             self._failure_network = self._network_index
-            if from_state == JOINING or reason == NO_TRAFFIC:
+            moves = from_state == JOINING or reason == NO_TRAFFIC
+            if self._rounds():
+                # In rounds the next join chooses: list order would go on from _order_next,
+                # and a failure after a connection (not NO_TRAFFIC) retries this network
+                index = self._network_index
+                self._order_next = (index + 1) % len(self._networks) if moves else index
+                self._plain_retry = (from_state in (CONNECTED, RECOVERING) and
+                                     reason != NO_TRAFFIC)
+            elif moves:
                 # A join that didn't connect, or a network that carries no traffic: the next
                 # one. A failure after a connection otherwise retries the same network first.
                 self._network_index = (self._network_index + 1) % len(self._networks)
         elif event_id == EVENT_RADIO_RESTARTED:
             counters["radio_restarts"] += 1
             self._restartable = 0
+            self._new_round()
+        elif event_id == EVENT_INTERFACE_OFF:
+            self._new_round()
         elif event_id == EVENT_STOPPED:
             # Stopped: the next start() begins with a fresh backoff and escalation count
             self._backoff_n = 0
             self._restartable = 0
             self._traffic_unproven = False
             self._network_index = 0  # the next start() begins with the first network
+            self._order_next = 0
             self._swap_networks()    # of a pending change of networks, carried out now
         elif event_id == EVENT_STARTED:
+            self._new_round()
             self._swap_networks()  # a pending change: it starts on the new list
         elif event_id == EVENT_NETWORK_CHANGED:
             # A new list: the backoff and the escalation start over; the counters stay
             self._backoff_n = 0
             self._restartable = 0
             self._traffic_unproven = False
+            self._new_round()
             self._swap_networks()
         # Read once, as the C core does: a callback that unsets itself during DISCONNECTED
         # still gets the rest of this transition's events, and none after
@@ -761,7 +829,8 @@ class OWLink:
                 cb(Event(EVENT_DISCONNECTED, reason, raw, ssid=ssid_before))
             cb(Event(event_id, reason, raw, retry_ms,
                      self._connection if event_id == EVENT_CONNECTED else 0,
-                     self.ssid if event_id in (EVENT_STARTED, EVENT_NETWORK_CHANGED)
+                     self.ssid if event_id in (EVENT_STARTED, EVENT_NETWORK_CHANGED,
+                                               EVENT_JOINING)
                      else ssid_before))
 
     def _swap_networks(self):
@@ -770,8 +839,95 @@ class OWLink:
         if self._pending_networks is not None:
             self._networks = self._pending_networks
             self._network_index = 0
+            self._order_next = 0
             self._failure_network = None
+            self._last_connected = None
+            self._new_round()
             self._pending_networks = None
+
+    # ---- The choice of network (the C owlink_select.c) ----
+
+    def _rounds(self):
+        """Joins go in rounds: a policy other than SELECT_ORDER, or prefer_last."""
+        return self.select != SELECT_ORDER or self.prefer_last
+
+    def _new_round(self):
+        for i in range(len(self._tried)):
+            self._tried[i] = 0
+        self._round_scan = _ROUND_SCAN_NONE
+        self._plain_retry = False
+
+    def _mark(self, index):
+        self._tried[index >> 3] |= 1 << (index & 7)
+
+    def _is_tried(self, index):
+        return (self._tried[index >> 3] >> (index & 7)) & 1 == 1
+
+    def _untried_count(self):
+        return sum(1 for i in range(len(self._networks)) if not self._is_tried(i))
+
+    def _last_applies(self):
+        last = self._last_connected
+        return (self.prefer_last and last is not None and last < len(self._networks) and
+                not self._is_tried(last))
+
+    def _scan_policy(self):
+        return self.select in (SELECT_STRONGEST, SELECT_SEEN)
+
+    def _first_untried(self, start):
+        """The first untried network at or after start, wrapping."""
+        count = len(self._networks)
+        index = start % count
+        n = 0
+        while n < count and self._is_tried(index):
+            index = (index + 1) % count
+            n += 1
+        return index
+
+    def _from_scan(self, by_signal):
+        """Over the scan's results, each read once: among the untried networks seen, the
+        strongest (ties: the earlier) or the earliest; none seen: the first untried."""
+        best = None
+        best_rssi = 0
+        i = 0
+        while i < _SELECT_ENTRIES_MAX:
+            entry = self.link.scan_entry(i)
+            if entry is None:
+                break
+            for n in range(len(self._networks)):
+                if self._is_tried(n) or entry["ssid"] != self._networks[n][0]:
+                    continue
+                if best is None:
+                    better = True
+                elif by_signal:
+                    better = (entry["rssi_dbm"] > best_rssi or
+                              (entry["rssi_dbm"] == best_rssi and n < best))
+                else:
+                    better = n < best
+                if better:
+                    best = n
+                    best_rssi = entry["rssi_dbm"]
+            i += 1
+        return self._first_untried(0) if best is None else best
+
+    def _prepare_choice(self):
+        """Before a choice: a new round when every network has been tried."""
+        if self._rounds() and not self._plain_retry and self._untried_count() == 0:
+            self._new_round()
+
+    def _wants_scan(self):
+        return (self._rounds() and not self._plain_retry and self._scan_policy() and
+                self._can_scan and self._round_scan == _ROUND_SCAN_NONE and
+                not self._last_applies() and self._untried_count() >= 2)
+
+    def _next_network(self):
+        if not self._rounds() or self._plain_retry:
+            return self._network_index
+        if self._last_applies():
+            return self._last_connected
+        if self._scan_policy() and self._round_scan == _ROUND_SCAN_DONE:
+            return self._from_scan(self.select == SELECT_STRONGEST)
+        return self._first_untried(self._order_next)
 
     def _backoff_delay(self):
         """nominal = min(max, base << n), drawn from nominal +/- jitter."""
@@ -788,8 +944,22 @@ class OWLink:
         where the transition table says so."""
         self._transition(EVENT_FAILED, reason, raw, self._backoff_delay())
 
+    def _join_or_scan(self):
+        """A join is due: a scan first when the policy wants one and the link starts it
+        (SCANNING), else the join of the network chosen now. A scan that couldn't start leaves
+        the round in list order."""
+        self._prepare_choice()
+        if not self._wants_scan():
+            self._begin_join()
+        elif self.link.scan_start():
+            self._transition(EVENT_SCANNING)
+        else:
+            self._round_scan = _ROUND_SCAN_UNUSED
+            self._begin_join()
+
     def _begin_join(self):
-        ssid, password = self._networks[self._network_index]
+        self._join_index = self._next_network()
+        ssid, password = self._networks[self._join_index]
         started = self.link.join(ssid, password)
         self._transition(EVENT_JOINING)
         if not started:
@@ -842,6 +1012,8 @@ class OWLink:
             self._step_recovering(tick)
         elif self._state == BACKOFF:
             return self._step_backoff(tick)
+        elif self._state == SCANNING:
+            self._step_scanning(tick)
         return False
 
     def _join_waits(self, reading, since):
@@ -862,7 +1034,7 @@ class OWLink:
         if self._join_waits(reading, self._elapsed(tick)):
             return True  # the previous association is still leaving: join at a later poll
         elif reading[0] != LINK_OFF:
-            self._begin_join()
+            self._join_or_scan()
         elif self._elapsed(tick) >= self.start_timeout_ms:
             self._fail(DRIVER_ERROR, reading[2])
         return False
@@ -938,8 +1110,25 @@ class OWLink:
         elif self._join_waits(reading, elapsed - self._backoff_ms):
             return True  # the previous association is still leaving: join at a later poll
         else:
-            self._begin_join()
+            self._join_or_scan()
         return False
+
+    def _step_scanning(self, tick):
+        """A scan before the choice: the interface going off is a failure (no leave(): it is
+        off), and the round stays unscanned so the next choice scans again. A scan that
+        ended, failed or timed out leads to the join; only one that reported SCAN_DONE counts
+        for this round's choices."""
+        reading = self.link.read()
+        if reading[0] == LINK_OFF:
+            self._fail(DRIVER_ERROR, reading[2])
+            return
+        scan = self.link.scan_poll()
+        if scan == SCAN_DONE:
+            self._round_scan = _ROUND_SCAN_DONE
+            self._begin_join()
+        elif scan == SCAN_FAILED or self._elapsed(tick) >= self.scan_timeout_ms:
+            self._round_scan = _ROUND_SCAN_UNUSED
+            self._begin_join()
 
     def _next_wait(self, tick, join_deferred):
         """The poll period or next deadline, using the leave timeout if a join was deferred."""
@@ -950,6 +1139,8 @@ class OWLink:
             timeout = self.join_timeout_ms
         elif state == RECOVERING:
             timeout = self.recovery_timeout_ms
+        elif state == SCANNING:
+            timeout = self.scan_timeout_ms
         elif state == BACKOFF:
             timeout = self._backoff_ms
             if join_deferred:

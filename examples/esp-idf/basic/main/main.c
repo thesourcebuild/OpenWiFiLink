@@ -13,6 +13,7 @@
 #endif
 
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -29,6 +30,13 @@
 #endif
 #endif
 #include "wifi_credentials.h"
+/* The optional second network, which older wifi_credentials.h files don't have. */
+#ifndef WIFI_SSID2
+#define WIFI_SSID2 ""
+#endif
+#ifndef WIFI_PASSWORD2
+#define WIFI_PASSWORD2 ""
+#endif
 #include "owlink.h"
 #include "owlink_esp_idf.h"
 #include "rtosal_freertos.h"
@@ -46,6 +54,37 @@
 #endif
 
 static owlink_t s_wifi;
+
+/* Your networks: the second only when WIFI_SSID2 is set. */
+static const owlink_network_t s_networks[2] = {{WIFI_SSID, WIFI_PASSWORD},
+                                               {WIFI_SSID2, WIFI_PASSWORD2}};
+
+/* A scan came before the coming join (the callback prints its results then). */
+static bool s_scanned = false;
+
+/* The defaults, with a scan first and the stronger network joined. */
+static const owlink_config_t *example_config(void)
+{
+  static owlink_config_t cfg;
+
+  (void)owlink_config_defaults(&cfg);
+  cfg.select = (uint8_t)OWLINK_SELECT_STRONGEST;
+  return &cfg;
+}
+
+/* The scan the choice of network came from (owlink_get_scan_entry() takes no lock). */
+static void print_scan(void)
+{
+  owlink_scan_entry_t entry;
+  uint16_t i = 0U;
+
+  while (owlink_get_scan_entry(&s_wifi, i, &entry) == OWLINK_OK)
+  {
+    printf("SCAN %s %d dBm channel %u\n", (entry.ssid[0] != '\0') ? entry.ssid : "(hidden)",
+           (int)entry.rssi_dbm, (unsigned int)entry.channel);
+    i++;
+  }
+}
 static rtosal_freertos_mutex_t s_wifi_mutex; /* the manager's lock, in our memory */
 
 /* The manager's events, as one log line each, and the address once connected. Runs in the
@@ -65,6 +104,19 @@ static void wifi_event(void *user, const owlink_event_t *event)
     printf(" code=%ld retry_ms=%lu", (long)event->raw, (unsigned long)event->retry_ms);
   }
   printf(" ssid=%s\n", event->ssid); /* the network the event concerns; never NULL */
+  if (event->id == OWLINK_EVENT_SCANNING)
+  {
+    s_scanned = true;
+  }
+  else if ((event->id == OWLINK_EVENT_JOINING) && s_scanned)
+  {
+    s_scanned = false;
+    print_scan();
+  }
+  else
+  {
+    /* No scan to show. */
+  }
 
   if (event->id == OWLINK_EVENT_CONNECTED)
   {
@@ -145,9 +197,10 @@ void app_main(void)
   {
     printf("owlink_esp_idf_port failed: %s\n", owlink_result_name(result));
   }
-  else if ((result = owlink_init(&s_wifi, &port, NULL, WIFI_SSID, WIFI_PASSWORD)) != OWLINK_OK)
+  else if ((result = owlink_init_networks(&s_wifi, &port, example_config(), s_networks,
+                                          (WIFI_SSID2[0] != '\0') ? 2U : 1U)) != OWLINK_OK)
   {
-    printf("owlink_init failed: %s\n", owlink_result_name(result));
+    printf("owlink_init_networks failed: %s\n", owlink_result_name(result));
   }
   /* The lock before the manager's task starts: app_main sets it up, that task polls, and
    * owlink_status_lines() would be safe from any other task too. OpenRTOSAL's adapter is the

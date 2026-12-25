@@ -46,6 +46,7 @@ typedef enum
   OWLINK_STATE_CONNECTED,  /**< joined with an address */
   OWLINK_STATE_RECOVERING, /**< link interrupted: the driver rejoins or renews by itself */
   OWLINK_STATE_BACKOFF,    /**< waiting before the next attempt */
+  OWLINK_STATE_SCANNING,   /**< a scan before choosing the network (OWLINK_SELECT_*) */
   OWLINK_STATE_COUNT
 } owlink_state_t;
 
@@ -99,6 +100,33 @@ typedef struct
   const char *password;
 } owlink_network_t;
 
+/** One result of a scan, from the port's buffer (owlink_get_scan_entry()). */
+typedef struct
+{
+  char ssid[OWLINK_SSID_MAX_LEN + 1U]; /**< terminated; "" for a hidden network */
+  uint8_t bssid[6];
+  int16_t rssi_dbm;
+  uint8_t channel;
+  bool open; /**< no password needed */
+} owlink_scan_entry_t;
+
+/** A port's scan, as scan_poll() reports it. */
+typedef enum
+{
+  OWLINK_SCAN_RUNNING = 0,
+  OWLINK_SCAN_DONE,
+  OWLINK_SCAN_FAILED
+} owlink_scan_poll_t;
+
+/** How the next network is chosen (owlink_config_t.select). docs/api.md#owlink_config_t */
+typedef enum
+{
+  OWLINK_SELECT_ORDER = 0, /**< list order (the default) */
+  OWLINK_SELECT_STRONGEST, /**< a scan first: the networks seen, strongest first */
+  OWLINK_SELECT_SEEN,      /**< a scan first: the networks seen, in list order */
+  OWLINK_SELECT_COUNT
+} owlink_select_t;
+
 /** Connection details for display. */
 typedef struct
 {
@@ -142,6 +170,13 @@ typedef struct
   /** True when the port can't join an open network (a NULL password): owlink_init() and
    *  owlink_set_network(s) then return OWLINK_ERR_UNSUPPORTED for one. false: it can. */
   bool no_open_networks;
+  /** Optional (all three or none): start a scan, clearing the port's results; false when it
+   *  couldn't start. NULL: the port can't scan. docs/ports.md#scanning */
+  bool (*scan_start)(void *ctx);
+  /** The scan's state, from the polling task only (the port may fill its results here). */
+  owlink_scan_poll_t (*scan_poll)(void *ctx);
+  /** Result @p index of the port's buffer into *out; false past the last. Any task. */
+  bool (*scan_entry)(void *ctx, uint16_t index, owlink_scan_entry_t *out);
 } owlink_port_t;
 
 /** Configuration; owlink_config_defaults() gives the defaults. docs/api.md#owlink_config_t */
@@ -157,6 +192,9 @@ typedef struct
   uint8_t restart_after_failures; /**< restartable failures before a radio restart (5; 0 = never) */
   /** A join's longest wait while the port reads LEAVING (300; 0 = none): polled, no delay. */
   uint32_t leave_timeout_ms;
+  uint8_t select;           /**< an owlink_select_t: how the next network is chosen (ORDER) */
+  bool prefer_last;         /**< the network that last connected first in each round (false) */
+  uint32_t scan_timeout_ms; /**< SCANNING's longest wait (10000; not 0 with a scan policy) */
 } owlink_config_t;
 
 /** Counters since owlink_init(). */
@@ -187,7 +225,9 @@ typedef struct
   uint64_t failure_age_ms;
   uint32_t next_retry_ms; /**< in BACKOFF: time to the next attempt, else 0 */
   owlink_counters_t counters;
-  char ssid[OWLINK_SSID_MAX_LEN + 1U]; /**< the network in use or tried next (a copy) */
+  /** The network in use, or tried next (with a choosing policy, the latest tried until the
+   *  next join chooses). A copy. */
+  char ssid[OWLINK_SSID_MAX_LEN + 1U];
   uint8_t network;                      /**< its index in the list, from 0 */
   uint8_t network_count;                /**< networks in the list (1 or more); 0: not read */
   /** The latest failure's network (a copy), or "" when unknown (after a change of networks). */
@@ -215,8 +255,9 @@ typedef enum
   OWLINK_EVENT_STOPPED,          /**< stop() carried out: IDLE */
   OWLINK_EVENT_DISCONNECTED,     /**< left CONNECTED: raised just before the event of the
                                       transition that left it, with its reason and raw */
-  OWLINK_EVENT_NETWORK_CHANGED,  /**< a change of networks carried out while running: STARTING,
-                                      joining the new list's first network */
+  OWLINK_EVENT_NETWORK_CHANGED,  /**< a change of networks carried out while running:
+                                      STARTING, on the new list */
+  OWLINK_EVENT_SCANNING,         /**< a scan started before choosing the network: SCANNING */
   OWLINK_EVENT_COUNT
 } owlink_event_id_t;
 
@@ -231,8 +272,8 @@ typedef struct
   uint32_t retry_ms; /**< FAILED: time until the next attempt, else 0 */
   /** CONNECTED: the connection's number for the traffic reports, new on every entry; else 0. */
   uint32_t connection;
-  /** The network concerned, never NULL: STARTED and NETWORK_CHANGED the one joined first, others
-   *  the one the transition began on. A copy, valid only during the callback. */
+  /** The network concerned, never NULL: STARTED and NETWORK_CHANGED the list's first, JOINING
+   *  the one joined, others the one the transition began on. A copy, valid during the call. */
   const char *ssid;
 } owlink_event_t;
 
@@ -248,7 +289,7 @@ typedef struct
   owlink_network_t single;          /* owlink_init()'s network */
   const owlink_network_t *networks; /* owlink_init_networks()'s list; NULL: single */
   uint8_t network_count;
-  uint8_t network_index;            /* the network in use or tried next */
+  uint8_t network_index;            /* the network in use, or tried next / latest tried */
   bool has_failure_network;
   uint8_t failure_network;          /* the latest failure's network, in the current list */
   bool change_pending;              /* a change of networks requested, not yet carried out */
@@ -289,6 +330,14 @@ typedef struct
   uint32_t pending_retry_ms;
   bool pending_then_driver_error; /* owlink_begin_join()'s owed leave() and FAILED */
   uint32_t lock_failures_unsaved; /* failed takes and gives, stored at the next good take */
+  /* The poller's own: the choice of network (owlink_select.c) with a policy or prefer_last. */
+  uint8_t tried[(OWLINK_NETWORKS_MAX + 7U) / 8U]; /* the networks tried in this round */
+  uint8_t round_scan;     /* this round's scan: none yet, DONE (results count) or of no use */
+  bool plain_retry;       /* the next join retries network_index (a failure after a connection) */
+  uint8_t order_next;     /* ORDER's next network: where list order would move the index */
+  bool has_last;          /* last_connected is set (forgotten on a change of networks) */
+  uint8_t last_connected; /* the network that last connected */
+  uint8_t join_index;     /* the network the latest join started on; JOINING's commit stores it */
 } owlink_t;
 
 /** Fill @p cfg with the documented defaults. docs/api.md#owlink_config_defaults */
@@ -340,6 +389,10 @@ owlink_result_t owlink_get_status(const owlink_t *m, owlink_status_t *out);
 /** Connection details from the port, without the lock; *out is zeroed first.
  *  docs/api.md#owlink_get_info */
 owlink_result_t owlink_get_info(const owlink_t *m, owlink_info_t *out);
+
+/** Result @p index of the port's latest (or current) scan into *out, zeroed first; without the
+ *  lock. OWLINK_ERR_NO_ENTRY past the last. docs/api.md#owlink_get_scan_entry */
+owlink_result_t owlink_get_scan_entry(const owlink_t *m, uint16_t index, owlink_scan_entry_t *out);
 
 /** True in CONNECTED only; false also when it can't tell (owlink_get_status() says why).
  *  docs/api.md#owlink_is_connected */

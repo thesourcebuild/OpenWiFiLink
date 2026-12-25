@@ -7,6 +7,7 @@
 # out of it.
 idf_component_register(SRCS "../../../src/owlink.c"
                             "../../../src/owlink_map.c"
+                            "../../../src/owlink_select.c"
                             "../../../src/owlink_status.c"
                             "../owlink_esp_idf.c"
                        INCLUDE_DIRS "../../../src" ".."
