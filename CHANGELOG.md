@@ -3,6 +3,43 @@
 OpenWiFiLink's versions, newest first. From 0.6.0 on, each version has an **Upgrading** list:
 what can break, and how to fix it. Back to the [README](README.md).
 
+## 0.9.1
+
+The examples and the threaded test use OpenRTOSAL 0.6.2.
+
+### Changed
+
+- **`lib/OpenRTOSAL` moves from 0.4.0 to 0.6.2.** OpenWiFiLink uses its lock, its wake and its
+  mutex helpers: the FreeRTOS examples (Pico W, ESP-IDF) and the threaded test (POSIX threads,
+  Win32). None of those calls changed. In between, OpenRTOSAL:
+  - put its POSIX threads and Win32 mutexes on the system's own lock, much faster when several
+    threads want one mutex (0.6.1), and fixed a timed lock that could miss its wake-up (0.6.2);
+  - stopped Win32 timed waits from ending up to a tick early (0.6.0);
+  - added calls OpenWiFiLink doesn't use: detached threads, calloc and free, sleep and the
+    scheduler (0.6.0).
+
+  The rest is in OpenRTOSAL's
+  [CHANGELOG](https://github.com/thesourcebuild/OpenRTOSAL/blob/main/CHANGELOG.md).
+
+### Upgrading
+
+- **The submodule:** `git submodule update --init lib/OpenRTOSAL` moves a checkout to 0.6.2. A
+  build that names its own copy with `OWLINK_RTOSAL_DIR` works with OpenRTOSAL 0.4.0 or later.
+- **FreeRTOS:** since OpenRTOSAL 0.6.0, `configUSE_TASK_NOTIFICATIONS 0` stops the build with an
+  `#error`. The wake is a task notification; FreeRTOS's default, 1, is what the examples use.
+- **The version is 0.9.1** (`version`, `library.json`, `library.properties`).
+
+### Unchanged
+
+- OpenWiFiLink's own code, its ports, the Arduino library and the MicroPython twin, none of
+  which use OpenRTOSAL.
+
+### Tests
+
+- Rerun with the submodule at 0.6.2: the C tests and the threaded test with MinGW, MSVC, and on
+  Linux under ASan, UBSan and ThreadSanitizer; the Python tests; the Pico W FreeRTOS and ESP-IDF
+  examples.
+
 ## 0.9.0
 
 The manager can scan before joining and choose the strongest network in range, and it can
