@@ -3,6 +3,60 @@
 OpenWiFiLink's versions, newest first. From 0.6.0 on, each version has an **Upgrading** list:
 what can break, and how to fix it. Back to the [README](README.md).
 
+## 0.11.0
+
+The manager can keep its latest events, to read or print later.
+
+### New
+
+- **Event history:** `owlink_set_history()` keeps the latest events in an array the
+  application owns (a count of 0, the default, turns it off; at most `OWLINK_HISTORY_MAX`,
+  65535). Each entry, `owlink_history_entry_t`, is an event as the callback gets it, with
+  copies of its SSID and BSSID, its running number and the manager's clock. See
+  [`owlink_set_history()`](docs/api.md#owlink_set_history).
+- **`owlink_get_history()`** copies the oldest kept entry numbered after a given one: a reader
+  gets every event once, in order, and sees from the numbers how many it missed.
+- **`owlink_history_lines()`** prints the history as text lines, oldest first, as the status
+  lines print the status (`owlink_status.c`).
+- **Event numbers:** every event, the `DISCONNECTED` before another included, now gets a running
+  number, `owlink_event_t.number`; `counters.events` is the latest.
+  `owlink_status_t.history_capacity` and `history_count` show the history.
+- **MicroPython:** `set_history(count)`, which keeps its own list (0 to 65535, else
+  `ValueError`), `get_history()`, `history_lines()`, which returns the lines, and
+  `Event.number`.
+
+### Upgrading
+
+- **Sizes:** `owlink_t` grew from 608 to 624 bytes on a Cortex-M0+ (728 to 752 on x86-64),
+  `owlink_counters_t` from 104 to 112, `owlink_status_t` from 224 to 240 (232 to 248) and
+  `owlink_event_t` from 28 to 32 (40 to 48). A history entry is 80 bytes (88 on x86-64), so 16
+  entries take about 1.3 KB of the application's memory. Rebuild everything that includes
+  `owlink.h`.
+- **Results:** no new code. `owlink_set_history()` returns `OWLINK_ERR_CONFIG` for a count above
+  `OWLINK_HISTORY_MAX` and `OWLINK_ERR_NULL` for no array with a count; `owlink_get_history()`
+  returns `OWLINK_ERR_NO_ENTRY` when it has nothing to give.
+- **An event callback** that copies `owlink_event_t` field by field: the new `number` comes
+  last.
+- **No new source file:** a build that lists the files by hand needs no change.
+- **MicroPython:** `Event` has a `number`, `status()` the keys `history_capacity` and
+  `history_count`, and `counters` the key `events`. A link written for an earlier version
+  keeps working.
+- **The version is 0.11.0** (`version`, `library.json`, `library.properties`).
+
+### Unchanged
+
+- Without `owlink_set_history()` the manager behaves as 0.10.0. The callback gets the same
+  events, from `owlink_poll()` without the lock.
+- Every existing function's signature and every result code's number.
+
+### Tests
+
+- C: S50 (recording and reading: the fields, the ring, the numbers' wrap, a smaller array,
+  off, set again), S51 (the results, a retried commit) and C08 (the history lines, a dump
+  during events, the lock); S20 updated. T02 reads the history from the reader thread while
+  the requester swaps its array.
+- Python: S50, S51 and C08, as in C where the twin has the case.
+
 ## 0.10.0
 
 A network can be pinned to one access point, a scan's choice can join the strongest access

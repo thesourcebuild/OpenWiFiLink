@@ -249,12 +249,13 @@ static void owlink_format_entry(char *line, size_t size, const owlink_history_en
   }
 }
 
-/* The entries up to the newest at the header (@p st), oldest first, one take each: newer ones
- * wait for the next call, and one overwritten meanwhile is skipped. A failed take ends them
- * (OWLINK_ERR_LOCK); a failed give, the header's (@p gave_failed) included, gives
- * OWLINK_ERR_UNLOCK. */
+/* The entries up to the newest at the header (@p st), oldest first, one take each, formatted in
+ * @p line (HISTORY_LINE_SIZE bytes): newer ones wait for the next call, and one overwritten
+ * meanwhile is skipped. A failed take ends them (OWLINK_ERR_LOCK); a failed give, the header's
+ * (@p gave_failed) included, gives OWLINK_ERR_UNLOCK. */
 static owlink_result_t owlink_emit_history(const owlink_t *m, const owlink_status_t *st,
-                                           owlink_line_fn emit, void *ctx, bool gave_failed)
+                                           owlink_line_fn emit, void *ctx, bool gave_failed,
+                                           char *line)
 {
   owlink_history_entry_t entry;
   uint32_t first = st->counters.events - (uint32_t)st->history_count; /* before the oldest */
@@ -262,7 +263,6 @@ static owlink_result_t owlink_emit_history(const owlink_t *m, const owlink_statu
   bool give_failed = gave_failed;
   bool take_failed = false;
   bool more = true;
-  char line[HISTORY_LINE_SIZE];
 
   while (more)
   {
@@ -278,7 +278,7 @@ static owlink_result_t owlink_emit_history(const owlink_t *m, const owlink_statu
     {
       if (read == OWLINK_ERR_LOCK)
       {
-        (void)snprintf(line, sizeof(line), "History     : unavailable (lock)");
+        (void)snprintf(line, HISTORY_LINE_SIZE, "History     : unavailable (lock)");
         emit(ctx, line);
         take_failed = true;
       }
@@ -290,7 +290,7 @@ static owlink_result_t owlink_emit_history(const owlink_t *m, const owlink_statu
     }
     else
     {
-      owlink_format_entry(line, sizeof(line), &entry);
+      owlink_format_entry(line, HISTORY_LINE_SIZE, &entry);
       emit(ctx, line);
       after = entry.number;
     }
@@ -331,7 +331,7 @@ owlink_result_t owlink_history_lines(const owlink_t *m, owlink_line_fn emit, voi
         (void)snprintf(line, sizeof(line), "History     : %u of %lu events",
                        (unsigned int)st.history_count, (unsigned long)st.counters.events);
         emit(ctx, line);
-        result = owlink_emit_history(m, &st, emit, ctx, result == OWLINK_ERR_UNLOCK);
+        result = owlink_emit_history(m, &st, emit, ctx, result == OWLINK_ERR_UNLOCK, line);
       }
     }
     else

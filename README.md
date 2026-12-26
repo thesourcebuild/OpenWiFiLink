@@ -9,7 +9,8 @@ With a list of networks it moves to the next one when a join fails, or scans fir
 the strongest one in range, to a given access point if asked, and it can rest a network that
 keeps failing. When its own ping of the gateway, or the application's own check,
 sees no traffic on a link that still reports connected, it rejoins, and a hung driver that
-keeps "connecting" still reaches the radio restart. The network can be changed while it runs.
+keeps "connecting" still reaches the radio restart. The network can be changed while it runs,
+and the latest events can be kept for later.
 
 - **Core:** `src/owlink.{h,c}` and `src/owlink_result.h` (the result codes), with
   `src/owlink_select.{h,c}` (choosing the network) and `src/owlink_health.{h,c}` (the health
@@ -456,6 +457,35 @@ reports it. With the health probes on, a `Health` line counts the probes sent, f
 skipped; with cooldowns on, a `Cooldown` line counts the networks cooling and the cooldowns so
 far. See [status lines](docs/api.md#owlink_status_lines) for optional fields and error messages.
 
+### Keep an event history
+
+The event callback sees each event once, as it happens. To look back later (from a CLI
+command, or to log what happened before a failure), give the manager an array to keep the
+latest events in:
+
+```c
+static owlink_history_entry_t history[16];   /* about 1.3 KB on a Cortex-M0+ */
+
+(void)owlink_set_history(&wifi, history, 16U);
+```
+
+Every event gets a running number. `owlink_get_history(&wifi, after, &entry)` copies the oldest
+kept event numbered after `after`, so a reader that passes the latest number it read gets each
+event once, in order, and sees from the numbers how many it missed. Start a reader at
+`st.counters.events - st.history_count` from `owlink_get_status()`. For a console,
+`owlink_history_lines(&wifi, emit, ctx)` prints one line per event, oldest first:
+
+```text
+History     : 4 of 4 events
+#1 30.2 s ago: STARTED Home
+#2 30.1 s ago: JOINING Home
+#3 10.1 s ago: FAILED Home, JOIN_TIMEOUT (code 0), retry in 1.0 s
+#4 9.0 s ago: JOINING Phone
+```
+
+The array stays yours: the manager writes to it under its lock until you set another one or
+pass a count of 0. See [the event history](docs/api.md#owlink_set_history).
+
 ### Configure timeouts and retries
 
 Pass `NULL` as the third argument to `owlink_init()` to use the defaults. To change
@@ -690,6 +720,11 @@ because the MicroPython manager has no lock.
 - **Choosing the network**: `select=owlink.SELECT_STRONGEST` and `SELECT_SEEN` need a link
   that can scan. The board links can't, because `wlan.scan()` blocks, so those policies go in
   list order there. `prefer_last=True` works on every link.
+- **For an event history**, call `wifi.set_history(16)` (a count from 0 to 65535, else
+  `ValueError`: the twin keeps its own list); `wifi.get_history(after)` returns a dict per event,
+  or `None`, and `owlink.history_lines(wifi)` the text lines. Start a reader at
+  `(st["counters"]["events"] - st["history_count"]) & 0xFFFFFFFF`, and mask the numbers you
+  compute with `& 0xFFFFFFFF` (Python integers don't wrap).
 - **For cooldowns**, pass `cooldown_ms` (at most 2^28 ms) and `cooldown_failures` as in C.
   `wifi.get_network_state(i)` returns a dict with `failures`, `cooling` and
   `cooldown_left_ms`, or `None` past the list.
