@@ -2,8 +2,8 @@
  * @file owlink_map.h
  * @brief The ports' rules as pure functions, with no platform headers, so the host tests
  *        run the code the ports use: the platform code mappings, the ESP32 link record,
- *        the cyw43 join tracker, the UNO R4 status read, the scan buffer, the ICMP echo and
- *        the UNO R4 firmware check.
+ *        the cyw43 join tracker, the UNO R4 status read, the scan buffer, the ICMP echo, the
+ *        UNO R4 firmware check, and the internet probe's DNS and HTTP bytes and its checks.
  *
  * The numbers are the platforms' own; each port checks at compile time that its SDK's
  * names still have them. The rules in full: docs/ports.md#port-rules.
@@ -166,6 +166,58 @@ owlink_unor4_fw_t owlink_unor4_fw_has_ping(const char *version);
 /** A +PING answer as a probe result: 0 or more (the round trip) is a reply; WL_PING_TIMEOUT,
  *  _DEST_UNREACHABLE and _ERROR (-1 to -4) are not. */
 bool owlink_unor4_ping_ok(int32_t result);
+
+/** A DNS query's longest size: the header, a 253-byte name (255 bytes encoded), type, class. */
+#define OWLINK_DNS_QUERY_MAX 271U
+/** The longest DNS reply the probes read (a UDP reply without EDNS). */
+#define OWLINK_DNS_REPLY_MAX 512U
+/** An HTTP request's longest size: a 253-byte host, ":65535" and an OWLINK_INET_PATH_MAX path. */
+#define OWLINK_HTTP_REQUEST_MAX 457U
+/** The bytes of a response the HTTP probes keep: "HTTP/1.x NNN" and the byte after it fit. */
+#define OWLINK_HTTP_STATUS_MAX 16U
+/** The internet probe's own codes (docs/api.md#internet-probe): no answer, no address, and a
+ *  malformed response. */
+#define OWLINK_INET_NO_ANSWER    (-1)
+#define OWLINK_INET_NO_ADDRESS   (-2)
+#define OWLINK_INET_BAD_RESPONSE (-3)
+
+/** owlink_dns_answer_parse()'s outcome. */
+typedef enum
+{
+  OWLINK_DNS_FOREIGN = 0, /**< not the response to our query (another id or question): ignored */
+  OWLINK_DNS_ANSWER,      /**< the response: its RCODE, and the first A record's address */
+  OWLINK_DNS_MALFORMED    /**< our id, QR and question, but the rest doesn't parse */
+} owlink_dns_parse_t;
+
+/** A DNS response as owlink_dns_answer_parse() reads it. */
+typedef struct
+{
+  uint8_t rcode;   /**< the response code (0: no error, 3: no such name) */
+  bool has_addr;   /**< an A record came */
+  uint8_t addr[4]; /**< the first one's address */
+} owlink_dns_answer_t;
+
+/** Build a query for @p name's A record (recursion desired) with @p id into @p out: its length,
+ *  0 when it doesn't fit in @p size or @p name isn't a valid name. */
+size_t owlink_dns_query_build(uint8_t *out, size_t size, uint16_t id, const char *name);
+/** Read @p packet (@p len bytes) as the response to query @p id for @p name. Names are skipped,
+ *  never followed: the walk is bounded by @p len. docs/ports.md#internet-probes */
+owlink_dns_parse_t owlink_dns_answer_parse(const uint8_t *packet, size_t len, uint16_t id,
+                                           const char *name, owlink_dns_answer_t *out);
+/** Build the GET of @p path from @p host (":port" unless 80) into @p out, not terminated: its
+ *  length, 0 when it doesn't fit in @p size. */
+size_t owlink_http_request_build(char *out, size_t size, const char *host, uint16_t port,
+                                 const char *path);
+/** Whether a response's first @p len bytes decide its status line: then *status is the code
+ *  (100 to 599), or OWLINK_INET_BAD_RESPONSE for a malformed line. */
+bool owlink_http_status_parse(const uint8_t *data, size_t len, int32_t *status);
+/** Whether @p text is a strict dotted IPv4 address (four parts of 0 to 255, no sign, no leading
+ *  zero, nothing else), into @p addr (NULL: only checked). */
+bool owlink_inet_ipv4_parse(const char *text, uint8_t addr[4]);
+/** Whether @p host suits @p kind (an owlink_inet_t): a name, or for HTTP also a strict IPv4. */
+bool owlink_inet_host_valid(const char *host, uint8_t kind);
+/** Whether @p path is valid: from "/", visible ASCII but #, OWLINK_INET_PATH_MAX bytes at most. */
+bool owlink_inet_path_valid(const char *path);
 
 #ifdef __cplusplus
 }

@@ -5,8 +5,8 @@ WiFi connection manager for MicroPython: the twin of the C library in this repos
 One state machine owns the station's connection: it joins, backs off with jitter after a
 failure, waits for the driver's own recovery, and restarts the radio after repeated failures
 that a restart can help with. It never resets the board. The states, the transition table,
-the reasons, the backoff, the escalation, the networks, the traffic check, the health probes,
-the counters and the status lines are the C library's; SCENARIOS.md lists the behaviour both
+the reasons, the backoff, the escalation, the networks, the traffic check, the health and
+internet probes, the counters and the status lines are the C library's; SCENARIOS.md lists the behaviour both
 implement, and the tests name its rows.
 
     wlan = network.WLAN(network.STA_IF)
@@ -55,17 +55,19 @@ REASON_NAMES = ("NONE", "AUTH_FAILED", "AP_NOT_FOUND", "ASSOC_FAILED", "CONNECT_
 # yet handled): the manager holds the next join, without blocking, up to leave_timeout_ms
 LINK_OFF, LINK_DOWN, LINK_JOINING, LINK_NO_IP, LINK_UP, LINK_FAILED, LINK_LEAVING = range(7)
 
-# Events: what happened, one per transition, each implying the state it enters; leaving
-# CONNECTED also raises EVENT_DISCONNECTED first
+# Events: what happened, one per transition, each implying the state it enters (the internet
+# probe's EVENT_INTERNET_UP and _DOWN, raised in CONNECTED, enter none); leaving CONNECTED
+# also raises EVENT_DISCONNECTED first
 (EVENT_STARTED, EVENT_JOINING, EVENT_CONNECTED, EVENT_LINK_INTERRUPTED, EVENT_FAILED,
  EVENT_RADIO_RESTARTED, EVENT_INTERFACE_OFF, EVENT_STOPPED, EVENT_DISCONNECTED,
- EVENT_NETWORK_CHANGED, EVENT_SCANNING) = range(11)
+ EVENT_NETWORK_CHANGED, EVENT_SCANNING, EVENT_INTERNET_UP, EVENT_INTERNET_DOWN) = range(13)
 EVENT_NAMES = ("STARTED", "JOINING", "CONNECTED", "LINK_INTERRUPTED", "FAILED",
                "RADIO_RESTARTED", "INTERFACE_OFF", "STOPPED", "DISCONNECTED",
-               "NETWORK_CHANGED", "SCANNING")
-# The state each event enters (EVENT_DISCONNECTED enters none)
+               "NETWORK_CHANGED", "SCANNING", "INTERNET_UP", "INTERNET_DOWN")
+# The state each event enters (EVENT_DISCONNECTED and the notices enter none: never indexed
+# for them)
 _EVENT_STATES = (STARTING, JOINING, CONNECTED, RECOVERING, BACKOFF, STARTING, STARTING, IDLE,
-                 None, STARTING, SCANNING)
+                 None, STARTING, SCANNING, None, None)
 
 # How the next network is chosen (select=): list order (the default); a scan first, then the
 # networks seen strongest first, or in list order; the unseen ones (hidden too) after them
@@ -81,8 +83,24 @@ SCAN_RUNNING, SCAN_DONE, SCAN_FAILED = range(3)
 # A link's probe_read(): no answer yet (also an abandoned probe), answered, or failed
 PROBE_RUNNING, PROBE_OK, PROBE_FAILED = range(3)
 
+# The internet probe's kind (inet_kind=): a DNS query for inet_host's address (the default),
+# or an HTTP GET of inet_path from inet_host passing on inet_status
+INET_DNS, INET_HTTP = range(2)
+# What the internet probe says (status()["inet_state"]): unknown (no result in this
+# connection yet, or not CONNECTED), OK (the latest probe passed), down (inet_failures failed
+# in a row)
+INTERNET_UNKNOWN, INTERNET_OK, INTERNET_DOWN = range(3)
+# The internet probe's own codes: no answer, no address, a malformed response
+INET_NO_ANSWER, INET_NO_ADDRESS, INET_BAD_RESPONSE = -1, -2, -3
+# dns_answer_parse()'s outcome: not the response to our query (ignored), the response, or
+# ours but malformed
+DNS_FOREIGN, DNS_ANSWER, DNS_MALFORMED = range(3)
+
 # A poll's health result (the C OWLINK_HEALTH_*): nothing new, an answer, the failure limit
 _HEALTH_NONE, _HEALTH_OK, _HEALTH_LIMIT = range(3)
+# A poll's internet result (the C OWLINK_INET_READ_*): nothing (or a failure below the limit),
+# a pass, the limit with inet_rejoin
+_INET_READ_NONE, _INET_READ_PASS, _INET_READ_LIMIT = range(3)
 
 # A round's scan: none yet, done (its results count) or of no use (list order)
 _ROUND_SCAN_NONE, _ROUND_SCAN_DONE, _ROUND_SCAN_UNUSED = range(3)
@@ -102,14 +120,19 @@ class Event:
       interface off), EVENT_STOPPED (stop() carried out), EVENT_DISCONNECTED (left
       CONNECTED: raised just before the event of the transition that left it),
       EVENT_NETWORK_CHANGED (set_network() / set_networks() carried out while running:
-      STARTING, on the new list) or EVENT_SCANNING (a scan before choosing the network)
+      STARTING, on the new list), EVENT_SCANNING (a scan before choosing the network), or
+      EVENT_INTERNET_UP (the internet probe passed, the internet not known OK) and
+      EVENT_INTERNET_DOWN (inet_failures probes failed in a row), raised in CONNECTED: the
+      two enter no state
     - reason: FAILED: the failure; LINK_INTERRUPTED: LINK_LOST (the driver rejoins) or
       IP_LOST (DHCP renews); JOINING: ROAMING for a roam's join; DISCONNECTED: the reason of
       the event that follows
-    - raw: FAILED (and the DISCONNECTED before it): the platform's own code
+    - raw: FAILED (and the DISCONNECTED before it): the platform's own code; INTERNET_UP and
+      _DOWN: the probe's code (README.md, Checking the internet)
     - retry_ms: FAILED: time until the next attempt
     - connection: CONNECTED: the connection's number, for report_no_traffic() and
-      report_traffic_ok(); every entry to CONNECTED gets a new one
+      report_traffic_ok(); every entry to CONNECTED gets a new one; INTERNET_UP and _DOWN:
+      the current one
     - ssid: the network the event concerns: STARTED and NETWORK_CHANGED the list's first,
       JOINING the one joined; every other event the network the manager was on when the
       transition began (FAILED the one that failed, STOPPED and a DISCONNECTED the one it
@@ -189,6 +212,16 @@ _SCAN_METHODS = ("scan_start", "scan_poll", "scan_entry")
 # The optional health probe (both or none): probe_start(target, timeout_ms) -> bool (False:
 # skipped), probe_read() -> PROBE_*. The board links have it where socket.SOCK_RAW exists
 _PROBE_METHODS = ("probe_start", "probe_read")
+
+# The optional internet probe, each pair both or none: dns_start(server, host, timeout_ms)
+# and http_start(server, host, path, port, timeout_ms) -> bool (False: skipped); dns_read() /
+# http_read() -> (PROBE_*, code), from the task that polls (they may advance the probe). The
+# longest wait while one is in flight, and the longest path (the C OWLINK_INET_POLL_MS and
+# OWLINK_INET_PATH_MAX)
+_DNS_METHODS = ("dns_start", "dns_read")
+_HTTP_METHODS = ("http_start", "http_read")
+_INET_POLL_MS = 20
+_INET_PATH_MAX = 128
 
 # The probe's echo, as the C owlink_map.c builds it: id "OW", payload "OWLprobe". A received
 # packet is read up to 96 bytes (a 60-byte IPv4 header at most, then the echo), at most 4 per
@@ -354,6 +387,184 @@ def icmp_echo_match(packet, ident, seq):
     return (packet[ihl] == 0 and packet[ihl + 4] == ident >> 8 and
             packet[ihl + 5] == ident & 0xFF and packet[ihl + 6] == seq >> 8 and
             packet[ihl + 7] == seq & 0xFF)
+
+
+# ---- The internet probe's bytes and checks (the C owlink_map.c) ----
+
+def _ascii_lower(b):
+    return b + 32 if 65 <= b <= 90 else b
+
+
+def _inet_name_valid(name):
+    """A host name: 1 to 253 bytes, labels of 1 to 63 letters, digits and '-' (not first or
+    last), joined by '.'."""
+    if not isinstance(name, str) or not 0 < len(name) <= 253:
+        return False
+    for label in name.split("."):
+        if not 0 < len(label) <= 63 or label[0] == "-" or label[-1] == "-":
+            return False
+        for c in label:
+            if not ("a" <= c <= "z" or "A" <= c <= "Z" or "0" <= c <= "9" or c == "-"):
+                return False
+    return True
+
+
+def inet_ipv4_parse(text):
+    """A strict dotted IPv4 address (four parts of 0 to 255, no sign, no leading zero,
+    nothing else) as a 4-tuple, else None (the C owlink_inet_ipv4_parse())."""
+    if not isinstance(text, str):
+        return None
+    parts = text.split(".")
+    if len(parts) != 4:
+        return None
+    out = []
+    for part in parts:
+        if not 1 <= len(part) <= 3 or not all("0" <= c <= "9" for c in part):
+            return None
+        if len(part) > 1 and part[0] == "0":
+            return None
+        value = int(part)
+        if value > 255:
+            return None
+        out.append(value)
+    return tuple(out)
+
+
+def inet_host_valid(host, kind):
+    """Whether host suits kind: a name, or for INET_HTTP also a strict IPv4 address."""
+    if inet_ipv4_parse(host) is not None:
+        return kind == INET_HTTP  # a DNS probe resolves a name
+    return _inet_name_valid(host)
+
+
+def inet_path_valid(path):
+    """Whether path is valid: from "/", visible ASCII but #, 128 bytes at most."""
+    if not isinstance(path, str) or not 0 < len(path) <= _INET_PATH_MAX or path[0] != "/":
+        return False
+    return all("!" <= c <= "~" and c != "#" for c in path)
+
+
+def dns_query_build(ident, name):
+    """A query for name's A record (recursion desired) with ident, as the C
+    owlink_dns_query_build(); None for an invalid name."""
+    if not _inet_name_valid(name):
+        return None
+    query = bytearray(12)
+    query[0] = (ident >> 8) & 0xFF
+    query[1] = ident & 0xFF
+    query[2] = 1  # RD
+    query[5] = 1  # one question
+    for label in name.split("."):
+        query.append(len(label))
+        query.extend(label.encode())
+    query.extend(b"\x00\x00\x01\x00\x01")  # the root, type A, class IN
+    return bytes(query)
+
+
+def _dns_skip_name(packet, pos):
+    """The position after the name at pos (labels ended by a zero byte or a pointer, not
+    followed), or -1 when it runs past the packet or uses a reserved label type."""
+    n = len(packet)
+    while True:
+        if pos >= n:
+            return -1
+        b = packet[pos]
+        if b == 0:
+            return pos + 1
+        if b & 0xC0 == 0xC0:
+            return pos + 2 if pos + 2 <= n else -1
+        if b & 0xC0:
+            return -1
+        pos += 1 + b
+
+
+def _dns_question_is(packet, pos, name):
+    """The position after the question at pos when it is name's (bytes) A record in class
+    IN, case ignored; else -1."""
+    n = len(packet)
+    i = 0
+    while True:
+        label = packet[pos] if pos < n else 64
+        if label == 0:
+            pos += 1
+            if i != len(name):
+                return -1
+            break
+        if label > 63 or pos + 1 + label > n:
+            return -1
+        if i != 0:
+            if i >= len(name) or name[i] != 46:  # '.'
+                return -1
+            i += 1
+        for k in range(label):
+            if i >= len(name) or _ascii_lower(name[i]) != _ascii_lower(packet[pos + 1 + k]):
+                return -1
+            i += 1
+        pos += 1 + label
+    if pos + 4 > n or packet[pos:pos + 4] != b"\x00\x01\x00\x01":
+        return -1
+    return pos + 4
+
+
+def dns_answer_parse(packet, ident, name):
+    """packet as the response to query ident for name, as the C owlink_dns_answer_parse():
+    (DNS_FOREIGN, 0, None), (DNS_ANSWER, rcode, the first A record's 4-tuple or None) or
+    (DNS_MALFORMED, 0, None)."""
+    n = len(packet)
+    if (n < 12 or packet[0] != (ident >> 8) & 0xFF or packet[1] != ident & 0xFF or
+            not packet[2] & 0x80 or packet[4] != 0 or packet[5] != 1):
+        return DNS_FOREIGN, 0, None
+    pos = _dns_question_is(packet, 12, name.encode())
+    if pos < 0:
+        return DNS_FOREIGN, 0, None
+    rcode = packet[3] & 0x0F
+    if rcode:
+        return DNS_ANSWER, rcode, None
+    count = (packet[6] << 8) | packet[7]
+    while count > 0:
+        pos = _dns_skip_name(packet, pos)
+        if pos < 0 or pos + 10 > n:
+            return DNS_MALFORMED, 0, None
+        rtype = (packet[pos] << 8) | packet[pos + 1]
+        rclass = (packet[pos + 2] << 8) | packet[pos + 3]
+        rdlength = (packet[pos + 8] << 8) | packet[pos + 9]
+        pos += 10
+        if pos + rdlength > n:
+            return DNS_MALFORMED, 0, None
+        if rtype == 1 and rclass == 1 and rdlength == 4:
+            return DNS_ANSWER, 0, tuple(packet[pos:pos + 4])
+        pos += rdlength
+        count -= 1
+    return DNS_ANSWER, 0, None
+
+
+def http_request_build(host, port, path):
+    """The GET of path from host (":port" unless 80), as the C owlink_http_request_build()."""
+    hostport = host if port == 80 else "%s:%d" % (host, port)
+    return ("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nUser-Agent: OpenWiFiLink"
+            "\r\n\r\n" % (path, hostport)).encode()
+
+
+def _http_status_byte(i, b):
+    if i < 7:
+        return b == b"HTTP/1."[i]
+    if i == 8:
+        return b == 32
+    if i == 12:
+        return b in (32, 13)
+    return 48 <= b <= 57  # the minor version, the code
+
+
+def http_status_parse(data):
+    """The status line in a response's first bytes, as the C owlink_http_status_parse(): the
+    code (100 to 599), INET_BAD_RESPONSE for a malformed line, or None before it is decided."""
+    for i in range(min(len(data), 13)):
+        if not _http_status_byte(i, data[i]):
+            return INET_BAD_RESPONSE
+    if len(data) < 13:
+        return None
+    code = (data[9] - 48) * 100 + (data[10] - 48) * 10 + (data[11] - 48)
+    return code if 100 <= code <= 599 else INET_BAD_RESPONSE
 
 
 class _IcmpProbe:
@@ -804,7 +1015,13 @@ class OWLink:
 
     Roaming (roam_rssi_dbm below 0, or roam_scan_ms) moves to an access point that reads
     roam_margin_db stronger, found by a scan while connected; it needs a link that scans and
-    joins a BSSID, so Cyw43Link and Esp32Link raise ValueError then."""
+    joins a BSSID, so Cyw43Link and Esp32Link raise ValueError then.
+
+    inet_period_ms (0: off) runs the internet probe while connected: a DNS query for
+    inet_host (INET_DNS) or an HTTP GET of inet_path from inet_host passing on inet_status
+    (INET_HTTP). inet_failures failed in a row raise EVENT_INTERNET_DOWN (inet_rejoin: rejoin
+    with NO_TRAFFIC instead), the next pass EVENT_INTERNET_UP. A link without the kind's
+    methods raises ValueError then."""
 
     def __init__(self, link, ssid=None, password=None, poll_period_ms=50, start_timeout_ms=5000,
                  join_timeout_ms=20000, recovery_timeout_ms=20000, backoff_base_ms=1000,
@@ -815,7 +1032,10 @@ class OWLink:
                  health_failures=2, health_target=(0, 0, 0, 0), scan_bssid=False,
                  cooldown_ms=0, cooldown_failures=3, roam_rssi_dbm=0, roam_check_ms=5000,
                  roam_scan_ms=0, roam_scan_min_ms=60000, roam_margin_db=8,
-                 roam_scope=ROAM_SAME_SSID):
+                 roam_scope=ROAM_SAME_SSID, inet_period_ms=0, inet_kind=INET_DNS,
+                 inet_host=None, inet_path=None, inet_port=80, inet_status=204,
+                 inet_dns_server=(0, 0, 0, 0), inet_timeout_ms=5000, inet_failures=2,
+                 inet_rejoin=False):
         if networks is None:
             _check_credentials(ssid, password)
             networks = ((ssid, password, None),)
@@ -886,6 +1106,9 @@ class OWLink:
             raise ValueError("roam_scope is ROAM_SAME_SSID or ROAM_LIST")
         if roam_on and (not scan_methods or not self._can_join_bssid):
             raise ValueError("roaming with a link that can't scan or join a BSSID")
+        inet_dns_server = self._check_inet(link, inet_period_ms, inet_kind, inet_host,
+                                           inet_path, inet_port, inet_status, inet_dns_server,
+                                           inet_timeout_ms, inet_failures)
         self._check_pins(networks)
         self.link = link
         self._networks = networks       # (ssid, password, bssid or None), validated, frozen
@@ -957,6 +1180,26 @@ class OWLink:
         self._roam_join_owed = False  # its join_bssid() waits for the old association to go
         self._roam_from = 0           # the network the roam left
         self._roam_join_tick = 0      # its join_bssid() call
+        self.inet_period_ms = inet_period_ms
+        self.inet_kind = inet_kind
+        self.inet_host = inet_host
+        self.inet_path = inet_path
+        self.inet_port = inet_port
+        self.inet_status = inet_status
+        self.inet_dns_server = inet_dns_server
+        self.inet_timeout_ms = inet_timeout_ms
+        self.inet_failures = inet_failures
+        self.inet_rejoin = inet_rejoin
+        # The internet probe in CONNECTED (the C owlink_inet.c), timed on the ticks of the
+        # probe's start and of the latest end (or the entry), each within a period
+        self._inet_probing = False  # a probe in flight
+        self._inet_probe_tick = 0   # its start
+        self._inet_tick = 0         # the next probe is due _inet_wait ms after this
+        self._inet_wait = 0
+        self._inet_fails = 0        # failed probes in a row
+        self._inet_wanted = INTERNET_UNKNOWN  # the state the results call for (a notice)
+        self._inet_state = INTERNET_UNKNOWN   # what status() shows
+        self._inet_code = 0         # the latest result's code
         self._now = now_ms or time.ticks_ms
         self._ticks_diff = ticks_diff or time.ticks_diff
         self._rand32 = rand32 or _urandom32
@@ -981,7 +1224,8 @@ class OWLink:
             "join_attempts": 0, "join_successes": 0, "failures": 0, "disconnects": 0,
             "radio_restarts": 0, "failures_by_reason": [0] * len(REASON_NAMES),
             "last_connect_ms": None, "probes": 0, "probe_failures": 0, "probes_skipped": 0,
-            "cooldowns": 0, "events": 0, "roams": 0, "roam_scans": 0,
+            "cooldowns": 0, "events": 0, "roams": 0, "roam_scans": 0, "inet_probes": 0,
+            "inet_failures": 0, "inet_skipped": 0,
         }
         self._connection = 0          # the latest entry to CONNECTED's number (0: none yet)
         self._traffic_report = None   # the application's latest traffic report
@@ -1063,6 +1307,39 @@ class OWLink:
         self._check_pins(networks)
         self._pending_networks = networks
         return True
+
+    @staticmethod
+    def _check_inet(link, period, kind, host, path, port, status, server, timeout, failures):
+        """The internet probe's settings, as the C checks them (ValueError); the DNS server as
+        a 4-tuple."""
+        for methods in (_DNS_METHODS, _HTTP_METHODS):
+            if sum(1 for name in methods if getattr(link, name, None) is not None) not in (0, 2):
+                raise ValueError("the link has part of " + " / ".join(methods))
+        if kind not in (INET_DNS, INET_HTTP):
+            raise ValueError("inet_kind is INET_DNS or INET_HTTP")
+        if not 0 <= period <= _MAX_TIMER_MS:
+            raise ValueError("inet_period_ms from 0 (off) to 2^28 ms")
+        try:
+            server = tuple(server)
+        except TypeError:
+            server = ()
+        if len(server) != 4 or not all(type(b) is int and 0 <= b <= 255 for b in server):
+            raise ValueError("inet_dns_server is 4 ints from 0 to 255")
+        if not period:
+            return server
+        if not inet_host_valid(host, kind):
+            raise ValueError("inet_host: a host name, or for INET_HTTP a dotted IPv4 address")
+        if not 0 < timeout < period or not 1 <= failures <= 255:
+            raise ValueError("with the internet probe on: inet_timeout_ms from 1 to below the "
+                             "period, inet_failures from 1 to 255")
+        if kind == INET_HTTP and (not inet_path_valid(path) or not 1 <= port <= 65535 or
+                                  not 100 <= status <= 599):
+            raise ValueError("INET_HTTP: inet_path from \"/\", inet_port 1 to 65535, "
+                             "inet_status 100 to 599")
+        methods = _HTTP_METHODS if kind == INET_HTTP else _DNS_METHODS
+        if getattr(link, methods[0], None) is None:
+            raise ValueError("the internet probe with a link that can't run it")
+        return server
 
     def _check_pins(self, networks):
         if not self._can_join_bssid and any(entry[2] is not None for entry in networks):
@@ -1176,6 +1453,8 @@ class OWLink:
                                     if slot[0] != _SLOT_FREE and slot[2] and slot[5] > now),
             "history_capacity": self._history_capacity, "history_count": self._history_count,
             "roam_on": self._roam_on(),
+            "inet_on": self.inet_period_ms != 0, "inet_state": self._inet_state,
+            "inet_code": self._inet_code,
         }
 
     def info(self):
@@ -1212,9 +1491,12 @@ class OWLink:
         self._roam_join = False
         self._roam_join_owed = False
         if from_state == CONNECTED:
+            # The internet state is unknown outside CONNECTED: no event (DISCONNECTED says it)
             counters["disconnects"] += 1
             self._health_leave()
             self._roam_leave()
+            self._inet_leave()
+            self._inet_state = INTERNET_UNKNOWN
         if event_id == EVENT_JOINING:
             # The network the join started on (the same one in list order), tried in this
             # round; a plain retry is used up. A roam's (reason ROAMING) remembers the network
@@ -1237,7 +1519,8 @@ class OWLink:
                 self._restartable = 0
             self._connection = 1 if self._connection >= _CONNECTION_MAX else self._connection + 1
             self._health_enter(tick)  # the first probe a period from now
-            self._roam_enter(tick)    # and roaming's first checks
+            self._roam_enter(tick)    # roaming's first checks
+            self._inet_enter(tick)    # the internet probe at the first poll that reads UP
             self._new_round()  # a new round, this network tried in it
             self._mark(self._network_index)
             self._slot_reset(self._network_index, True)
@@ -1334,6 +1617,17 @@ class OWLink:
         if cb is not None:
             if edge is not None:
                 cb(edge)
+            cb(event)
+
+    def _notice(self, event_id, raw):
+        """Raise EVENT_INTERNET_UP or _DOWN with the probe's code raw: no state entered, the
+        internet state set, the event numbered and kept in the history, then the callback."""
+        now = self._clock_at(self._now())
+        self._inet_state = INTERNET_OK if event_id == EVENT_INTERNET_UP else INTERNET_DOWN
+        event = Event(event_id, NONE, raw, 0, self._connection, self.ssid)
+        self._record(event, now)
+        cb = self._event_cb
+        if cb is not None:
             cb(event)
 
     def _record(self, event, now):
@@ -1812,9 +2106,10 @@ class OWLink:
             self._fail(DRIVER_ERROR, reading[2])
 
     def _traffic_proven(self):
-        """Traffic proven on this connection (the application's OK, or a probe's): after a
-        NO_TRAFFIC failure the escalation starts over, the failed probes count from 0, and
-        the network's count and cooldown are cleared."""
+        """Traffic proven on this connection (the application's OK, or a probe's pass): after
+        a NO_TRAFFIC failure the escalation starts over, the failed health probes count from 0
+        (the internet probe's count is its own), and the network's count and cooldown are
+        cleared."""
         if self._traffic_unproven:
             self._traffic_unproven = False
             self._restartable = 0
@@ -1825,10 +2120,13 @@ class OWLink:
         reading = self._leaving_is_down(self.link.read())
         link = reading[0]
         # Right after the read, before the driver's rows, in this order: the application's
-        # OK (a report made during the read counts), then the probe's result. An OK from
-        # either proves this connection whatever the reading. NO_TRAFFIC from either counts
-        # only when the link reads UP.
+        # OK (a report made during the read counts), the internet probe's result, then the
+        # health probe's. An OK or a pass proves this connection whatever the reading; a
+        # NO_TRAFFIC or a limit counts only when the link reads UP.
         if self._take_traffic_report(_TRAFFIC_OK):
+            self._traffic_proven()
+        inet = self._inet_read(tick)
+        if inet == _INET_READ_PASS:
             self._traffic_proven()
         health = self._health_read(tick)
         if health == _HEALTH_OK:
@@ -1845,17 +2143,26 @@ class OWLink:
             self._fail(self._failed_reason(reading, False), reading[2])
         elif link == LINK_OFF:
             self._fail(DRIVER_ERROR, reading[2])
-        elif self._take_traffic_report(_TRAFFIC_NO_TRAFFIC) or health == _HEALTH_LIMIT:
-            # UP, but the application's check or the probes saw no traffic: rejoin
+        elif (self._take_traffic_report(_TRAFFIC_NO_TRAFFIC) or health == _HEALTH_LIMIT or
+              inet == _INET_READ_LIMIT):
+            # UP, but the application's check or a probe's limit saw no traffic: rejoin
             self.link.leave()
             self._fail(NO_TRAFFIC, 0)
-        elif self._roam_step(tick):
-            # UP, and roaming chose a stronger access point (the join's target is set): leave,
-            # then JOINING with ROAMING, its join_bssid() owed until the old association went
-            self.link.leave()
-            self._transition(EVENT_JOINING, ROAMING)
-        elif not self._roam_scanning:
-            self._health_start(tick)  # UP, staying: the next probe when due (never mid-scan)
+        else:
+            # UP, staying: a notice when the internet state changed, then roaming's check,
+            # then the probes due, health then internet (never while a roam scan runs)
+            if self._inet_wanted != INTERNET_UNKNOWN and self._inet_wanted != self._inet_state:
+                self._notice(EVENT_INTERNET_UP if self._inet_wanted == INTERNET_OK
+                             else EVENT_INTERNET_DOWN, self._inet_code)
+            if self._roam_step(tick):
+                # Roaming chose a stronger access point (the join's target is set): leave,
+                # then JOINING with ROAMING, its join_bssid() owed until the old association
+                # went
+                self.link.leave()
+                self._transition(EVENT_JOINING, ROAMING)
+            elif not self._roam_scanning:
+                self._health_start(tick)
+                self._inet_start(tick)
 
     # ---- Roaming (the C owlink_roam.c) ----
 
@@ -1891,14 +2198,15 @@ class OWLink:
 
     def _roam_held(self, tick):
         """A hold on the scan asked for still runs: roam_scan_min_ms, a refused start's retry,
-        or a probe in flight (a scan can delay its reply). Holds that passed are dropped."""
+        or a health or internet probe in flight (a scan can delay its reply). Holds that
+        passed are dropped."""
         if self._roam_min_on and not (0 <= self._ticks_diff(tick, self._roam_min_tick) <
                                       self._roam_min_left):
             self._roam_min_on = False
         if self._roam_retry_on and not (0 <= self._ticks_diff(tick, self._roam_retry_tick) <
                                         self._roam_retry_ms):
             self._roam_retry_on = False
-        return self._roam_min_on or self._roam_retry_on or self._probing
+        return self._roam_min_on or self._roam_retry_on or self._probing or self._inet_probing
 
     def _roam_start(self, tick):
         """Start the roam scan (stamped after scan_start() returns), the next periodic one a
@@ -1969,8 +2277,9 @@ class OWLink:
         return False
 
     def _connected_left(self, tick):
-        """Ms to the earliest of roaming's next deadline and the health probe's (held while
-        a roam scan runs); poll_period_ms when neither has one sooner."""
+        """Ms to the earliest of roaming's next deadline and the probes' (held while a roam
+        scan runs); poll_period_ms when none has one sooner, at most _INET_POLL_MS while an
+        internet probe runs."""
         diff = self._ticks_diff
         left = self.poll_period_ms
         if self._roam_on():
@@ -1992,6 +2301,9 @@ class OWLink:
                     if self._probing:
                         h = self.health_timeout_ms - diff(tick, self._probe_tick)
                         hold = h if hold is None else max(hold, h)
+                    if self._inet_probing:
+                        h = self.inet_timeout_ms - diff(tick, self._inet_probe_tick)
+                        hold = h if hold is None else max(hold, h)
                     if hold is not None:
                         left = min(left, hold)
         if self.health_period_ms and not self._roam_scanning:
@@ -1999,6 +2311,12 @@ class OWLink:
                 left = min(left, self.health_timeout_ms - diff(tick, self._probe_tick))
             else:
                 left = min(left, self.health_period_ms - diff(tick, self._health_tick))
+        if self.inet_period_ms and not self._roam_scanning:
+            if self._inet_probing:
+                left = min(left, self.inet_timeout_ms - diff(tick, self._inet_probe_tick),
+                           _INET_POLL_MS)
+            else:
+                left = min(left, self._inet_wait - diff(tick, self._inet_tick))
         return left
 
     # ---- The health probes (the C owlink_health.c) ----
@@ -2048,6 +2366,72 @@ class OWLink:
         else:
             self._health_tick = tick
             self.counters["probes_skipped"] += 1
+
+    # ---- The internet probe (the C owlink_inet.c) ----
+
+    def _inet_enter(self, tick):
+        """CONNECTED entered: the first probe due at once, no result, the count at 0."""
+        self._inet_leave()
+        self._inet_tick = tick
+        self._inet_wait = 0
+
+    def _inet_leave(self):
+        """CONNECTED left: the probe forgotten (the link abandons it), no result, the count
+        reset."""
+        self._inet_probing = False
+        self._inet_fails = 0
+        self._inet_wanted = INTERNET_UNKNOWN
+
+    def _inet_read(self, tick):
+        """The probe in flight, read before its timeout applies (a probe that ended keeps its
+        result): _INET_READ_PASS, _INET_READ_LIMIT (inet_failures in a row with inet_rejoin),
+        else _INET_READ_NONE (inet_failures in a row without it: the state DOWN)."""
+        if not self._inet_probing:
+            return _INET_READ_NONE
+        http = self.inet_kind == INET_HTTP
+        probe, code = self.link.http_read() if http else self.link.dns_read()
+        timed_out = probe == PROBE_RUNNING and not (
+            0 <= self._ticks_diff(tick, self._inet_probe_tick) < self.inet_timeout_ms)
+        if probe == PROBE_RUNNING and not timed_out:
+            return _INET_READ_NONE
+        self._inet_probing = False
+        self._inet_tick = tick
+        self._inet_wait = self.inet_period_ms
+        self._inet_code = INET_NO_ANSWER if timed_out else code
+        if probe == PROBE_OK and code == (self.inet_status if http else 0):
+            self._inet_fails = 0
+            self._inet_wanted = INTERNET_OK
+            return _INET_READ_PASS
+        self.counters["inet_failures"] += 1
+        if self._inet_fails < 255:
+            self._inet_fails += 1
+        if self._inet_fails >= self.inet_failures:
+            if self.inet_rejoin:
+                return _INET_READ_LIMIT
+            self._inet_wanted = INTERNET_DOWN  # the probes go on
+        return _INET_READ_NONE
+
+    def _inet_start(self, tick):
+        """A probe when due; one that can't start is skipped, tried again a period later. Its
+        start is stamped after the link's call returns."""
+        if not self.inet_period_ms or self._inet_probing:
+            return
+        if 0 <= self._ticks_diff(tick, self._inet_tick) < self._inet_wait:
+            return
+        if self.inet_kind == INET_HTTP:
+            started = self.link.http_start(self.inet_dns_server, self.inet_host, self.inet_path,
+                                           self.inet_port, self.inet_timeout_ms)
+        else:
+            started = self.link.dns_start(self.inet_dns_server, self.inet_host,
+                                          self.inet_timeout_ms)
+        if started:
+            self._inet_probing = True
+            self._inet_probe_tick = self._now()
+            self.counters["inet_probes"] += 1
+        else:
+            self._inet_tick = tick
+            self._inet_wait = self.inet_period_ms
+            self.counters["inet_skipped"] += 1
 
     def _step_recovering(self, tick):
         reading = self._leaving_is_down(self.link.read())
@@ -2119,8 +2503,9 @@ class OWLink:
             timeout = self._backoff_ms
             if join_deferred:
                 timeout += self.leave_timeout_ms
-        elif state == CONNECTED and (self.health_period_ms or self._roam_on()):
-            # Roaming's next deadline, or the probe's (its timeout, or the next probe)
+        elif state == CONNECTED and (self.health_period_ms or self._roam_on() or
+                                     self.inet_period_ms):
+            # Roaming's next deadline, or the probes' (their timeouts, or the next probes)
             return max(0, self._connected_left(tick))
         else:
             return self.poll_period_ms
@@ -2225,10 +2610,29 @@ def status_lines(wifi):
     if st["roam_on"]:
         lines.append("Roaming     : %d roams, %d scans" % (counters["roams"],
                                                          counters["roam_scans"]))
+    if st["inet_on"]:
+        lines.append("Internet    : %s, %d probes, %d failed, %d skipped" % (
+            _inet_state_text(wifi, st), counters["inet_probes"], counters["inet_failures"],
+            counters["inet_skipped"]))
     if st["state"] == BACKOFF:
         retry = st["next_retry_ms"]
         lines.append("Next retry  : in %d.%d s" % (retry // 1000, (retry % 1000) // 100))
     return lines
+
+
+_INET_CODE_TEXT = {INET_NO_ANSWER: "no answer", INET_NO_ADDRESS: "no address",
+                   INET_BAD_RESPONSE: "bad response"}
+
+
+def _inet_state_text(wifi, st):
+    """The Internet line's state: unknown, or OK / down with the latest result's kind and
+    code (-1 to -3 by name)."""
+    if st["inet_state"] == INTERNET_UNKNOWN:
+        return "unknown"
+    code = st["inet_code"]
+    return "%s (%s %s)" % ("OK" if st["inet_state"] == INTERNET_OK else "down",
+                           "HTTP" if wifi.inet_kind == INET_HTTP else "DNS",
+                           _INET_CODE_TEXT.get(code, str(code)))
 
 
 def _history_line(e):
@@ -2245,6 +2649,8 @@ def _history_line(e):
             line += ", " + REASON_NAMES[e["reason"]]
     if e["id"] == EVENT_CONNECTED:
         line += ", connection %d" % e["connection"]
+    if e["id"] in (EVENT_INTERNET_UP, EVENT_INTERNET_DOWN):
+        line += ", code %d" % e["raw"]
     if e["id"] == EVENT_FAILED:
         retry = e["retry_ms"]
         line += ", retry in %d.%d s" % (retry // 1000, (retry % 1000) // 100)

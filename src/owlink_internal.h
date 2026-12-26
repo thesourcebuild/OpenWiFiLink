@@ -2,7 +2,8 @@
  * @file owlink_internal.h
  * @brief Internal to the core: the helpers owlink.c shares with its modules, the link side
  *        (owlink_radio.c), the scan (owlink_scan.c), the event history (owlink_history.c),
- *        the choice of network (owlink_select.c) and the health probes (owlink_health.c).
+ *        the choice of network (owlink_select.c), roaming (owlink_roam.c) and the internet
+ *        probe (owlink_inet.c).
  *
  * owlink.c's rules hold in every module: only the polling task changes the state, and the
  * lock is never held across a port call or the event callback.

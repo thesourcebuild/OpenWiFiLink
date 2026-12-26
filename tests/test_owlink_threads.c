@@ -278,6 +278,7 @@ static int s_flips;        /* T02: link changes made by flipper */
 static owlink_link_t s_link; /* the fake port's link reading */
 static uint32_t s_rand;
 static uint32_t s_probe_reads; /* T02: probe_read() calls */
+static uint32_t s_dns_reads;   /* T02: dns_read() calls */
 static uint32_t s_scans;       /* T02: scan_start() calls */
 
 static owlink_event_id_t s_event_id[MAX_EVENTS];
@@ -552,6 +553,29 @@ static owlink_probe_read_t fp_probe_read(void *ctx)
   return ((n % 3U) == 0U) ? OWLINK_PROBE_FAILED : OWLINK_PROBE_OK;
 }
 
+/* The internet probe (T02): a DNS query, always started; every other answer RCODE 3. */
+static bool fp_dns_start(void *ctx, const owlink_inet_probe_t *probe)
+{
+  (void)ctx;
+  (void)probe;
+  not_under_lock();
+  return true;
+}
+
+static owlink_probe_read_t fp_dns_read(void *ctx, int32_t *code)
+{
+  uint32_t n;
+
+  (void)ctx;
+  not_under_lock();
+  test_lock_take();
+  s_dns_reads++;
+  n = s_dns_reads;
+  test_lock_give();
+  *code = ((n % 2U) == 0U) ? 3 : 0;
+  return OWLINK_PROBE_OK;
+}
+
 static void on_event(void *user, const owlink_event_t *event)
 {
   (void)user;
@@ -587,6 +611,8 @@ static void fresh_manager(bool health)
   port.probe_start = fp_probe_start;
   port.probe_read = fp_probe_read;
   port.join_bssid = fp_join_bssid;
+  port.dns_start = fp_dns_start;
+  port.dns_read = fp_dns_read;
   CHECK(owlink_config_defaults(&cfg) == OWLINK_OK);
   cfg.poll_period_ms = POLL_PERIOD_MS;
   cfg.select = (uint8_t)OWLINK_SELECT_STRONGEST; /* a scan with the requester's two networks */
@@ -601,6 +627,10 @@ static void fresh_manager(bool health)
     cfg.roam_scan_min_ms = 1U;
     cfg.roam_scope = (uint8_t)OWLINK_ROAM_LIST;
     cfg.scan_timeout_ms = 5U; /* the poll that reads a scan's end comes soon: nothing wakes it */
+    cfg.inet_period_ms = 3U;  /* an internet probe every 3 ms, every other one failing */
+    cfg.inet_timeout_ms = 2U;
+    cfg.inet_failures = 1U;
+    cfg.inet_host = "example.com";
   }
 
   set_link(OWLINK_LINK_DOWN);
@@ -704,7 +734,9 @@ static void status_reader(void)
         (second.cooldown_left_ms > 300U) || (st.history_capacity != 8U) ||
         (st.history_count > st.history_capacity) || !history_ok || !st.roam_on ||
         (st.counters.roams > st.counters.roam_scans) ||
-        (st.counters.roams > st.counters.join_attempts))
+        (st.counters.roams > st.counters.join_attempts) || !st.inet_on ||
+        ((st.state != OWLINK_STATE_CONNECTED) && (st.inet_state != OWLINK_INTERNET_UNKNOWN)) ||
+        (st.counters.inet_failures > st.counters.inet_probes))
     {
       s_status_bad++;
     }
@@ -937,10 +969,10 @@ static void test_T02_stress(void)
   test_lock_give();
   CHECK(owlink_get_status(&s_wifi, &st) == OWLINK_OK);
   printf("  %d lock takes, %d polls, %d status reads, %d requests, %d flips, %d events, "
-         "%lu cooldowns, %lu roam scans, %lu roams\n",
+         "%lu cooldowns, %lu roam scans, %lu roams, %lu internet probes\n",
          takes, polls, status_reads, requests, flips, event_count(),
          (unsigned long)st.counters.cooldowns, (unsigned long)st.counters.roam_scans,
-         (unsigned long)st.counters.roams);
+         (unsigned long)st.counters.roams, (unsigned long)st.counters.inet_probes);
   /* Each thread worked through the manager: every request kind once, every link twice. */
   CHECK(polls > 10);
   CHECK(status_reads > 10);

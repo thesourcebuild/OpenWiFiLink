@@ -11,6 +11,7 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -404,6 +405,52 @@ static owlink_probe_read_t fp_probe_read(void *ctx)
   return s_probe_read;
 }
 
+/* The fake internet probe (S58 on): whether a start succeeds, what the read answers with its
+ * code, and what the latest start got. */
+static bool s_inet_start_ok;
+static owlink_probe_read_t s_inet_read;
+static int32_t s_inet_code;
+static int s_calls_inet_start;
+static int s_calls_inet_read;
+static bool s_inet_http;                 /* the latest start was http_start() */
+static owlink_inet_probe_t s_inet_probe; /* what it got */
+static uint32_t s_inet_at;               /* the fake clock at it */
+static uint32_t s_inet_start_ms;         /* how long each start takes */
+
+static bool fp_inet_start(const owlink_inet_probe_t *probe, bool http)
+{
+  port_call();
+  s_calls_inet_start++;
+  s_inet_http = http;
+  s_inet_probe = *probe;
+  s_inet_at = s_clock;
+  s_clock += s_inet_start_ms;
+  log_add(http ? "http;" : "dns;");
+  return s_inet_start_ok;
+}
+
+static bool fp_dns_start(void *ctx, const owlink_inet_probe_t *probe)
+{
+  (void)ctx;
+  return fp_inet_start(probe, false);
+}
+
+static bool fp_http_start(void *ctx, const owlink_inet_probe_t *probe)
+{
+  (void)ctx;
+  return fp_inet_start(probe, true);
+}
+
+/* dns_read() and http_read(). */
+static owlink_probe_read_t fp_inet_read(void *ctx, int32_t *code)
+{
+  (void)ctx;
+  port_call();
+  s_calls_inet_read++;
+  *code = s_inet_code;
+  return s_inet_read;
+}
+
 /* The manager's lock (owlink_set_lock()): taking it twice, or giving back one not held,
  * is an error. S32 makes it fail on demand (a failed take holds nothing). */
 static bool fp_lock(void *arg, bool lock)
@@ -659,6 +706,15 @@ static void reset_at(const owlink_config_t *cfg, uint32_t clock)
   s_probe_at = 0U;
   s_probe_start_ms = 0U;
   s_probe_failures_at_failed = 0U;
+  s_inet_start_ok = true;
+  s_inet_read = OWLINK_PROBE_RUNNING;
+  s_inet_code = 0;
+  s_calls_inet_start = 0;
+  s_calls_inet_read = 0;
+  s_inet_http = false;
+  memset(&s_inet_probe, 0, sizeof(s_inet_probe));
+  s_inet_at = 0U;
+  s_inet_start_ms = 0U;
   s_info_bssid = false;
   {
     static const uint8_t default_ap[6] = {0x02U, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U};
@@ -1408,7 +1464,7 @@ static void test_S24_events(void)
   static const char *const names[OWLINK_EVENT_COUNT] = {
       "STARTED", "JOINING",         "CONNECTED",     "LINK_INTERRUPTED",
       "FAILED",  "RADIO_RESTARTED", "INTERFACE_OFF", "STOPPED", "DISCONNECTED",
-      "NETWORK_CHANGED", "SCANNING"};
+      "NETWORK_CHANGED", "SCANNING", "INTERNET_UP", "INTERNET_DOWN"};
   static const owlink_network_t two[2] = {{"TestNet", "secret-pass"}, {"NetB", NULL}};
   owlink_config_t cfg;
   int id;
@@ -1467,9 +1523,11 @@ static void test_S24_events(void)
   advance(60U);
   check_event(last_event(), OWLINK_EVENT_STOPPED, OWLINK_REASON_NONE, 0, 0U);
 
+  /* Every transition's event came (the internet probe's notices: S58); every name. */
   for (id = 0; id < (int)OWLINK_EVENT_COUNT; id++)
   {
-    ASSERT_TRUE(first_event((owlink_event_id_t)id) != NULL);
+    ASSERT_TRUE((id >= (int)OWLINK_EVENT_INTERNET_UP) ||
+                (first_event((owlink_event_id_t)id) != NULL));
     ASSERT_TRUE(strcmp(owlink_event_name((owlink_event_id_t)id), names[id]) == 0);
   }
   ASSERT_TRUE(strcmp(owlink_event_name(OWLINK_EVENT_COUNT), "?") == 0);
@@ -2138,6 +2196,10 @@ static void hold_while_leaving(uint32_t ms)
     wait = owlink_poll(&s_mgr);
     ASSERT_TRUE(wait > 0U);
     ASSERT_TRUE(wait <= s_mgr.cfg.poll_period_ms);
+    if (wait == 0U)
+    {
+      wait = 1U; /* a failed check: go on all the same */
+    }
     if (wait > left)
     {
       wait = left;
@@ -2308,6 +2370,7 @@ static void test_S20_init_and_config(void)
   ASSERT_EQ(cfg.roam_scan_min_ms, 60000);
   ASSERT_EQ(cfg.roam_margin_db, 8);
   ASSERT_EQ(cfg.roam_scope, OWLINK_ROAM_SAME_SSID);
+  ASSERT_EQ(cfg.inet_period_ms, 0); /* the internet probe off (S61 checks the rest) */
 
   ASSERT_EQ(owlink_init(&m, &port, NULL, "TestNet", NULL), OWLINK_OK);
   ASSERT_EQ(m.cfg.cooldown_ms, 0);
@@ -2322,6 +2385,10 @@ static void test_S20_init_and_config(void)
     ASSERT_FALSE(st20.roam_on); /* roaming off */
     ASSERT_EQ(st20.counters.roams, 0);
     ASSERT_EQ(st20.counters.roam_scans, 0);
+    ASSERT_FALSE(st20.inet_on); /* the internet probe off */
+    ASSERT_EQ(st20.inet_state, OWLINK_INTERNET_UNKNOWN);
+    ASSERT_EQ(st20.inet_code, 0);
+    ASSERT_EQ(st20.counters.inet_probes, 0);
   }
   ASSERT_EQ(m.cfg.poll_period_ms, cfg.poll_period_ms);
   ASSERT_EQ(m.cfg.start_timeout_ms, cfg.start_timeout_ms);
@@ -6631,6 +6698,10 @@ static void wait_never_zero(uint32_t ms)
     wait = owlink_poll(&s_mgr);
     ASSERT_TRUE(wait > 0U);
     ASSERT_TRUE(wait <= s_mgr.cfg.poll_period_ms);
+    if (wait == 0U)
+    {
+      wait = 1U; /* a failed check: go on all the same */
+    }
     if (wait > left)
     {
       wait = left;
@@ -7421,6 +7492,1194 @@ static void test_C08_history_lines_roam(void)
   ASSERT_LOCKING();
 }
 
+/*=======================================================================================
+ * The internet probe (S58 on)
+ *=======================================================================================*/
+
+/* The internet probe on: every second, a 300 ms timeout, 2 failures (the default); DNS for
+ * example.com, or HTTP of /generate_204 from connectivity.example. */
+static owlink_config_t inet_cfg(owlink_inet_t kind)
+{
+  owlink_config_t cfg;
+
+  ASSERT_EQ(owlink_config_defaults(&cfg), OWLINK_OK);
+  cfg.inet_period_ms = 1000U;
+  cfg.inet_timeout_ms = 300U;
+  cfg.inet_kind = (uint8_t)kind;
+  cfg.inet_host = (kind == OWLINK_INET_HTTP) ? "connectivity.example" : "example.com";
+  cfg.inet_path = "/generate_204";
+  return cfg;
+}
+
+/* The fake port with the health probe and both internet probes. */
+static owlink_port_t inet_port(void)
+{
+  owlink_port_t port = probe_port();
+
+  port.dns_start = fp_dns_start;
+  port.dns_read = fp_inet_read;
+  port.http_start = fp_http_start;
+  port.http_read = fp_inet_read;
+  return port;
+}
+
+/* A fresh manager on the internet probing port, one network (the fake state as reset()
+ * leaves it). */
+static void reset_inet(const owlink_config_t *cfg)
+{
+  owlink_port_t port = inet_port();
+
+  reset(NULL);
+  ASSERT_EQ(owlink_init(&s_mgr, &port, cfg, "TestNet", "secret-pass"), OWLINK_OK);
+  after_init();
+}
+
+/* Run until @p n internet probes have been started (bounded). */
+static void run_until_inet(int n)
+{
+  int guard = 0;
+
+  while ((s_calls_inet_start < n) && (guard < 100000))
+  {
+    advance(5U);
+    guard++;
+  }
+  ASSERT_TRUE(s_calls_inet_start >= n);
+}
+
+/* Run until there have been @p n events @p id (bounded). */
+static void run_until_count(owlink_event_id_t id, int n)
+{
+  int guard = 0;
+
+  while ((count_events(id) < n) && (guard < 100000))
+  {
+    advance(5U);
+    guard++;
+  }
+  ASSERT_TRUE(count_events(id) >= n);
+}
+
+static void test_S58_dns_probe(void)
+{
+  owlink_config_t cfg = inet_cfg(OWLINK_INET_DNS);
+  const event_t *up;
+  const event_t *down;
+  uint32_t t0;
+  int starts;
+
+  /* Off by default: no probe, and the status says so. */
+  reset_inet(NULL);
+  connect_now();
+  advance(5000U);
+  ASSERT_EQ(s_calls_inet_start, 0);
+  ASSERT_EQ(s_calls_inet_read, 0);
+  ASSERT_FALSE(status().inet_on);
+  ASSERT_EQ(status().inet_state, OWLINK_INTERNET_UNKNOWN);
+
+  /* A pass: the first probe at the first poll that reads UP after CONNECTED (entered within a
+   * period of init), with the name, the station's DNS server and the timeout; INTERNET_UP with
+   * raw 0 and the connection, the state OK, CONNECTED and its clock kept; the next probe a
+   * period after the poll that read the result; no second INTERNET_UP. */
+  reset_inet(&cfg);
+  s_inet_read = OWLINK_PROBE_OK;
+  connect_now();
+  ASSERT_TRUE(status().inet_on);
+  t0 = must_first(OWLINK_EVENT_CONNECTED)->at;
+  ASSERT_TRUE((t0 - 1000U) < cfg.inet_period_ms);
+  ASSERT_EQ(s_calls_inet_start, 1);
+  ASSERT_EQ(s_inet_at, t0 + 1U);
+  ASSERT_FALSE(s_inet_http);
+  ASSERT_TRUE(strcmp(s_inet_probe.host, "example.com") == 0);
+  ASSERT_EQ(s_inet_probe.dns_server[0], 0);
+  ASSERT_EQ(s_inet_probe.dns_server[3], 0);
+  ASSERT_EQ(s_inet_probe.timeout_ms, 300U);
+  up = must_first(OWLINK_EVENT_INTERNET_UP);
+  ASSERT_EQ(up->at, t0 + 21U);
+  ASSERT_EQ(up->raw, 0);
+  ASSERT_EQ(up->reason, OWLINK_REASON_NONE);
+  ASSERT_EQ(up->retry_ms, 0U);
+  ASSERT_EQ(up->connection, must_first(OWLINK_EVENT_CONNECTED)->connection);
+  ASSERT_TRUE(ssid_is(up->ssid, "TestNet"));
+  ASSERT_FALSE(up->has_bssid);
+  ASSERT_EQ(status().inet_state, OWLINK_INTERNET_OK);
+  ASSERT_EQ(status().inet_code, 0);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(status().time_in_state_ms, (uint64_t)(s_clock - t0));
+  ASSERT_EQ(status().connection, up->connection);
+  run_until_inet(2);
+  ASSERT_EQ(s_inet_at, t0 + 1021U);
+  advance(3000U);
+  ASSERT_EQ(count_events(OWLINK_EVENT_INTERNET_UP), 1);
+  ASSERT_EQ(count_events(OWLINK_EVENT_INTERNET_DOWN), 0);
+
+  /* A pass proves traffic: after a NO_TRAFFIC rejoin the escalation starts over. */
+  reset_inet(&cfg);
+  connect_now();
+  ASSERT_EQ(owlink_report_no_traffic(&s_mgr, status().connection), OWLINK_OK);
+  run_until_count(OWLINK_EVENT_CONNECTED, 2);
+  ASSERT_TRUE(s_mgr.traffic_unproven);
+  ASSERT_EQ(s_mgr.restartable_failures, 1);
+  s_inet_read = OWLINK_PROBE_OK;
+  run_until_count(OWLINK_EVENT_INTERNET_UP, 1);
+  ASSERT_FALSE(s_mgr.traffic_unproven);
+  ASSERT_EQ(s_mgr.restartable_failures, 0);
+
+  /* Failures: RCODE 3, then NODATA (-2): INTERNET_DOWN with the last code, still CONNECTED;
+   * the probes go on: a timeout (-1) is one more failure, no event; then a pass: INTERNET_UP,
+   * the count at 0. */
+  reset_inet(&cfg);
+  s_inet_read = OWLINK_PROBE_OK;
+  s_inet_code = 3;
+  connect_now();
+  t0 = must_first(OWLINK_EVENT_CONNECTED)->at;
+  ASSERT_EQ(status().counters.inet_failures, 1U);
+  ASSERT_EQ(status().inet_code, 3);
+  ASSERT_EQ(status().inet_state, OWLINK_INTERNET_UNKNOWN);
+  s_inet_read = OWLINK_PROBE_FAILED;
+  s_inet_code = -2;
+  run_until_inet(2);
+  advance(30U);
+  down = must_first(OWLINK_EVENT_INTERNET_DOWN);
+  ASSERT_EQ(down->raw, -2);
+  ASSERT_EQ(down->at, t0 + 1041U);
+  ASSERT_EQ(down->connection, status().connection);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(status().inet_state, OWLINK_INTERNET_DOWN);
+  ASSERT_EQ(status().inet_code, -2);
+  ASSERT_EQ(s_calls_leave, 0);
+  s_inet_read = OWLINK_PROBE_RUNNING;
+  run_until_inet(3);
+  ASSERT_EQ(s_inet_at, t0 + 2041U);
+  advance(320U); /* its timeout at 2341 */
+  ASSERT_EQ(status().counters.inet_failures, 3U);
+  ASSERT_EQ(status().inet_code, -1);
+  ASSERT_EQ(s_mgr.inet_fail_count, 3);
+  ASSERT_EQ(count_events(OWLINK_EVENT_INTERNET_DOWN), 1);
+  s_inet_read = OWLINK_PROBE_OK;
+  s_inet_code = 0;
+  run_until_inet(4);
+  advance(30U);
+  ASSERT_EQ(count_events(OWLINK_EVENT_INTERNET_UP), 1);
+  ASSERT_EQ(latest_event(OWLINK_EVENT_INTERNET_UP)->raw, 0);
+  ASSERT_EQ(status().inet_state, OWLINK_INTERNET_OK);
+  ASSERT_EQ(s_mgr.inet_fail_count, 0);
+  ASSERT_EQ(status().counters.inet_probes, 4U);
+  ASSERT_EQ(status().counters.inet_skipped, 0U);
+  ASSERT_EQ(count_events(OWLINK_EVENT_FAILED), 0);
+
+  /* A FAILED read is a failure whatever its code, 0 included. */
+  reset_inet(&cfg);
+  s_inet_read = OWLINK_PROBE_FAILED;
+  s_inet_code = 0;
+  connect_now();
+  ASSERT_EQ(status().counters.inet_failures, 1U);
+  ASSERT_EQ(count_events(OWLINK_EVENT_INTERNET_UP), 0);
+  ASSERT_EQ(s_mgr.inet_fail_count, 1);
+
+  /* Back in CONNECTED within a period of the last read (through RECOVERING): the first probe
+   * at the first poll that reads UP, not at the old due. */
+  reset_inet(&cfg);
+  s_inet_read = OWLINK_PROBE_OK;
+  connect_now();
+  starts = s_calls_inet_start;
+  set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_RECOVERING);
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(count_events(OWLINK_EVENT_CONNECTED), 2);
+  ASSERT_EQ(s_calls_inet_start, starts + 1);
+  ASSERT_EQ(s_inet_at, latest_event(OWLINK_EVENT_CONNECTED)->at + 1U);
+  ASSERT_TRUE((s_inet_at - must_first(OWLINK_EVENT_CONNECTED)->at) < 1000U);
+
+  /* A start the port refuses: skipped, tried again a period later, never read. */
+  reset_inet(&cfg);
+  s_inet_start_ok = false;
+  connect_now();
+  t0 = must_first(OWLINK_EVENT_CONNECTED)->at;
+  advance_to(t0 + 2020U);
+  ASSERT_EQ(s_calls_inet_start, 3); /* at t0 + 1, 1001, 2001 */
+  ASSERT_EQ(s_inet_at, t0 + 2001U);
+  ASSERT_EQ(s_calls_inet_read, 0);
+  ASSERT_EQ(status().counters.inet_skipped, 3U);
+  ASSERT_EQ(status().counters.inet_probes, 0U);
+  ASSERT_EQ(status().inet_state, OWLINK_INTERNET_UNKNOWN);
+
+  /* Leaving CONNECTED: the probe forgotten, the count reset, the state UNKNOWN, no event (the
+   * DISCONNECTED says it). Back in CONNECTED, the first probe at its first UP poll. */
+  reset_inet(&cfg);
+  s_inet_read = OWLINK_PROBE_OK;
+  connect_now();
+  ASSERT_EQ(status().inet_state, OWLINK_INTERNET_OK);
+  s_inet_read = OWLINK_PROBE_FAILED;
+  s_inet_code = 3;
+  run_until_inet(2);
+  advance(30U);
+  ASSERT_EQ(s_mgr.inet_fail_count, 1);
+  s_inet_read = OWLINK_PROBE_RUNNING;
+  run_until_inet(3);
+  ASSERT_TRUE(s_mgr.inet_probing);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(30U);
+  ASSERT_EQ(latest_event(OWLINK_EVENT_FAILED)->reason, OWLINK_REASON_LINK_LOST);
+  ASSERT_EQ(status().inet_state, OWLINK_INTERNET_UNKNOWN);
+  ASSERT_FALSE(s_mgr.inet_probing);
+  ASSERT_EQ(s_mgr.inet_fail_count, 0);
+  ASSERT_EQ(count_events(OWLINK_EVENT_INTERNET_DOWN), 0);
+  starts = s_calls_inet_start;
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  run_until_count(OWLINK_EVENT_CONNECTED, 2);
+  run_until_inet(starts + 1);
+  ASSERT_EQ(s_inet_at, latest_event(OWLINK_EVENT_CONNECTED)->at + 1U);
+  ASSERT_LOCKING();
+}
+
+static void test_S59_http_probe(void)
+{
+  static const int32_t fails[5] = {302, 200, -1, -2, -3};
+  owlink_config_t cfg = inet_cfg(OWLINK_INET_HTTP);
+  uint32_t start;
+  int downs;
+  int ups;
+  int i;
+
+  /* http_start() gets the host, the path, the port, the DNS server and the timeout; 204
+   * passes: INTERNET_UP with raw 204. */
+  cfg.inet_port = 8080U;
+  cfg.inet_dns_server[0] = 9U;
+  cfg.inet_dns_server[3] = 7U;
+  reset_inet(&cfg);
+  s_inet_read = OWLINK_PROBE_OK;
+  s_inet_code = 204;
+  connect_now();
+  ASSERT_TRUE(s_inet_http);
+  ASSERT_TRUE(strcmp(s_inet_probe.host, "connectivity.example") == 0);
+  ASSERT_TRUE(strcmp(s_inet_probe.path, "/generate_204") == 0);
+  ASSERT_EQ(s_inet_probe.port, 8080U);
+  ASSERT_EQ(s_inet_probe.dns_server[0], 9);
+  ASSERT_EQ(s_inet_probe.dns_server[3], 7);
+  ASSERT_EQ(s_inet_probe.timeout_ms, 300U);
+  ASSERT_EQ(must_first(OWLINK_EVENT_INTERNET_UP)->raw, 204);
+  ASSERT_EQ(status().inet_state, OWLINK_INTERNET_OK);
+  ASSERT_EQ(status().inet_code, 204);
+
+  /* With one failure the limit, each failing code reads down with it: a portal's 302, a 200,
+   * no answer, no address, a malformed response; a pass after each reads up. */
+  cfg = inet_cfg(OWLINK_INET_HTTP);
+  cfg.inet_failures = 1U;
+  reset_inet(&cfg);
+  s_inet_read = OWLINK_PROBE_OK;
+  s_inet_code = 204;
+  connect_now();
+  for (i = 0; i < 5; i++)
+  {
+    downs = count_events(OWLINK_EVENT_INTERNET_DOWN);
+    ups = count_events(OWLINK_EVENT_INTERNET_UP);
+    s_inet_read = (fails[i] > 0) ? OWLINK_PROBE_OK : OWLINK_PROBE_FAILED;
+    s_inet_code = fails[i];
+    run_until_count(OWLINK_EVENT_INTERNET_DOWN, downs + 1);
+    ASSERT_EQ(latest_event(OWLINK_EVENT_INTERNET_DOWN)->raw, fails[i]);
+    ASSERT_EQ(status().inet_code, fails[i]);
+    s_inet_read = OWLINK_PROBE_OK;
+    s_inet_code = 204;
+    run_until_count(OWLINK_EVENT_INTERNET_UP, ups + 1);
+  }
+  ASSERT_EQ(status().counters.inet_failures, 5U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+
+  /* inet_status 200: 200 passes, 204 fails. */
+  cfg = inet_cfg(OWLINK_INET_HTTP);
+  cfg.inet_status = 200U;
+  cfg.inet_failures = 1U;
+  reset_inet(&cfg);
+  s_inet_read = OWLINK_PROBE_OK;
+  s_inet_code = 200;
+  connect_now();
+  ASSERT_EQ(must_first(OWLINK_EVENT_INTERNET_UP)->raw, 200);
+  s_inet_code = 204;
+  run_until_count(OWLINK_EVENT_INTERNET_DOWN, 1);
+  ASSERT_EQ(latest_event(OWLINK_EVENT_INTERNET_DOWN)->raw, 204);
+
+  /* A start that takes 100 ms: the timeout counts from its return. */
+  cfg = inet_cfg(OWLINK_INET_HTTP);
+  cfg.inet_failures = 1U;
+  reset_inet(&cfg);
+  s_inet_start_ms = 100U;
+  connect_now();
+  start = s_inet_at + 100U; /* its return */
+  advance_to(start + 290U);
+  ASSERT_EQ(count_events(OWLINK_EVENT_INTERNET_DOWN), 0);
+  advance_to(start + 310U);
+  ASSERT_EQ(must_first(OWLINK_EVENT_INTERNET_DOWN)->at, start + 300U);
+  s_inet_start_ms = 0U;
+
+  /* The port's own deadline (FAILED with -2 while it still resolves) before the core's
+   * timeout: the event carries -2. A port that keeps reading RUNNING: -1 at inet_timeout_ms. */
+  cfg = inet_cfg(OWLINK_INET_HTTP);
+  cfg.inet_failures = 1U;
+  reset_inet(&cfg);
+  connect_now();
+  start = s_inet_at;
+  advance_to(start + 250U);
+  ASSERT_EQ(count_events(OWLINK_EVENT_INTERNET_DOWN), 0);
+  s_inet_read = OWLINK_PROBE_FAILED;
+  s_inet_code = -2;
+  advance_to(start + 280U);
+  ASSERT_EQ(must_first(OWLINK_EVENT_INTERNET_DOWN)->raw, -2);
+  ASSERT_TRUE(must_first(OWLINK_EVENT_INTERNET_DOWN)->at <= (start + 300U));
+  reset_inet(&cfg);
+  connect_now();
+  start = s_inet_at;
+  advance_to(start + 290U);
+  ASSERT_EQ(count_events(OWLINK_EVENT_INTERNET_DOWN), 0);
+  advance_to(start + 310U);
+  ASSERT_EQ(must_first(OWLINK_EVENT_INTERNET_DOWN)->raw, -1);
+  ASSERT_EQ(must_first(OWLINK_EVENT_INTERNET_DOWN)->at, start + 300U);
+  ASSERT_LOCKING();
+}
+
+/* The scanning, BSSID-joining port with both probes. */
+static owlink_port_t roam_inet_port(void)
+{
+  owlink_port_t port = roam_probe_port();
+
+  port.dns_start = fp_dns_start;
+  port.dns_read = fp_inet_read;
+  port.http_start = fp_http_start;
+  port.http_read = fp_inet_read;
+  return port;
+}
+
+static void test_S60_inet_order(void)
+{
+  owlink_config_t cfg = inet_cfg(OWLINK_INET_DNS);
+  uint32_t t0;
+  uint32_t wait;
+  int starts;
+  int i;
+
+  /* inet_rejoin: the limit leaves and fails with NO_TRAFFIC (no INTERNET_DOWN), counting
+   * towards a radio restart; after the rejoin a pass starts the escalation over. */
+  cfg.inet_rejoin = true;
+  reset_inet(&cfg);
+  s_inet_read = OWLINK_PROBE_FAILED;
+  s_inet_code = -1;
+  connect_now();
+  run_until_count(OWLINK_EVENT_FAILED, 1);
+  ASSERT_EQ(latest_event(OWLINK_EVENT_FAILED)->reason, OWLINK_REASON_NO_TRAFFIC);
+  ASSERT_EQ(s_calls_leave, 1);
+  ASSERT_EQ(count_events(OWLINK_EVENT_INTERNET_DOWN), 0);
+  ASSERT_EQ(s_mgr.restartable_failures, 1);
+  ASSERT_EQ(status().counters.inet_failures, 2U);
+  s_inet_read = OWLINK_PROBE_OK;
+  s_inet_code = 0;
+  run_until_count(OWLINK_EVENT_INTERNET_UP, 1);
+  ASSERT_EQ(s_mgr.restartable_failures, 0);
+  ASSERT_FALSE(s_mgr.traffic_unproven);
+
+  /* The link reads DOWN at the poll whose failure reaches the limit: the driver's row wins
+   * (LINK_LOST), no notice, the state UNKNOWN; the failure is counted. */
+  cfg = inet_cfg(OWLINK_INET_DNS);
+  reset_inet(&cfg);
+  s_inet_read = OWLINK_PROBE_FAILED;
+  s_inet_code = 3;
+  connect_now();
+  ASSERT_EQ(s_mgr.inet_fail_count, 1);
+  s_inet_read = OWLINK_PROBE_RUNNING;
+  run_until_inet(2);
+  s_inet_read = OWLINK_PROBE_FAILED;
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(30U);
+  ASSERT_EQ(latest_event(OWLINK_EVENT_FAILED)->reason, OWLINK_REASON_LINK_LOST);
+  ASSERT_EQ(count_events(OWLINK_EVENT_INTERNET_DOWN), 0);
+  ASSERT_EQ(status().inet_state, OWLINK_INTERNET_UNKNOWN);
+  ASSERT_EQ(status().counters.inet_failures, 2U);
+
+  /* A pass at a poll that reads JOINING: traffic proven, no INTERNET_UP. */
+  reset_inet(&cfg);
+  connect_now();
+  ASSERT_EQ(owlink_report_no_traffic(&s_mgr, status().connection), OWLINK_OK);
+  run_until_count(OWLINK_EVENT_CONNECTED, 2);
+  starts = s_calls_inet_start;
+  run_until_inet(starts + 1);
+  ASSERT_TRUE(s_mgr.traffic_unproven);
+  s_inet_read = OWLINK_PROBE_OK;
+  s_inet_code = 0;
+  set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 0);
+  advance(30U);
+  ASSERT_EQ(state(), OWLINK_STATE_RECOVERING);
+  ASSERT_FALSE(s_mgr.traffic_unproven);
+  ASSERT_EQ(count_events(OWLINK_EVENT_INTERNET_UP), 0);
+
+  /* With the health probe on both run, each with its own count: a health OK between two
+   * internet failures doesn't stop the internet limit. */
+  cfg = inet_cfg(OWLINK_INET_DNS);
+  cfg.health_period_ms = 1000U;
+  cfg.health_timeout_ms = 300U;
+  reset_inet(&cfg);
+  s_inet_read = OWLINK_PROBE_FAILED;
+  s_inet_code = -1;
+  s_probe_read = OWLINK_PROBE_OK;
+  connect_now();
+  t0 = must_first(OWLINK_EVENT_CONNECTED)->at;
+  run_until_count(OWLINK_EVENT_INTERNET_DOWN, 1);
+  ASSERT_EQ(must_first(OWLINK_EVENT_INTERNET_DOWN)->at, t0 + 1041U);
+  ASSERT_TRUE(s_calls_probe_read >= 1); /* its OK at t0 + 1021, between the two failures */
+  ASSERT_EQ(count_events(OWLINK_EVENT_FAILED), 0);
+
+  /* An internet pass and a health failure read at one poll: the pass first, so the health
+   * count (1 before) starts over and the failure leaves it at 1: no rejoin. */
+  cfg = inet_cfg(OWLINK_INET_DNS);
+  cfg.inet_period_ms = 1500U;
+  cfg.inet_timeout_ms = 900U;
+  cfg.inet_failures = 5U;
+  cfg.health_period_ms = 1000U;
+  cfg.health_timeout_ms = 900U;
+  reset_inet(&cfg);
+  connect_now();
+  i = 0;
+  while (!(s_mgr.probing && s_mgr.inet_probing && (s_mgr.probe_fail_count == 1U)) &&
+         (i < 10000))
+  {
+    advance(10U);
+    i++;
+  }
+  ASSERT_TRUE(s_mgr.probing && s_mgr.inet_probing);
+  ASSERT_EQ(s_mgr.probe_fail_count, 1);
+  s_probe_read = OWLINK_PROBE_FAILED;
+  s_inet_read = OWLINK_PROBE_OK;
+  s_inet_code = 0;
+  advance(30U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(count_events(OWLINK_EVENT_FAILED), 0);
+  ASSERT_EQ(s_mgr.probe_fail_count, 1);
+  ASSERT_EQ(count_events(OWLINK_EVENT_INTERNET_UP), 1);
+
+  /* With roaming: while the internet probe runs every wait is above 0 and at most 20 ms. A
+   * roam scan asked for (at 3150) while both probes run waits for the later of their ends
+   * (the health probe's at 4850, past the internet probe's at 3951); the scan running holds
+   * the internet probe due at 4951, which starts when the scan times out (7850). */
+  cfg = roam_cfg();
+  cfg.inet_period_ms = 1000U;
+  cfg.inet_timeout_ms = 900U;
+  cfg.inet_failures = 5U;
+  cfg.inet_host = "example.com";
+  cfg.health_period_ms = 1900U;
+  cfg.health_timeout_ms = 1800U;
+  cfg.health_failures = 5U;
+  roam_connected_on(&cfg, roam_inet_port(), s_one_a, NULL, 1U);
+  ASSERT_EQ(s_inet_at, 1151U);
+  for (i = 0; i < 30; i++)
+  {
+    wait = owlink_poll(&s_mgr);
+    ASSERT_TRUE(wait > 0U);
+    ASSERT_TRUE(!s_mgr.inet_probing || (wait <= 20U));
+    s_clock += wait;
+  }
+  s_scan_poll = OWLINK_SCAN_RUNNING;
+  advance_to(3200U);
+  ASSERT_TRUE(s_mgr.roam_asked);
+  ASSERT_TRUE(s_mgr.probing && s_mgr.inet_probing);
+  ASSERT_EQ(s_calls_scan_start, 0);
+  advance_to(4840U);
+  ASSERT_EQ(s_calls_scan_start, 0);
+  advance_to(4860U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_EQ(s_scan_at, 4850U);
+  advance_to(5000U);
+  wait_never_zero(2800U); /* the internet probe due at 4951, held: no wait of 0 */
+  advance_to(7840U);
+  ASSERT_EQ(s_calls_inet_start, 2); /* at 1151 and 3051 */
+  advance_to(7860U);
+  ASSERT_EQ(s_calls_inet_start, 3);
+  ASSERT_EQ(s_inet_at, 7850U);
+
+  /* The internet probe alone in flight (3051 to 3951) when a roam scan is asked for (3150):
+   * the scan at its end. The next request (5150) waits out the minimum (10800 ms, to 14751),
+   * then the internet probe in flight from 14451 to 15351: every wait above 0, the scan at
+   * 15351. */
+  cfg = roam_cfg();
+  cfg.inet_period_ms = 1000U;
+  cfg.inet_timeout_ms = 900U;
+  cfg.inet_failures = 50U;
+  cfg.inet_host = "example.com";
+  cfg.roam_scan_min_ms = 10800U;
+  roam_connected_on(&cfg, roam_inet_port(), s_one_a, NULL, 1U);
+  s_scan_poll = OWLINK_SCAN_FAILED;
+  advance_to(3940U);
+  ASSERT_TRUE(s_mgr.roam_asked);
+  ASSERT_EQ(s_calls_scan_start, 0);
+  advance_to(3960U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_EQ(s_scan_at, 3951U);
+  advance_to(14700U);
+  ASSERT_TRUE(s_mgr.roam_asked);
+  ASSERT_TRUE(s_mgr.inet_probing);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  wait_never_zero(640U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  advance_to(15360U);
+  ASSERT_EQ(s_calls_scan_start, 2);
+  ASSERT_EQ(s_scan_at, 15351U);
+
+  /* Right after a roam (scanned at 3150, CONNECTED again by 3400): the first probe at the
+   * first poll that reads UP after the new CONNECTED; the state, unknown from the roam's
+   * JOINING, reads up again with a second INTERNET_UP. */
+  cfg = roam_cfg();
+  cfg.inet_period_ms = 1000U;
+  cfg.inet_timeout_ms = 300U;
+  cfg.inet_host = "example.com";
+  roam_connected_on(&cfg, roam_inet_port(), s_one_a, NULL, 1U);
+  s_inet_read = OWLINK_PROBE_OK;
+  advance(500U);
+  ASSERT_EQ(status().inet_state, OWLINK_INTERNET_OK);
+  scan_add_ap("NetA", -60, 2U, false, 11U);
+  advance_to(3400U);
+  ASSERT_EQ(status().counters.roams, 1U);
+  ASSERT_EQ(count_events(OWLINK_EVENT_CONNECTED), 2);
+  ASSERT_EQ(s_inet_at, latest_event(OWLINK_EVENT_CONNECTED)->at + 1U);
+  ASSERT_EQ(count_events(OWLINK_EVENT_INTERNET_UP), 2);
+  ASSERT_TRUE(latest_event(OWLINK_EVENT_INTERNET_UP) > latest_event(OWLINK_EVENT_CONNECTED));
+  ASSERT_LOCKING();
+}
+
+static void test_S61_inet_config(void)
+{
+  static const char long_label[] =
+      "a23456789012345678901234567890123456789012345678901234567890123"; /* 63 */
+  char name[260];
+  char path[140];
+  owlink_port_t port = inet_port();
+  owlink_port_t plain = fake_port();
+  owlink_port_t dns_only = fake_port();
+  owlink_config_t cfg;
+  owlink_t m;
+  size_t i;
+
+  /* Off by default, on any port; inet_kind is checked even then. */
+  ASSERT_EQ(owlink_config_defaults(&cfg), OWLINK_OK);
+  ASSERT_EQ(cfg.inet_period_ms, 0U);
+  ASSERT_EQ(cfg.inet_kind, OWLINK_INET_DNS);
+  ASSERT_TRUE(cfg.inet_host == NULL);
+  ASSERT_TRUE(cfg.inet_path == NULL);
+  ASSERT_EQ(cfg.inet_port, 80U);
+  ASSERT_EQ(cfg.inet_status, 204U);
+  ASSERT_EQ(cfg.inet_dns_server[0] | cfg.inet_dns_server[1] | cfg.inet_dns_server[2] |
+                cfg.inet_dns_server[3],
+            0);
+  ASSERT_EQ(cfg.inet_timeout_ms, 5000U);
+  ASSERT_EQ(cfg.inet_failures, 2U);
+  ASSERT_FALSE(cfg.inet_rejoin);
+  ASSERT_EQ(owlink_init(&m, &plain, &cfg, "NetA", "pass-a"), OWLINK_OK);
+  cfg.inet_kind = 2U;
+  ASSERT_EQ(owlink_init(&m, &plain, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+
+  /* DNS on: the name rules at their edges; a dotted IPv4 isn't a name to resolve, but "1234"
+   * and "010.0.0.1" are names. */
+  cfg = inet_cfg(OWLINK_INET_DNS);
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+  cfg.inet_host = NULL;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg.inet_host = "";
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg.inet_host = "1.2.3.4";
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg.inet_host = "1234";
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+  cfg.inet_host = "010.0.0.1";
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+  cfg.inet_host = "a..b";
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg.inet_host = "-a.b";
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg.inet_host = "a-.b";
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg.inet_host = "a-b.c-d";
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+  cfg.inet_host = "a_b.com";
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg.inet_host = "example.com.";
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg.inet_host = long_label;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+  (void)snprintf(name, sizeof(name), "%sx", long_label); /* a 64-byte label */
+  cfg.inet_host = name;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  /* 253 bytes: three 63-byte labels and a 61-byte one, joined; 254 is too long. */
+  (void)snprintf(name, sizeof(name), "%s.%s.%s.%.61s", long_label, long_label, long_label,
+                 long_label);
+  ASSERT_EQ(strlen(name), 253U);
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+  (void)snprintf(name, sizeof(name), "%s.%s.%s.%.62s", long_label, long_label, long_label,
+                 long_label);
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  /* The timeout below the period, at least one failure; DNS ignores the HTTP fields. */
+  cfg = inet_cfg(OWLINK_INET_DNS);
+  cfg.inet_timeout_ms = 0U;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg.inet_timeout_ms = cfg.inet_period_ms;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg.inet_timeout_ms = cfg.inet_period_ms - 1U;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+  cfg.inet_failures = 0U;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg = inet_cfg(OWLINK_INET_DNS);
+  cfg.inet_path = NULL;
+  cfg.inet_port = 0U;
+  cfg.inet_status = 0U;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+
+  /* HTTP on: a dotted IPv4 too; the path, the port and the status at their edges. */
+  cfg = inet_cfg(OWLINK_INET_HTTP);
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+  cfg.inet_host = "1.2.3.4";
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+  cfg.inet_host = "010.0.0.1";
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+  cfg = inet_cfg(OWLINK_INET_HTTP);
+  cfg.inet_path = NULL;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg.inet_path = "generate_204";
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg.inet_path = "/a b";
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg.inet_path = "/a#b";
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg.inet_path = "/a\x7f";
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg.inet_path = "/";
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+  path[0] = '/';
+  for (i = 1U; i < 128U; i++)
+  {
+    path[i] = 'p';
+  }
+  path[128] = '\0';
+  cfg.inet_path = path;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+  path[128] = 'p';
+  path[129] = '\0';
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg = inet_cfg(OWLINK_INET_HTTP);
+  cfg.inet_port = 0U;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg = inet_cfg(OWLINK_INET_HTTP);
+  cfg.inet_status = 99U;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  cfg.inet_status = 100U;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+  cfg.inet_status = 599U;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+  cfg.inet_status = 600U;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+
+  /* A port without the kind: OWLINK_ERR_UNSUPPORTED, after the configuration's check and
+   * before the network's. */
+  dns_only.dns_start = fp_dns_start;
+  dns_only.dns_read = fp_inet_read;
+  cfg = inet_cfg(OWLINK_INET_DNS);
+  ASSERT_EQ(owlink_init(&m, &plain, &cfg, "NetA", "pass-a"), OWLINK_ERR_UNSUPPORTED);
+  ASSERT_EQ(owlink_init(&m, &dns_only, &cfg, "NetA", "pass-a"), OWLINK_OK);
+  cfg = inet_cfg(OWLINK_INET_HTTP);
+  ASSERT_EQ(owlink_init(&m, &dns_only, &cfg, "NetA", "pass-a"), OWLINK_ERR_UNSUPPORTED);
+  ASSERT_EQ(owlink_init(&m, &dns_only, &cfg, "", "pass-a"), OWLINK_ERR_UNSUPPORTED);
+  cfg.inet_status = 600U;
+  ASSERT_EQ(owlink_init(&m, &dns_only, &cfg, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+
+  /* Half a pair: OWLINK_ERR_PORT, the probe on or off. */
+  dns_only.dns_read = NULL;
+  ASSERT_EQ(owlink_init(&m, &dns_only, NULL, "NetA", "pass-a"), OWLINK_ERR_PORT);
+  dns_only = fake_port();
+  dns_only.http_read = fp_inet_read;
+  ASSERT_EQ(owlink_init(&m, &dns_only, NULL, "NetA", "pass-a"), OWLINK_ERR_PORT);
+  dns_only = fake_port();
+  dns_only.dns_start = fp_dns_start;
+  ASSERT_EQ(owlink_init(&m, &dns_only, NULL, "NetA", "pass-a"), OWLINK_ERR_PORT);
+}
+
+static void test_S62_inet_commits(void)
+{
+  owlink_config_t cfg = inet_cfg(OWLINK_INET_DNS);
+  owlink_history_entry_t entry;
+  owlink_status_t st;
+  uint32_t t0;
+  uint32_t conn;
+  uint32_t wait;
+  int leaves;
+
+  /* A notice's commit failing: retried alone at the next due poll, raised once there, the
+   * state, its clock and the connection unchanged, numbered and kept in the history. */
+  reset_inet(&cfg);
+  ASSERT_EQ(owlink_set_history(&s_mgr, s_hist, 8U), OWLINK_OK);
+  connect_now();
+  t0 = must_first(OWLINK_EVENT_CONNECTED)->at;
+  conn = status().connection;
+  s_inet_read = OWLINK_PROBE_OK;
+  wait = owlink_poll(&s_mgr); /* not due: the wait left */
+  s_clock += wait;
+  fail_take_at(3); /* the poll's take, the traffic report's, then the notice's */
+  wait = owlink_poll(&s_mgr);
+  ASSERT_EQ(count_events(OWLINK_EVENT_INTERNET_UP), 0);
+  ASSERT_TRUE(s_mgr.commit_pending);
+  ASSERT_EQ(s_mgr.pending_id, OWLINK_EVENT_INTERNET_UP);
+  ASSERT_EQ(wait, s_mgr.cfg.poll_period_ms);
+  ASSERT_EQ(status().inet_state, OWLINK_INTERNET_UNKNOWN);
+  s_clock += wait;
+  (void)owlink_poll(&s_mgr);
+  ASSERT_FALSE(s_mgr.commit_pending);
+  ASSERT_EQ(count_events(OWLINK_EVENT_INTERNET_UP), 1);
+  ASSERT_EQ(must_first(OWLINK_EVENT_INTERNET_UP)->at, s_clock);
+  ASSERT_EQ(must_first(OWLINK_EVENT_INTERNET_UP)->connection, conn);
+  st = status();
+  ASSERT_EQ(st.state, OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(st.inet_state, OWLINK_INTERNET_OK);
+  ASSERT_EQ(st.connection, conn);
+  ASSERT_EQ(st.time_in_state_ms, (uint64_t)(s_clock - t0));
+  ASSERT_EQ(owlink_get_history(&s_mgr, st.counters.events - 1U, &entry), OWLINK_OK);
+  ASSERT_EQ(entry.id, OWLINK_EVENT_INTERNET_UP);
+  ASSERT_EQ(entry.number, st.counters.events);
+  ASSERT_EQ(entry.connection, conn);
+  ASSERT_EQ(count_events(OWLINK_EVENT_DISCONNECTED), 0);
+  ASSERT_EQ(s_calls_leave, 0);
+
+  /* A notice whose take fails ends the step: the health probe due at the same poll (t0 +
+   * 1000) starts only at the poll after the retry. */
+  cfg.inet_timeout_ms = 999U;
+  cfg.health_period_ms = 1000U;
+  cfg.health_timeout_ms = 300U;
+  reset_inet(&cfg);
+  connect_now();
+  t0 = must_first(OWLINK_EVENT_CONNECTED)->at;
+  advance_to(t0 + 990U);
+  ASSERT_EQ(s_calls_probe_start, 0);
+  s_inet_read = OWLINK_PROBE_OK;
+  s_clock = t0 + 1000U;
+  fail_take_at(3);
+  wait = owlink_poll(&s_mgr);
+  ASSERT_TRUE(s_mgr.commit_pending);
+  ASSERT_EQ(s_calls_probe_start, 0);
+  s_clock += wait;
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(count_events(OWLINK_EVENT_INTERNET_UP), 1);
+  ASSERT_EQ(s_calls_probe_start, 0);
+  wait = owlink_poll(&s_mgr);
+  s_clock += wait;
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(s_calls_probe_start, 1);
+  cfg = inet_cfg(OWLINK_INET_DNS);
+
+  /* A join() that couldn't start with its JOINING commit failing (retried, then FAILED), a
+   * later connection, then a notice whose take fails: its retry raises the notice and nothing
+   * else (no leave(), no DRIVER_ERROR). */
+  reset_inet(&cfg);
+  s_join_ok = false;
+  s_lock_fail_after_port = true;
+  join_now();
+  run_until_count(OWLINK_EVENT_FAILED, 1);
+  ASSERT_EQ(latest_event(OWLINK_EVENT_FAILED)->reason, OWLINK_REASON_DRIVER_ERROR);
+  ASSERT_EQ(count_events(OWLINK_EVENT_JOINING), 1);
+  s_join_ok = true;
+  run_until_count(OWLINK_EVENT_JOINING, 2);
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  run_until_count(OWLINK_EVENT_CONNECTED, 1);
+  leaves = s_calls_leave;
+  s_inet_read = OWLINK_PROBE_OK;
+  run_until_inet(1);
+  wait = owlink_poll(&s_mgr);
+  s_clock += wait;
+  fail_take_at(3);
+  wait = owlink_poll(&s_mgr);
+  ASSERT_TRUE(s_mgr.commit_pending);
+  s_clock += wait;
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(count_events(OWLINK_EVENT_INTERNET_UP), 1);
+  ASSERT_EQ(count_events(OWLINK_EVENT_FAILED), 1);
+  ASSERT_EQ(s_calls_leave, leaves);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+
+  /* A join() that couldn't start with its JOINING commit failing twice in a row: at the third
+   * due poll JOINING, then leave() and FAILED DRIVER_ERROR exactly once. */
+  reset_inet(&cfg);
+  s_join_ok = false;
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  s_lock_fail_after_port = true; /* the take after join(): JOINING's commit */
+  while ((s_calls_join == 0) && (s_clock < 3000U))
+  {
+    wait = owlink_poll(&s_mgr);
+    s_clock += (wait == 0U) ? 1U : wait;
+  }
+  ASSERT_EQ(s_calls_join, 1);
+  ASSERT_TRUE(s_mgr.commit_pending);
+  ASSERT_TRUE(s_mgr.pending_then_driver_error);
+  fail_take_at(1); /* the retry's take */
+  wait = owlink_poll(&s_mgr);
+  ASSERT_TRUE(s_mgr.commit_pending);
+  ASSERT_TRUE(s_mgr.pending_then_driver_error);
+  ASSERT_EQ(count_events(OWLINK_EVENT_JOINING), 0);
+  s_clock += wait;
+  leaves = s_calls_leave;
+  (void)owlink_poll(&s_mgr);
+  ASSERT_FALSE(s_mgr.commit_pending);
+  ASSERT_FALSE(s_mgr.pending_then_driver_error);
+  ASSERT_EQ(count_events(OWLINK_EVENT_JOINING), 1);
+  ASSERT_EQ(count_events(OWLINK_EVENT_FAILED), 1);
+  ASSERT_EQ(latest_event(OWLINK_EVENT_FAILED)->reason, OWLINK_REASON_DRIVER_ERROR);
+  ASSERT_EQ(s_calls_leave, leaves + 1);
+  advance(100U);
+  ASSERT_EQ(count_events(OWLINK_EVENT_FAILED), 1);
+
+  /* The counters and the code are stored at the poller's next good take after the read; a
+   * failed take leaves them unsaved; the code stays after two more takes. */
+  cfg.inet_failures = 5U;
+  reset_inet(&cfg);
+  connect_now();
+  s_inet_read = OWLINK_PROBE_OK;
+  s_inet_code = 3;
+  wait = owlink_poll(&s_mgr);
+  s_clock += wait;
+  (void)owlink_poll(&s_mgr); /* reads the failure, after this poll's takes */
+  ASSERT_EQ(s_mgr.inet_failures_unsaved, 1U);
+  ASSERT_EQ(status().counters.inet_failures, 0U);
+  ASSERT_EQ(status().inet_code, 0);
+  fail_take_at(1);
+  s_clock += 50U;
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(status().counters.inet_failures, 0U);
+  ASSERT_EQ(status().inet_code, 0);
+  ASSERT_TRUE(s_mgr.has_inet_code_unsaved);
+  s_clock += 50U;
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(status().counters.inet_failures, 1U);
+  ASSERT_EQ(status().inet_code, 3);
+  ASSERT_FALSE(s_mgr.has_inet_code_unsaved);
+  s_clock += 50U;
+  (void)owlink_poll(&s_mgr);
+  s_clock += 50U;
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(status().inet_code, 3);
+  ASSERT_EQ(status().counters.inet_failures, 1U);
+  ASSERT_EQ(status().counters.lock_failures, 1U);
+}
+
+/* A DNS reply, from the header: example.com's A record 93.184.216.34 by a pointer to the
+ * question (compression). */
+static const uint8_t s_dns_reply[] = {
+    0x12U, 0x34U, 0x81U, 0x80U, 0x00U, 0x01U, 0x00U, 0x01U, 0x00U, 0x00U, 0x00U, 0x00U,
+    7U,    'e',   'x',   'a',   'm',   'p',   'l',   'e',   3U,    'c',   'o',   'm',
+    0U,    0x00U, 0x01U, 0x00U, 0x01U, 0xC0U, 0x0CU, 0x00U, 0x01U, 0x00U, 0x01U, 0x00U,
+    0x00U, 0x0EU, 0x10U, 0x00U, 0x04U, 93U,   184U,  216U,  34U};
+
+static void test_M14_dns_bytes(void)
+{
+  static const uint8_t query[] = {0x12U, 0x34U, 0x01U, 0x00U, 0x00U, 0x01U, 0x00U, 0x00U,
+                                  0x00U, 0x00U, 0x00U, 0x00U, 7U,    'e',   'x',   'a',
+                                  'm',   'p',   'l',   'e',   3U,    'c',   'o',   'm',
+                                  0U,    0x00U, 0x01U, 0x00U, 0x01U};
+  /* www.example.com (asked in capitals): a CNAME to example.com, then its A record. */
+  static const uint8_t cname[] = {
+      0x00U, 0x07U, 0x81U, 0x80U, 0x00U, 0x01U, 0x00U, 0x02U, 0x00U, 0x00U, 0x00U, 0x00U,
+      3U,    'W',   'W',   'W',   7U,    'e',   'x',   'a',   'm',   'p',   'l',   'e',
+      3U,    'c',   'o',   'm',   0U,    0x00U, 0x01U, 0x00U, 0x01U, 0xC0U, 0x0CU, 0x00U,
+      0x05U, 0x00U, 0x01U, 0x00U, 0x00U, 0x00U, 0x3CU, 0x00U, 0x02U, 0xC0U, 0x10U, 0xC0U,
+      0x10U, 0x00U, 0x01U, 0x00U, 0x01U, 0x00U, 0x00U, 0x00U, 0x3CU, 0x00U, 0x04U, 10U,
+      0U,    0U,    7U};
+  uint8_t packet[OWLINK_DNS_REPLY_MAX];
+  uint8_t out[OWLINK_DNS_QUERY_MAX + 1U];
+  char name[260];
+  owlink_dns_answer_t ans;
+  size_t n = sizeof(s_dns_reply);
+  size_t i;
+
+  /* The query's bytes; too small a buffer, or an invalid name: 0. The longest name fits the
+   * longest query exactly. */
+  ASSERT_EQ(owlink_dns_query_build(out, sizeof(out), 0x1234U, "example.com"), sizeof(query));
+  ASSERT_TRUE(memcmp(out, query, sizeof(query)) == 0);
+  ASSERT_EQ(owlink_dns_query_build(out, sizeof(query) - 1U, 0x1234U, "example.com"), 0U);
+  ASSERT_EQ(owlink_dns_query_build(out, sizeof(out), 1U, "a..b"), 0U);
+  ASSERT_EQ(owlink_dns_query_build(out, sizeof(out), 1U, NULL), 0U);
+  for (i = 0U; i < 253U; i++)
+  {
+    name[i] = ((i % 64U) == 63U) ? '.' : 'a';
+  }
+  name[253] = '\0';
+  ASSERT_EQ(owlink_dns_query_build(out, OWLINK_DNS_QUERY_MAX, 1U, name), OWLINK_DNS_QUERY_MAX);
+  ASSERT_EQ(owlink_dns_query_build(out, OWLINK_DNS_QUERY_MAX - 1U, 1U, name), 0U);
+  name[253] = 'a';
+  name[254] = '\0';
+  ASSERT_EQ(owlink_dns_query_build(out, sizeof(out), 1U, name), 0U);
+
+  /* An answer by a pointer; the question matched case-insensitively; a CNAME chain before
+   * the A record. */
+  ASSERT_EQ(owlink_dns_answer_parse(s_dns_reply, n, 0x1234U, "example.com", &ans),
+            OWLINK_DNS_ANSWER);
+  ASSERT_EQ(ans.rcode, 0);
+  ASSERT_TRUE(ans.has_addr);
+  ASSERT_EQ(ans.addr[0], 93);
+  ASSERT_EQ(ans.addr[3], 34);
+  ASSERT_EQ(owlink_dns_answer_parse(s_dns_reply, n, 0x1234U, "EXAMPLE.Com", &ans),
+            OWLINK_DNS_ANSWER);
+  ASSERT_EQ(owlink_dns_answer_parse(cname, sizeof(cname), 7U, "www.example.com", &ans),
+            OWLINK_DNS_ANSWER);
+  ASSERT_TRUE(ans.has_addr);
+  ASSERT_EQ(ans.addr[0], 10);
+  ASSERT_EQ(ans.addr[3], 7);
+
+  /* NODATA (no answers), NXDOMAIN (RCODE 3), an AAAA record only: no address. */
+  memcpy(packet, s_dns_reply, n);
+  packet[7] = 0U;
+  ASSERT_EQ(owlink_dns_answer_parse(packet, 29U, 0x1234U, "example.com", &ans),
+            OWLINK_DNS_ANSWER);
+  ASSERT_FALSE(ans.has_addr);
+  ASSERT_EQ(ans.rcode, 0);
+  packet[3] = 0x83U;
+  ASSERT_EQ(owlink_dns_answer_parse(packet, 29U, 0x1234U, "example.com", &ans),
+            OWLINK_DNS_ANSWER);
+  ASSERT_EQ(ans.rcode, 3);
+  ASSERT_FALSE(ans.has_addr);
+  memcpy(packet, s_dns_reply, n);
+  packet[32] = 28U; /* AAAA */
+  ASSERT_EQ(owlink_dns_answer_parse(packet, n, 0x1234U, "example.com", &ans),
+            OWLINK_DNS_ANSWER);
+  ASSERT_FALSE(ans.has_addr);
+
+  /* Ours, cut short before the A record's end (each cut in a buffer of its own size, for the
+   * sanitizers), or a reserved label type: MALFORMED. */
+  for (i = 29U; i < n; i++)
+  {
+    uint8_t *cut = (uint8_t *)malloc(i);
+
+    ASSERT_TRUE(cut != NULL);
+    if (cut != NULL)
+    {
+      memcpy(cut, s_dns_reply, i);
+      ASSERT_EQ(owlink_dns_answer_parse(cut, i, 0x1234U, "example.com", &ans),
+                OWLINK_DNS_MALFORMED);
+      free(cut);
+    }
+  }
+  /* A label of type 0x40 (reserved) of 64 bytes, then a zero and an A record: still
+   * MALFORMED, never read as a label. */
+  memcpy(packet, s_dns_reply, 29U);
+  packet[29] = 0x40U;
+  memset(&packet[30], 'a', 64U);
+  packet[94] = 0U;
+  memcpy(&packet[95], &s_dns_reply[31], 14U);
+  ASSERT_EQ(owlink_dns_answer_parse(packet, 109U, 0x1234U, "example.com", &ans),
+            OWLINK_DNS_MALFORMED);
+  /* RCODE 9 (all four bits). */
+  memcpy(packet, s_dns_reply, n);
+  packet[3] = 0x89U;
+  ASSERT_EQ(owlink_dns_answer_parse(packet, n, 0x1234U, "example.com", &ans), OWLINK_DNS_ANSWER);
+  ASSERT_EQ(ans.rcode, 9);
+  memcpy(packet, s_dns_reply, n);
+  packet[29] = 0x80U;
+  ASSERT_EQ(owlink_dns_answer_parse(packet, n, 0x1234U, "example.com", &ans),
+            OWLINK_DNS_MALFORMED);
+
+  /* Not ours: another id, another question, QR clear, no question, a question for AAAA, cut
+   * inside the header or the question: FOREIGN. */
+  ASSERT_EQ(owlink_dns_answer_parse(s_dns_reply, n, 0x1235U, "example.com", &ans),
+            OWLINK_DNS_FOREIGN);
+  ASSERT_EQ(owlink_dns_answer_parse(s_dns_reply, n, 0x1234U, "example.org", &ans),
+            OWLINK_DNS_FOREIGN);
+  ASSERT_EQ(owlink_dns_answer_parse(s_dns_reply, n, 0x1234U, "example.co", &ans),
+            OWLINK_DNS_FOREIGN);
+  ASSERT_EQ(owlink_dns_answer_parse(s_dns_reply, n, 0x1234U, "example.com.au", &ans),
+            OWLINK_DNS_FOREIGN);
+  ASSERT_EQ(owlink_dns_answer_parse(s_dns_reply, n, 0x1234U, "www.example.com", &ans),
+            OWLINK_DNS_FOREIGN);
+  memcpy(packet, s_dns_reply, n);
+  packet[2] = 0x01U;
+  ASSERT_EQ(owlink_dns_answer_parse(packet, n, 0x1234U, "example.com", &ans),
+            OWLINK_DNS_FOREIGN);
+  memcpy(packet, s_dns_reply, n);
+  packet[5] = 0U;
+  ASSERT_EQ(owlink_dns_answer_parse(packet, n, 0x1234U, "example.com", &ans),
+            OWLINK_DNS_FOREIGN);
+  memcpy(packet, s_dns_reply, n);
+  packet[26] = 28U; /* the question is for AAAA */
+  ASSERT_EQ(owlink_dns_answer_parse(packet, n, 0x1234U, "example.com", &ans),
+            OWLINK_DNS_FOREIGN);
+  ASSERT_EQ(owlink_dns_answer_parse(s_dns_reply, 11U, 0x1234U, "example.com", &ans),
+            OWLINK_DNS_FOREIGN);
+  ASSERT_EQ(owlink_dns_answer_parse(s_dns_reply, 20U, 0x1234U, "example.com", &ans),
+            OWLINK_DNS_FOREIGN);
+}
+
+static void test_M15_http_bytes(void)
+{
+  static const char want[] = "GET /generate_204 HTTP/1.1\r\nHost: example.com\r\n"
+                             "Connection: close\r\nUser-Agent: OpenWiFiLink\r\n\r\n";
+  static const char want_port[] = "GET / HTTP/1.1\r\nHost: 10.0.0.1:8080\r\n"
+                                  "Connection: close\r\nUser-Agent: OpenWiFiLink\r\n\r\n";
+  char out[OWLINK_HTTP_REQUEST_MAX + 1U];
+  char host[260];
+  char path[140];
+  uint8_t ip[4];
+  int32_t status = 0;
+  size_t i;
+
+  /* The request's bytes, ":port" unless 80; the longest at exactly 457 bytes. */
+  ASSERT_EQ(owlink_http_request_build(out, sizeof(out), "example.com", 80U, "/generate_204"),
+            sizeof(want) - 1U);
+  ASSERT_TRUE(memcmp(out, want, sizeof(want) - 1U) == 0);
+  ASSERT_EQ(owlink_http_request_build(out, sizeof(out), "10.0.0.1", 8080U, "/"),
+            sizeof(want_port) - 1U);
+  ASSERT_TRUE(memcmp(out, want_port, sizeof(want_port) - 1U) == 0);
+  for (i = 0U; i < 253U; i++)
+  {
+    host[i] = ((i % 64U) == 63U) ? '.' : 'h';
+  }
+  host[253] = '\0';
+  path[0] = '/';
+  for (i = 1U; i < 128U; i++)
+  {
+    path[i] = 'p';
+  }
+  path[128] = '\0';
+  ASSERT_EQ(owlink_http_request_build(out, OWLINK_HTTP_REQUEST_MAX, host, 65535U, path),
+            OWLINK_HTTP_REQUEST_MAX);
+  ASSERT_EQ(owlink_http_request_build(out, OWLINK_HTTP_REQUEST_MAX - 1U, host, 65535U, path),
+            0U);
+
+  /* Status lines: whole, decided at 13 bytes and not before; a malformed line as soon as a
+   * byte is wrong; a code outside 100 to 599. */
+  ASSERT_TRUE(owlink_http_status_parse((const uint8_t *)"HTTP/1.1 204 No Content\r\n", 25U,
+                                       &status));
+  ASSERT_EQ(status, 204);
+  ASSERT_TRUE(owlink_http_status_parse((const uint8_t *)"HTTP/1.0 302\r\n", 13U, &status));
+  ASSERT_EQ(status, 302);
+  status = 0;
+  ASSERT_FALSE(owlink_http_status_parse((const uint8_t *)"HTTP/1.1 204", 12U, &status));
+  ASSERT_FALSE(owlink_http_status_parse((const uint8_t *)"HTTP/", 5U, &status));
+  ASSERT_FALSE(owlink_http_status_parse((const uint8_t *)"", 0U, &status));
+  ASSERT_EQ(status, 0);
+  ASSERT_TRUE(owlink_http_status_parse((const uint8_t *)"<html>", 1U, &status));
+  ASSERT_EQ(status, -3);
+  ASSERT_TRUE(owlink_http_status_parse((const uint8_t *)"HTTP/2 200 ", 6U, &status));
+  ASSERT_EQ(status, -3);
+  ASSERT_TRUE(owlink_http_status_parse((const uint8_t *)"HTTP/1.1 2O4 ", 13U, &status));
+  ASSERT_EQ(status, -3);
+  ASSERT_TRUE(owlink_http_status_parse((const uint8_t *)"HTTP/1.1  204", 13U, &status));
+  ASSERT_EQ(status, -3);
+  ASSERT_TRUE(owlink_http_status_parse((const uint8_t *)"HTTP/1.1 204X", 13U, &status));
+  ASSERT_EQ(status, -3);
+  ASSERT_TRUE(owlink_http_status_parse((const uint8_t *)"HTTP/1.1 099 ", 13U, &status));
+  ASSERT_EQ(status, -3);
+  ASSERT_TRUE(owlink_http_status_parse((const uint8_t *)"HTTP/1.1 600 ", 13U, &status));
+  ASSERT_EQ(status, -3);
+  ASSERT_TRUE(owlink_http_status_parse((const uint8_t *)"HTTP/1.1 599 ", 13U, &status));
+  ASSERT_EQ(status, 599);
+  ASSERT_TRUE(owlink_http_status_parse((const uint8_t *)"HTTP/1.1 100\r", 13U, &status));
+  ASSERT_EQ(status, 100);
+
+  /* A strict dotted IPv4: four parts of 0 to 255, no sign, no leading zero, nothing else. */
+  ASSERT_TRUE(owlink_inet_ipv4_parse("1.2.3.4", ip));
+  ASSERT_EQ(ip[0], 1);
+  ASSERT_EQ(ip[3], 4);
+  ASSERT_TRUE(owlink_inet_ipv4_parse("255.255.255.255", ip));
+  ASSERT_EQ(ip[2], 255);
+  ASSERT_TRUE(owlink_inet_ipv4_parse("0.0.0.0", NULL));
+  ASSERT_FALSE(owlink_inet_ipv4_parse("256.1.1.1", ip));
+  ASSERT_FALSE(owlink_inet_ipv4_parse("1.2.3", ip));
+  ASSERT_FALSE(owlink_inet_ipv4_parse("1.2.3.4.5", ip));
+  ASSERT_FALSE(owlink_inet_ipv4_parse("01.2.3.4", ip));
+  ASSERT_FALSE(owlink_inet_ipv4_parse("1.2.3.04", ip));
+  ASSERT_FALSE(owlink_inet_ipv4_parse("1.2.3.4 ", ip));
+  ASSERT_FALSE(owlink_inet_ipv4_parse("+1.2.3.4", ip));
+  ASSERT_FALSE(owlink_inet_ipv4_parse("1..3.4", ip));
+  ASSERT_FALSE(owlink_inet_ipv4_parse("1.2.3.1000", ip));
+  ASSERT_FALSE(owlink_inet_ipv4_parse("1234", ip));
+  ASSERT_FALSE(owlink_inet_ipv4_parse("", ip));
+  ASSERT_FALSE(owlink_inet_ipv4_parse(NULL, ip));
+}
+
+static void test_C10_status_internet(void)
+{
+  static const int32_t codes[4] = {302, -1, -2, -3};
+  static const char *const words[4] = {"down (HTTP 302)", "down (HTTP no answer)",
+                                       "down (HTTP no address)", "down (HTTP bad response)"};
+  owlink_config_t cfg = inet_cfg(OWLINK_INET_DNS);
+  char want[96];
+  int i;
+
+  /* The Internet line with the probe on: unknown before a result, then OK or down with the
+   * latest result's kind and code; unknown again outside CONNECTED; none with it off. */
+  reset_inet(&cfg);
+  ASSERT_EQ(status_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_OUT("Internet    : unknown, 0 probes, 0 failed, 0 skipped\n");
+  s_inet_read = OWLINK_PROBE_OK;
+  connect_now();
+  ASSERT_EQ(status_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_OUT("Internet    : OK (DNS 0), 1 probes, 0 failed, 0 skipped\n");
+  cfg.inet_failures = 1U;
+  reset_inet(&cfg);
+  s_inet_read = OWLINK_PROBE_OK;
+  s_inet_code = 3;
+  connect_now();
+  ASSERT_EQ(status_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_OUT("Internet    : down (DNS 3), 1 probes, 1 failed, 0 skipped\n");
+  s_inet_read = OWLINK_PROBE_FAILED;
+  s_inet_code = -2;
+  run_until_inet(2);
+  advance(30U);
+  ASSERT_EQ(status_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_OUT("Internet    : down (DNS no address), 2 probes, 2 failed, 0 skipped\n");
+  s_inet_start_ok = false;
+  run_until_inet(3);
+  advance(10U);
+  ASSERT_EQ(status_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_OUT(", 2 probes, 2 failed, 1 skipped\n");
+  cfg = inet_cfg(OWLINK_INET_HTTP);
+  cfg.inet_failures = 1U;
+  for (i = 0; i < 4; i++)
+  {
+    reset_inet(&cfg);
+    s_inet_read = (codes[i] > 0) ? OWLINK_PROBE_OK : OWLINK_PROBE_FAILED;
+    s_inet_code = codes[i];
+    connect_now();
+    (void)snprintf(want, sizeof(want), "Internet    : %s, 1 probes, 1 failed, 0 skipped\n",
+                   words[i]);
+    ASSERT_EQ(status_lines(&s_mgr, collect_line), OWLINK_OK);
+    ASSERT_OUT(want);
+  }
+  reset_inet(&cfg);
+  s_inet_read = OWLINK_PROBE_OK;
+  s_inet_code = 204;
+  connect_now();
+  ASSERT_EQ(status_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_OUT("Internet    : OK (HTTP 204), 1 probes, 0 failed, 0 skipped\n");
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(30U);
+  ASSERT_EQ(status_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_OUT("Internet    : unknown, 1 probes, 0 failed, 0 skipped\n");
+  reset(NULL);
+  connect_now();
+  ASSERT_EQ(status_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_NOT_OUT("Internet");
+  ASSERT_LOCKING();
+}
+
+static void test_C08_history_lines_internet(void)
+{
+  owlink_config_t cfg = inet_cfg(OWLINK_INET_DNS);
+
+  /* The notices in the history lines: the event, the network and the probe's code. */
+  reset_inet(&cfg);
+  ASSERT_EQ(owlink_set_history(&s_mgr, s_hist, 8U), OWLINK_OK);
+  s_inet_read = OWLINK_PROBE_OK;
+  connect_now();
+  s_inet_read = OWLINK_PROBE_FAILED;
+  s_inet_code = -2;
+  run_until_count(OWLINK_EVENT_INTERNET_DOWN, 1);
+  ASSERT_EQ(history_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_OUT(" s ago: INTERNET_UP TestNet, code 0\n");
+  ASSERT_OUT(" s ago: INTERNET_DOWN TestNet, code -2\n");
+  ASSERT_LOCKING();
+}
+
 int main(void)
 {
   printf("OpenWiFiLink host tests\n");
@@ -7505,6 +8764,15 @@ int main(void)
   RUN(test_C08_history_lines_roam);
   RUN(test_C07_status_bssid);
   RUN(test_C08_history_lines);
+  RUN(test_S58_dns_probe);
+  RUN(test_S59_http_probe);
+  RUN(test_S60_inet_order);
+  RUN(test_S61_inet_config);
+  RUN(test_S62_inet_commits);
+  RUN(test_M14_dns_bytes);
+  RUN(test_M15_http_bytes);
+  RUN(test_C10_status_internet);
+  RUN(test_C08_history_lines_internet);
   printf("%d tests, %d asserts, %d failures\n", s_tests_run, s_asserts, s_tests_fail);
   return (s_tests_fail == 0) ? 0 : 1;
 }

@@ -16,6 +16,7 @@ target_sources(owlink_pico_w INTERFACE
         ${CMAKE_CURRENT_LIST_DIR}/../../src/owlink.c
         ${CMAKE_CURRENT_LIST_DIR}/../../src/owlink_health.c
         ${CMAKE_CURRENT_LIST_DIR}/../../src/owlink_history.c
+        ${CMAKE_CURRENT_LIST_DIR}/../../src/owlink_inet.c
         ${CMAKE_CURRENT_LIST_DIR}/../../src/owlink_map.c
         ${CMAKE_CURRENT_LIST_DIR}/../../src/owlink_radio.c
         ${CMAKE_CURRENT_LIST_DIR}/../../src/owlink_roam.c

@@ -673,8 +673,13 @@ def test_S20_init_and_config():
         (50, 5000, 20000, 20000, 1000, 30000, 50, 5, 300, w.SELECT_ORDER, False, 10000, 0,
          5000, 2, (0, 0, 0, 0), False)
     assert (m.cooldown_ms, m.cooldown_failures) == (0, 3)
+    assert (m.inet_period_ms, m.inet_kind, m.inet_host, m.inet_path, m.inet_port,
+            m.inet_status, m.inet_dns_server, m.inet_timeout_ms, m.inet_failures,
+            m.inet_rejoin) == (0, w.INET_DNS, None, None, 80, 204, (0, 0, 0, 0), 5000, 2, False)
     st = m.status()
     assert (st["history_capacity"], st["history_count"], st["counters"]["events"]) == (0, 0, 0)
+    assert (st["inet_on"], st["inet_state"], st["inet_code"]) == (False, w.INTERNET_UNKNOWN, 0)
+    assert st["counters"]["inet_probes"] == 0
     assert not rejects(leave_timeout_ms=0)        # no wait
     assert rejects(leave_timeout_ms=-1)
     assert rejects(leave_timeout_ms=(1 << 28) + 1)
@@ -863,11 +868,12 @@ def test_S24_events():
     r.advance(60)
     check_event(r.last_event(), w.EVENT_STOPPED)
 
-    for event_id in range(len(w.EVENT_NAMES)):
+    # Every transition's event came (the internet probe's notices: S58); every name
+    for event_id in range(w.EVENT_INTERNET_UP):
         assert r.first_event(event_id) is not None, w.EVENT_NAMES[event_id]
     assert w.EVENT_NAMES == ("STARTED", "JOINING", "CONNECTED", "LINK_INTERRUPTED", "FAILED",
                              "RADIO_RESTARTED", "INTERFACE_OFF", "STOPPED", "DISCONNECTED",
-                             "NETWORK_CHANGED", "SCANNING")
+                             "NETWORK_CHANGED", "SCANNING", "INTERNET_UP", "INTERNET_DOWN")
 
 
 def test_S25_disconnected():
@@ -5052,6 +5058,651 @@ def test_C08_history_lines_roam():
     assert any(line.endswith(" s ago: DISCONNECTED NetA, ROAMING (code 0)") for line in lines)
     assert any(line.endswith(" s ago: JOINING NetA (02:00:00:00:00:02), ROAMING")
                for line in lines), lines
+
+
+# ---- The internet probe (S58 on) ----
+
+class InetMethods:
+    """A fake link's internet probes: whether a start succeeds, what the read answers with its
+    code, and what the latest start got (the fake clock too)."""
+
+    def inet_init(self):
+        self.inet_start_ok = True
+        self.inet_answer = w.PROBE_RUNNING
+        self.inet_code = 0
+        self.inet_starts = 0
+        self.inet_reads = 0
+        self.inet_http = False
+        self.inet_args = None
+        self.inet_at = None
+        self.inet_start_ms = 0  # how long each start takes
+
+    def _inet_start(self, http, args):
+        self.inet_starts += 1
+        self.inet_http = http
+        self.inet_args = args
+        self.inet_at = self.clock.t
+        self.clock.add(self.inet_start_ms)
+        self.log.append("http" if http else "dns")
+        return self.inet_start_ok
+
+    def dns_start(self, server, host, timeout_ms):
+        return self._inet_start(False, (server, host, timeout_ms))
+
+    def http_start(self, server, host, path, port, timeout_ms):
+        return self._inet_start(True, (server, host, path, port, timeout_ms))
+
+    def dns_read(self):
+        self.inet_reads += 1
+        return (self.inet_answer, self.inet_code)
+
+    http_read = dns_read
+
+
+class FakeInetLink(InetMethods, FakeProbeLink):
+    def __init__(self, log, clock):
+        FakeProbeLink.__init__(self, log, clock)
+        self.inet_init()
+
+
+class FakeRoamInetLink(InetMethods, FakeRoamProbeLink):
+    def __init__(self, log, clock):
+        FakeRoamProbeLink.__init__(self, log, clock)
+        self.inet_init()
+
+
+def inet_config(kind=w.INET_DNS, **config):
+    """The internet probe on: every second, a 300 ms timeout, 2 failures (the default); DNS
+    for example.com, or HTTP of /generate_204 from connectivity.example."""
+    base = {"inet_period_ms": 1000, "inet_timeout_ms": 300, "inet_kind": kind,
+            "inet_host": "connectivity.example" if kind == w.INET_HTTP else "example.com",
+            "inet_path": "/generate_204"}
+    base.update(config)
+    return base
+
+
+def inet_rig(kind=w.INET_DNS, off=False, **config):
+    clock = Clock(1000)
+    r = Rig(link=FakeInetLink([], clock), clock=clock,
+            **(config if off else inet_config(kind, **config)))
+    r.link.log = r.log
+    return r
+
+
+def run_until_inet(r, n):
+    guard = 0
+    while r.link.inet_starts < n and guard < 100000:
+        r.advance(5)
+        guard += 1
+    assert r.link.inet_starts >= n
+
+
+def run_until_count(r, event_id, n):
+    guard = 0
+    while count_events(r, event_id) < n and guard < 100000:
+        r.advance(5)
+        guard += 1
+    assert count_events(r, event_id) >= n
+
+
+def test_S58_dns_probe():
+    # Off by default: no probe, and the status says so
+    r = inet_rig(off=True)
+    r.connect_now()
+    r.advance(5000)
+    assert r.link.inet_starts == 0 and r.link.inet_reads == 0
+    assert not r.status()["inet_on"] and r.status()["inet_state"] == w.INTERNET_UNKNOWN
+
+    # A pass: the first probe at the first poll that reads UP after CONNECTED, with the name,
+    # the station's DNS server and the timeout; INTERNET_UP with raw 0 and the connection, the
+    # state OK, CONNECTED kept; the next probe a period after the poll that read the result
+    r = inet_rig()
+    r.link.inet_answer = w.PROBE_OK
+    r.connect_now()
+    assert r.status()["inet_on"]
+    t0 = r.first_event(w.EVENT_CONNECTED).tick
+    assert r.link.inet_starts == 1 and fake_ticks_diff(r.link.inet_at, t0) == 1
+    assert not r.link.inet_http and r.link.inet_args == ((0, 0, 0, 0), "example.com", 300)
+    up = r.first_event(w.EVENT_INTERNET_UP)
+    assert fake_ticks_diff(up.tick, t0) == 21 and up.raw == 0 and up.reason == w.NONE
+    assert up.connection == r.first_event(w.EVENT_CONNECTED).connection
+    assert up.ssid == "TestNet" and up.bssid is None
+    st = r.status()
+    assert st["inet_state"] == w.INTERNET_OK and st["inet_code"] == 0
+    assert st["state"] == w.CONNECTED and st["connection"] == up.connection
+    assert st["time_in_state_ms"] == fake_ticks_diff(r.clock.t, t0)
+    run_until_inet(r, 2)
+    assert fake_ticks_diff(r.link.inet_at, t0) == 1021
+    r.advance(3000)
+    assert count_events(r, w.EVENT_INTERNET_UP) == 1
+    assert count_events(r, w.EVENT_INTERNET_DOWN) == 0
+
+    # A pass proves traffic: after a NO_TRAFFIC rejoin the escalation starts over
+    r = inet_rig()
+    r.connect_now()
+    assert r.mgr.report_no_traffic(r.status()["connection"])
+    run_until_count(r, w.EVENT_CONNECTED, 2)
+    assert r.mgr._traffic_unproven and r.mgr._restartable == 1
+    r.link.inet_answer = w.PROBE_OK
+    run_until_count(r, w.EVENT_INTERNET_UP, 1)
+    assert not r.mgr._traffic_unproven and r.mgr._restartable == 0
+
+    # Failures: RCODE 3, then NODATA (-2): INTERNET_DOWN with the last code, still CONNECTED;
+    # the probes go on: a timeout (-1) is one more failure, no event; then a pass
+    r = inet_rig()
+    r.link.inet_answer = w.PROBE_OK
+    r.link.inet_code = 3
+    r.connect_now()
+    t0 = r.first_event(w.EVENT_CONNECTED).tick
+    assert r.counter("inet_failures") == 1 and r.status()["inet_code"] == 3
+    assert r.status()["inet_state"] == w.INTERNET_UNKNOWN
+    r.link.inet_answer = w.PROBE_FAILED
+    r.link.inet_code = -2
+    run_until_inet(r, 2)
+    r.advance(30)
+    down = r.first_event(w.EVENT_INTERNET_DOWN)
+    assert down.raw == -2 and fake_ticks_diff(down.tick, t0) == 1041
+    assert down.connection == r.status()["connection"]
+    assert r.state() == w.CONNECTED and r.status()["inet_state"] == w.INTERNET_DOWN
+    assert r.status()["inet_code"] == -2 and r.link.leaves == 0
+    r.link.inet_answer = w.PROBE_RUNNING
+    run_until_inet(r, 3)
+    assert fake_ticks_diff(r.link.inet_at, t0) == 2041
+    r.advance(320)  # its timeout at 2341
+    assert r.counter("inet_failures") == 3 and r.status()["inet_code"] == -1
+    assert r.mgr._inet_fails == 3 and count_events(r, w.EVENT_INTERNET_DOWN) == 1
+    r.link.inet_answer = w.PROBE_OK
+    r.link.inet_code = 0
+    run_until_inet(r, 4)
+    r.advance(30)
+    assert count_events(r, w.EVENT_INTERNET_UP) == 1
+    assert latest_event(r, w.EVENT_INTERNET_UP).raw == 0
+    assert r.status()["inet_state"] == w.INTERNET_OK and r.mgr._inet_fails == 0
+    assert r.counter("inet_probes") == 4 and r.counter("inet_skipped") == 0
+    assert count_events(r, w.EVENT_FAILED) == 0
+
+    # A FAILED read is a failure whatever its code, 0 included
+    r = inet_rig()
+    r.link.inet_answer = w.PROBE_FAILED
+    r.link.inet_code = 0
+    r.connect_now()
+    assert r.counter("inet_failures") == 1 and count_events(r, w.EVENT_INTERNET_UP) == 0
+    assert r.mgr._inet_fails == 1
+
+    # Back in CONNECTED within a period of the last read (through RECOVERING): the first probe
+    # at the first poll that reads UP, not at the old due
+    r = inet_rig()
+    r.link.inet_answer = w.PROBE_OK
+    r.connect_now()
+    starts = r.link.inet_starts
+    r.set_link(w.LINK_JOINING)
+    r.advance(60)
+    assert r.state() == w.RECOVERING
+    r.set_link(w.LINK_UP)
+    r.advance(60)
+    assert count_events(r, w.EVENT_CONNECTED) == 2 and r.link.inet_starts == starts + 1
+    assert fake_ticks_diff(r.link.inet_at, latest_event(r, w.EVENT_CONNECTED).tick) == 1
+    assert fake_ticks_diff(r.link.inet_at, r.first_event(w.EVENT_CONNECTED).tick) < 1000
+
+    # A start the link refuses: skipped, tried again a period later, never read
+    r = inet_rig()
+    r.link.inet_start_ok = False
+    r.connect_now()
+    t0 = r.first_event(w.EVENT_CONNECTED).tick
+    advance_to(r, t0 + 2020)
+    assert r.link.inet_starts == 3 and fake_ticks_diff(r.link.inet_at, t0) == 2001
+    assert r.link.inet_reads == 0
+    assert r.counter("inet_skipped") == 3 and r.counter("inet_probes") == 0
+    assert r.status()["inet_state"] == w.INTERNET_UNKNOWN
+
+    # Leaving CONNECTED: the probe forgotten, the count reset, the state UNKNOWN, no event;
+    # back in CONNECTED, the first probe at its first UP poll
+    r = inet_rig()
+    r.link.inet_answer = w.PROBE_OK
+    r.connect_now()
+    assert r.status()["inet_state"] == w.INTERNET_OK
+    r.link.inet_answer = w.PROBE_FAILED
+    r.link.inet_code = 3
+    run_until_inet(r, 2)
+    r.advance(30)
+    assert r.mgr._inet_fails == 1
+    r.link.inet_answer = w.PROBE_RUNNING
+    run_until_inet(r, 3)
+    assert r.mgr._inet_probing
+    r.set_link(w.LINK_DOWN)
+    r.advance(30)
+    assert latest_event(r, w.EVENT_FAILED).reason == w.LINK_LOST
+    assert r.status()["inet_state"] == w.INTERNET_UNKNOWN
+    assert not r.mgr._inet_probing and r.mgr._inet_fails == 0
+    assert count_events(r, w.EVENT_INTERNET_DOWN) == 0
+    starts = r.link.inet_starts
+    r.set_link(w.LINK_UP)
+    run_until_count(r, w.EVENT_CONNECTED, 2)
+    run_until_inet(r, starts + 1)
+    assert fake_ticks_diff(r.link.inet_at, latest_event(r, w.EVENT_CONNECTED).tick) == 1
+
+
+def test_S59_http_probe():
+    # http_start() gets the DNS server, the host, the path, the port and the timeout; 204
+    # passes: INTERNET_UP with raw 204
+    r = inet_rig(w.INET_HTTP, inet_port=8080, inet_dns_server=[9, 0, 0, 7])
+    r.link.inet_answer = w.PROBE_OK
+    r.link.inet_code = 204
+    r.connect_now()
+    assert r.link.inet_http
+    assert r.link.inet_args == ((9, 0, 0, 7), "connectivity.example", "/generate_204", 8080, 300)
+    assert r.first_event(w.EVENT_INTERNET_UP).raw == 204
+    assert r.status()["inet_state"] == w.INTERNET_OK and r.status()["inet_code"] == 204
+
+    # With one failure the limit, each failing code reads down with it; a pass reads up
+    r = inet_rig(w.INET_HTTP, inet_failures=1)
+    r.link.inet_answer = w.PROBE_OK
+    r.link.inet_code = 204
+    r.connect_now()
+    for code in (302, 200, -1, -2, -3):
+        downs = count_events(r, w.EVENT_INTERNET_DOWN)
+        ups = count_events(r, w.EVENT_INTERNET_UP)
+        r.link.inet_answer = w.PROBE_OK if code > 0 else w.PROBE_FAILED
+        r.link.inet_code = code
+        run_until_count(r, w.EVENT_INTERNET_DOWN, downs + 1)
+        assert latest_event(r, w.EVENT_INTERNET_DOWN).raw == code
+        assert r.status()["inet_code"] == code
+        r.link.inet_answer = w.PROBE_OK
+        r.link.inet_code = 204
+        run_until_count(r, w.EVENT_INTERNET_UP, ups + 1)
+    assert r.counter("inet_failures") == 5 and r.state() == w.CONNECTED
+
+    # inet_status 200: 200 passes, 204 fails
+    r = inet_rig(w.INET_HTTP, inet_status=200, inet_failures=1)
+    r.link.inet_answer = w.PROBE_OK
+    r.link.inet_code = 200
+    r.connect_now()
+    assert r.first_event(w.EVENT_INTERNET_UP).raw == 200
+    r.link.inet_code = 204
+    run_until_count(r, w.EVENT_INTERNET_DOWN, 1)
+    assert latest_event(r, w.EVENT_INTERNET_DOWN).raw == 204
+
+    # A start that takes 100 ms: the timeout counts from its return
+    r = inet_rig(w.INET_HTTP, inet_failures=1)
+    r.link.inet_start_ms = 100
+    r.connect_now()
+    start = r.link.inet_at + 100  # its return
+    advance_to(r, start + 290)
+    assert count_events(r, w.EVENT_INTERNET_DOWN) == 0
+    advance_to(r, start + 310)
+    assert fake_ticks_diff(r.first_event(w.EVENT_INTERNET_DOWN).tick, start) == 300
+
+    # The link's own deadline (FAILED with -2) before the timeout: the event carries -2; a link
+    # that keeps reading RUNNING: -1 at inet_timeout_ms
+    r = inet_rig(w.INET_HTTP, inet_failures=1)
+    r.connect_now()
+    start = r.link.inet_at
+    advance_to(r, start + 250)
+    assert count_events(r, w.EVENT_INTERNET_DOWN) == 0
+    r.link.inet_answer = w.PROBE_FAILED
+    r.link.inet_code = -2
+    advance_to(r, start + 280)
+    down = r.first_event(w.EVENT_INTERNET_DOWN)
+    assert down.raw == -2 and fake_ticks_diff(down.tick, start) <= 300
+    r = inet_rig(w.INET_HTTP, inet_failures=1)
+    r.connect_now()
+    start = r.link.inet_at
+    advance_to(r, start + 290)
+    assert count_events(r, w.EVENT_INTERNET_DOWN) == 0
+    advance_to(r, start + 310)
+    down = r.first_event(w.EVENT_INTERNET_DOWN)
+    assert down.raw == -1 and fake_ticks_diff(down.tick, start) == 300
+
+
+def roam_inet_rig(**config):
+    """roam_rig() on a roaming link with the probe and the internet probes."""
+    clock = Clock(1000)
+    r = Rig(link=FakeRoamInetLink([], clock), clock=clock, networks=ONE_A,
+            **roam_config(**config))
+    r.link.log = r.log
+    r.link.on_read = r._on_read
+    r.link.on_leave = r._on_leave
+    r.link.on_join = r._on_join
+    fail_table(r)
+    r.connect_now()
+    assert r.state() == w.CONNECTED
+    return r
+
+
+def test_S60_inet_order():
+    # inet_rejoin: the limit leaves and fails with NO_TRAFFIC (no INTERNET_DOWN), counting
+    # towards a radio restart; after the rejoin a pass starts the escalation over
+    r = inet_rig(inet_rejoin=True)
+    r.link.inet_answer = w.PROBE_FAILED
+    r.link.inet_code = -1
+    r.connect_now()
+    run_until_count(r, w.EVENT_FAILED, 1)
+    assert latest_event(r, w.EVENT_FAILED).reason == w.NO_TRAFFIC and r.link.leaves == 1
+    assert count_events(r, w.EVENT_INTERNET_DOWN) == 0
+    assert r.mgr._restartable == 1 and r.counter("inet_failures") == 2
+    r.link.inet_answer = w.PROBE_OK
+    r.link.inet_code = 0
+    run_until_count(r, w.EVENT_INTERNET_UP, 1)
+    assert r.mgr._restartable == 0 and not r.mgr._traffic_unproven
+
+    # The link reads DOWN at the poll whose failure reaches the limit: the driver's row wins
+    r = inet_rig()
+    r.link.inet_answer = w.PROBE_FAILED
+    r.link.inet_code = 3
+    r.connect_now()
+    assert r.mgr._inet_fails == 1
+    r.link.inet_answer = w.PROBE_RUNNING
+    run_until_inet(r, 2)
+    r.link.inet_answer = w.PROBE_FAILED
+    r.set_link(w.LINK_DOWN)
+    r.advance(30)
+    assert latest_event(r, w.EVENT_FAILED).reason == w.LINK_LOST
+    assert count_events(r, w.EVENT_INTERNET_DOWN) == 0
+    assert r.status()["inet_state"] == w.INTERNET_UNKNOWN and r.counter("inet_failures") == 2
+
+    # A pass at a poll that reads JOINING: traffic proven, no INTERNET_UP
+    r = inet_rig()
+    r.connect_now()
+    assert r.mgr.report_no_traffic(r.status()["connection"])
+    run_until_count(r, w.EVENT_CONNECTED, 2)
+    run_until_inet(r, r.link.inet_starts + 1)
+    assert r.mgr._traffic_unproven
+    r.link.inet_answer = w.PROBE_OK
+    r.link.inet_code = 0
+    r.set_link(w.LINK_JOINING)
+    r.advance(30)
+    assert r.state() == w.RECOVERING and not r.mgr._traffic_unproven
+    assert count_events(r, w.EVENT_INTERNET_UP) == 0
+
+    # With the health probe on both run, each with its own count: a health OK between two
+    # internet failures doesn't stop the internet limit
+    r = inet_rig(health_period_ms=1000, health_timeout_ms=300)
+    r.link.inet_answer = w.PROBE_FAILED
+    r.link.inet_code = -1
+    r.link.probe_answer = w.PROBE_OK
+    r.connect_now()
+    t0 = r.first_event(w.EVENT_CONNECTED).tick
+    run_until_count(r, w.EVENT_INTERNET_DOWN, 1)
+    assert fake_ticks_diff(r.first_event(w.EVENT_INTERNET_DOWN).tick, t0) == 1041
+    assert r.link.probe_reads >= 1 and count_events(r, w.EVENT_FAILED) == 0
+
+    # An internet pass and a health failure read at one poll: the pass first, so the health
+    # count (1 before) starts over and the failure leaves it at 1: no rejoin
+    r = inet_rig(inet_period_ms=1500, inet_timeout_ms=900, inet_failures=5,
+                 health_period_ms=1000, health_timeout_ms=900)
+    r.connect_now()
+    guard = 0
+    while not (r.mgr._probing and r.mgr._inet_probing and r.mgr._probe_fails == 1) and \
+            guard < 10000:
+        r.advance(10)
+        guard += 1
+    assert r.mgr._probing and r.mgr._inet_probing and r.mgr._probe_fails == 1
+    r.link.probe_answer = w.PROBE_FAILED
+    r.link.inet_answer = w.PROBE_OK
+    r.link.inet_code = 0
+    r.advance(30)
+    assert r.state() == w.CONNECTED and count_events(r, w.EVENT_FAILED) == 0
+    assert r.mgr._probe_fails == 1 and count_events(r, w.EVENT_INTERNET_UP) == 1
+
+    # With roaming: while the internet probe runs every wait is above 0 and at most 20 ms; a
+    # roam scan asked for at 3150 while both probes run waits for the later end (the health
+    # probe's at 4850); the scan running holds the internet probe due at 4951 until 7850
+    r = roam_inet_rig(inet_period_ms=1000, inet_timeout_ms=900, inet_failures=5,
+                      inet_host="example.com", health_period_ms=1900, health_timeout_ms=1800,
+                      health_failures=5)
+    assert r.link.inet_at == 1151
+    for _ in range(30):
+        wait = r.mgr.poll()
+        assert wait > 0 and (not r.mgr._inet_probing or wait <= 20)
+        r.clock.add(wait)
+    r.link.scan_answer = w.SCAN_RUNNING
+    advance_to(r, 3200)
+    assert r.mgr._roam_asked and r.mgr._probing and r.mgr._inet_probing
+    assert r.link.scan_starts == 0
+    advance_to(r, 4840)
+    assert r.link.scan_starts == 0
+    advance_to(r, 4860)
+    assert r.link.scan_starts == 1 and r.link.scan_at == 4850
+    advance_to(r, 5000)
+    wait_never_zero(r, 2800)  # the internet probe due at 4951, held: no wait of 0
+    advance_to(r, 7840)
+    assert r.link.inet_starts == 2
+    advance_to(r, 7860)
+    assert r.link.inet_starts == 3 and r.link.inet_at == 7850
+
+    # The internet probe alone in flight (3051 to 3951) when a roam scan is asked for (3150):
+    # the scan at its end; the next request (5150) waits out the minimum (to 14751), then the
+    # internet probe in flight from 14451 to 15351: every wait above 0, the scan at 15351
+    r = roam_inet_rig(inet_period_ms=1000, inet_timeout_ms=900, inet_failures=50,
+                      inet_host="example.com", roam_scan_min_ms=10800)
+    r.link.scan_answer = w.SCAN_FAILED
+    advance_to(r, 3940)
+    assert r.mgr._roam_asked and r.link.scan_starts == 0
+    advance_to(r, 3960)
+    assert r.link.scan_starts == 1 and r.link.scan_at == 3951
+    advance_to(r, 14700)
+    assert r.mgr._roam_asked and r.mgr._inet_probing and r.link.scan_starts == 1
+    wait_never_zero(r, 640)
+    assert r.link.scan_starts == 1
+    advance_to(r, 15360)
+    assert r.link.scan_starts == 2 and r.link.scan_at == 15351
+
+    # Right after a roam: the first probe at the first poll that reads UP after the new
+    # CONNECTED; the state reads up again with a second INTERNET_UP
+    r = roam_inet_rig(inet_period_ms=1000, inet_timeout_ms=300, inet_host="example.com")
+    r.link.inet_answer = w.PROBE_OK
+    r.advance(500)
+    assert r.status()["inet_state"] == w.INTERNET_OK
+    r.link.add_ap("NetA", -60, 2, False, 11)
+    advance_to(r, 3400)
+    assert r.counter("roams") == 1 and count_events(r, w.EVENT_CONNECTED) == 2
+    assert r.link.inet_at == latest_event(r, w.EVENT_CONNECTED).tick + 1
+    assert count_events(r, w.EVENT_INTERNET_UP) == 2
+    assert r.events.index(latest_event(r, w.EVENT_INTERNET_UP)) > \
+        r.events.index(latest_event(r, w.EVENT_CONNECTED))
+
+
+def inet_rejects(link=None, **config):
+    try:
+        w.OWLink(link if link is not None else FakeInetLink([], Clock(0)), "NetA", "pass-a",
+                 now_ms=Clock(0).now, ticks_diff=fake_ticks_diff, **config)
+    except ValueError:
+        return True
+    return False
+
+
+def test_S61_inet_config():
+    # Off by default, on any link; inet_kind checked even then; the DNS server's form too
+    assert not inet_rejects(FakeLink([]))
+    assert inet_rejects(FakeLink([]), inet_kind=2)
+    assert inet_rejects(inet_dns_server=(1, 2, 3))
+    assert inet_rejects(inet_dns_server=(1, 2, 3, 256))
+    assert inet_rejects(inet_period_ms=-1)
+    assert inet_rejects(inet_period_ms=(1 << 28) + 1)
+
+    # DNS on: the name rules at their edges; a dotted IPv4 isn't a name to resolve, but "1234"
+    # and "010.0.0.1" are names
+    dns = inet_config()
+    assert not inet_rejects(**dns)
+    label = "a" + "2345678901" * 6 + "23"  # 63
+    assert len(label) == 63
+    for host in (None, "", "1.2.3.4", "a..b", "-a.b", "a-.b", "a_b.com", "example.com.",
+                 label + "x", ".".join((label, label, label, label[:62])), 7):
+        assert inet_rejects(**dict(dns, inet_host=host)), host
+    for host in ("1234", "010.0.0.1", "a-b.c-d", label, ".".join((label, label, label,
+                                                                    label[:61]))):
+        assert not inet_rejects(**dict(dns, inet_host=host)), host
+    # The timeout below the period, at least one failure; DNS ignores the HTTP fields
+    assert inet_rejects(**dict(dns, inet_timeout_ms=0))
+    assert inet_rejects(**dict(dns, inet_timeout_ms=1000))
+    assert not inet_rejects(**dict(dns, inet_timeout_ms=999))
+    assert inet_rejects(**dict(dns, inet_failures=0))
+    assert inet_rejects(**dict(dns, inet_failures=256))
+    assert not inet_rejects(**dict(dns, inet_path=None, inet_port=0, inet_status=0))
+
+    # HTTP on: a dotted IPv4 too; the path, the port and the status at their edges
+    http = inet_config(w.INET_HTTP)
+    assert not inet_rejects(**http)
+    assert not inet_rejects(**dict(http, inet_host="1.2.3.4"))
+    assert not inet_rejects(**dict(http, inet_host="010.0.0.1"))
+    for path in (None, "generate_204", "/a b", "/a#b", "/a\x7f", "/" + "p" * 128, "/é"):
+        assert inet_rejects(**dict(http, inet_path=path)), path
+    for path in ("/", "/" + "p" * 127):
+        assert not inet_rejects(**dict(http, inet_path=path)), path
+    assert inet_rejects(**dict(http, inet_port=0))
+    assert inet_rejects(**dict(http, inet_port=65536))
+    assert inet_rejects(**dict(http, inet_status=99))
+    assert not inet_rejects(**dict(http, inet_status=100))
+    assert not inet_rejects(**dict(http, inet_status=599))
+    assert inet_rejects(**dict(http, inet_status=600))
+
+    # A link without the kind's methods; half a pair
+    class DnsOnly(FakeLink):
+        def dns_start(self, server, host, timeout_ms):
+            return True
+
+        def dns_read(self):
+            return (w.PROBE_RUNNING, 0)
+
+    class HalfHttp(FakeLink):
+        def http_read(self):
+            return (w.PROBE_RUNNING, 0)
+
+    assert inet_rejects(FakeLink([]), **dns)
+    assert not inet_rejects(DnsOnly([]), **dns)
+    assert inet_rejects(DnsOnly([]), **http)
+    assert inet_rejects(HalfHttp([]))
+
+
+def test_P16_inet_helpers():
+    # The twin's helpers give the C bytes (M14, M15)
+    query = bytes([0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7]) + b"example" + bytes([3]) + \
+        b"com" + bytes([0, 0, 1, 0, 1])
+    assert w.dns_query_build(0x1234, "example.com") == query
+    assert w.dns_query_build(1, "a..b") is None
+    longest = ".".join(["a" * 63] * 3 + ["a" * 61])
+    assert len(w.dns_query_build(1, longest)) == 271
+    reply = bytes([0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 7]) + b"example" + \
+        bytes([3]) + b"com" + bytes([0, 0, 1, 0, 1, 0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0x0E, 0x10,
+                                     0, 4, 93, 184, 216, 34])
+    assert w.dns_answer_parse(reply, 0x1234, "example.com") == (w.DNS_ANSWER, 0,
+                                                               (93, 184, 216, 34))
+    assert w.dns_answer_parse(reply, 0x1234, "EXAMPLE.Com")[0] == w.DNS_ANSWER
+    cname = bytes([0, 7, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0, 3]) + b"WWW" + bytes([7]) + \
+        b"example" + bytes([3]) + b"com" + bytes([0, 0, 1, 0, 1, 0xC0, 0x0C, 0, 5, 0, 1, 0, 0,
+                                                  0, 0x3C, 0, 2, 0xC0, 0x10, 0xC0, 0x10, 0, 1,
+                                                  0, 1, 0, 0, 0, 0x3C, 0, 4, 10, 0, 0, 7])
+    assert w.dns_answer_parse(cname, 7, "www.example.com") == (w.DNS_ANSWER, 0, (10, 0, 0, 7))
+    nodata = bytearray(reply[:29])
+    nodata[7] = 0
+    assert w.dns_answer_parse(bytes(nodata), 0x1234, "example.com") == (w.DNS_ANSWER, 0, None)
+    nodata[3] = 0x83
+    assert w.dns_answer_parse(bytes(nodata), 0x1234, "example.com") == (w.DNS_ANSWER, 3, None)
+    aaaa = bytearray(reply)
+    aaaa[32] = 28
+    assert w.dns_answer_parse(bytes(aaaa), 0x1234, "example.com") == (w.DNS_ANSWER, 0, None)
+    for n in range(29, len(reply)):
+        assert w.dns_answer_parse(reply[:n], 0x1234, "example.com")[0] == w.DNS_MALFORMED, n
+    reserved = bytearray(reply)
+    reserved[29] = 0x80
+    assert w.dns_answer_parse(bytes(reserved), 0x1234, "example.com")[0] == w.DNS_MALFORMED
+    landing = reply[:29] + bytes([0x40]) + b"a" * 64 + bytes([0]) + reply[31:]
+    assert w.dns_answer_parse(landing, 0x1234, "example.com")[0] == w.DNS_MALFORMED
+    nine = bytearray(reply)
+    nine[3] = 0x89
+    assert w.dns_answer_parse(bytes(nine), 0x1234, "example.com") == (w.DNS_ANSWER, 9, None)
+    assert w.dns_answer_parse(reply, 0x1235, "example.com")[0] == w.DNS_FOREIGN
+    for name in ("example.org", "example.co", "www.example.com", "example.com.au"):
+        assert w.dns_answer_parse(reply, 0x1234, name)[0] == w.DNS_FOREIGN, name
+    for index, value in ((2, 1), (5, 0), (26, 28)):
+        other = bytearray(reply)
+        other[index] = value
+        assert w.dns_answer_parse(bytes(other), 0x1234, "example.com")[0] == w.DNS_FOREIGN
+    assert w.dns_answer_parse(reply[:11], 0x1234, "example.com")[0] == w.DNS_FOREIGN
+    assert w.dns_answer_parse(reply[:20], 0x1234, "example.com")[0] == w.DNS_FOREIGN
+
+    assert w.http_request_build("example.com", 80, "/generate_204") == (
+        b"GET /generate_204 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n"
+        b"User-Agent: OpenWiFiLink\r\n\r\n")
+    assert w.http_request_build("10.0.0.1", 8080, "/") == (
+        b"GET / HTTP/1.1\r\nHost: 10.0.0.1:8080\r\nConnection: close\r\n"
+        b"User-Agent: OpenWiFiLink\r\n\r\n")
+    host = ".".join(["h" * 63] * 3 + ["h" * 61])
+    assert len(w.http_request_build(host, 65535, "/" + "p" * 127)) == 457
+    assert w.http_status_parse(b"HTTP/1.1 204 No Content\r\n") == 204
+    assert w.http_status_parse(b"HTTP/1.0 302\r\n"[:13]) == 302
+    for partial in (b"HTTP/1.1 204", b"HTTP/", b""):
+        assert w.http_status_parse(partial) is None, partial
+    for bad in (b"<", b"HTTP/2", b"HTTP/1.1 2O4 ", b"HTTP/1.1  204", b"HTTP/1.1 204X",
+                b"HTTP/1.1 099 ", b"HTTP/1.1 600 "):
+        assert w.http_status_parse(bad) == w.INET_BAD_RESPONSE, bad
+    assert w.http_status_parse(b"HTTP/1.1 599 ") == 599
+    assert w.http_status_parse(b"HTTP/1.1 100\r") == 100
+
+    assert w.inet_ipv4_parse("1.2.3.4") == (1, 2, 3, 4)
+    assert w.inet_ipv4_parse("255.255.255.255") == (255, 255, 255, 255)
+    assert w.inet_ipv4_parse("0.0.0.0") == (0, 0, 0, 0)
+    for text in ("256.1.1.1", "1.2.3", "1.2.3.4.5", "01.2.3.4", "1.2.3.04", "1.2.3.4 ",
+                 "+1.2.3.4", "1..3.4", "1.2.3.1000", "1234", "", None):
+        assert w.inet_ipv4_parse(text) is None, text
+
+
+def test_C10_status_internet():
+    # The Internet line: unknown before a result, then OK or down with the latest result's
+    # kind and code; unknown again outside CONNECTED; none with the probe off
+    r = inet_rig()
+    assert "Internet    : unknown, 0 probes, 0 failed, 0 skipped" in w.status_lines(r.mgr)
+    r.link.inet_answer = w.PROBE_OK
+    r.connect_now()
+    assert "Internet    : OK (DNS 0), 1 probes, 0 failed, 0 skipped" in w.status_lines(r.mgr)
+    r = inet_rig(inet_failures=1)
+    r.link.inet_answer = w.PROBE_OK
+    r.link.inet_code = 3
+    r.connect_now()
+    assert "Internet    : down (DNS 3), 1 probes, 1 failed, 0 skipped" in w.status_lines(r.mgr)
+    r.link.inet_answer = w.PROBE_FAILED
+    r.link.inet_code = -2
+    run_until_inet(r, 2)
+    r.advance(30)
+    assert ("Internet    : down (DNS no address), 2 probes, 2 failed, 0 skipped" in
+            w.status_lines(r.mgr))
+    r.link.inet_start_ok = False
+    run_until_inet(r, 3)
+    r.advance(10)
+    assert any(line.endswith(", 2 probes, 2 failed, 1 skipped") for line in w.status_lines(r.mgr))
+    for code, word in ((302, "down (HTTP 302)"), (-1, "down (HTTP no answer)"),
+                       (-2, "down (HTTP no address)"), (-3, "down (HTTP bad response)")):
+        r = inet_rig(w.INET_HTTP, inet_failures=1)
+        r.link.inet_answer = w.PROBE_OK if code > 0 else w.PROBE_FAILED
+        r.link.inet_code = code
+        r.connect_now()
+        assert ("Internet    : %s, 1 probes, 1 failed, 0 skipped" % word in
+                w.status_lines(r.mgr)), w.status_lines(r.mgr)
+    r = inet_rig(w.INET_HTTP, inet_failures=1)
+    r.link.inet_answer = w.PROBE_OK
+    r.link.inet_code = 204
+    r.connect_now()
+    assert "Internet    : OK (HTTP 204), 1 probes, 0 failed, 0 skipped" in w.status_lines(r.mgr)
+    r.set_link(w.LINK_DOWN)
+    r.advance(30)
+    assert "Internet    : unknown, 1 probes, 0 failed, 0 skipped" in w.status_lines(r.mgr)
+    r = Rig()
+    r.connect_now()
+    assert not any(line.startswith("Internet") for line in w.status_lines(r.mgr))
+
+
+def test_C08_history_lines_internet():
+    # The notices in the history lines: the event, the network and the probe's code
+    r = inet_rig()
+    r.mgr.set_history(8)
+    r.link.inet_answer = w.PROBE_OK
+    r.connect_now()
+    r.link.inet_answer = w.PROBE_FAILED
+    r.link.inet_code = -2
+    run_until_count(r, w.EVENT_INTERNET_DOWN, 1)
+    lines = w.history_lines(r.mgr)
+    assert any(line.endswith(" s ago: INTERNET_UP TestNet, code 0") for line in lines), lines
+    assert any(line.endswith(" s ago: INTERNET_DOWN TestNet, code -2") for line in lines)
 
 
 def main():

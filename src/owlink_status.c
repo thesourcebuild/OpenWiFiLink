@@ -46,6 +46,36 @@ const char *owlink_reason_hint(owlink_reason_t reason)
   return hint;
 }
 
+/* The Internet line's state into @p out (@p size bytes): unknown, or OK / down with the
+ * latest result's kind and code (-1 to -3 by name). */
+static void owlink_inet_state_text(const owlink_t *m, const owlink_status_t *st, char *out,
+                                   size_t size)
+{
+  const char *kind = (m->cfg.inet_kind == (uint8_t)OWLINK_INET_HTTP) ? "HTTP" : "DNS";
+  const char *word = (st->inet_state == OWLINK_INTERNET_OK) ? "OK" : "down";
+
+  if (st->inet_state == OWLINK_INTERNET_UNKNOWN)
+  {
+    (void)snprintf(out, size, "unknown");
+  }
+  else if (st->inet_code == -1)
+  {
+    (void)snprintf(out, size, "%s (%s no answer)", word, kind);
+  }
+  else if (st->inet_code == -2)
+  {
+    (void)snprintf(out, size, "%s (%s no address)", word, kind);
+  }
+  else if (st->inet_code == -3)
+  {
+    (void)snprintf(out, size, "%s (%s bad response)", word, kind);
+  }
+  else
+  {
+    (void)snprintf(out, size, "%s (%s %ld)", word, kind, (long)st->inet_code);
+  }
+}
+
 /* Every line of a status that was read (@p st), with the port's connection details. */
 static void owlink_emit_status(const owlink_t *m, const owlink_status_t *st, owlink_line_fn emit,
                                void *ctx)
@@ -162,6 +192,17 @@ static void owlink_emit_status(const owlink_t *m, const owlink_status_t *st, owl
                    (unsigned long)st->counters.roams, (unsigned long)st->counters.roam_scans);
     emit(ctx, line);
   }
+  if (st->inet_on)
+  {
+    char what[40];
+
+    owlink_inet_state_text(m, st, what, sizeof(what));
+    (void)snprintf(line, sizeof(line), "Internet    : %s, %lu probes, %lu failed, %lu skipped",
+                   what, (unsigned long)st->counters.inet_probes,
+                   (unsigned long)st->counters.inet_failures,
+                   (unsigned long)st->counters.inet_skipped);
+    emit(ctx, line);
+  }
   if (st->counters.lock_failures > 0U)
   {
     (void)snprintf(line, sizeof(line), "Lock        : %lu failures",
@@ -245,6 +286,11 @@ static void owlink_format_entry(char *line, size_t size, const owlink_history_en
   {
     len = strlen(line);
     (void)snprintf(&line[len], size - len, ", connection %lu", (unsigned long)e->connection);
+  }
+  if ((e->id == OWLINK_EVENT_INTERNET_UP) || (e->id == OWLINK_EVENT_INTERNET_DOWN))
+  {
+    len = strlen(line);
+    (void)snprintf(&line[len], size - len, ", code %ld", (long)e->raw);
   }
   if (e->id == OWLINK_EVENT_FAILED)
   {

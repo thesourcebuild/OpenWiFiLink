@@ -34,7 +34,7 @@ void owlink_roam_leave(owlink_t *m);
  *  true when a move is chosen (owlink_select_roam() has set the join's target). */
 bool owlink_roam_step(owlink_t *m, uint64_t now);
 
-/** A roam scan runs: no health probe starts meanwhile. */
+/** A roam scan runs: no health or internet probe starts meanwhile. */
 bool owlink_roam_scanning(const owlink_t *m);
 
 /** The clock of roaming's next deadline, for owlink_poll()'s wait; false when none. */

@@ -40,6 +40,9 @@ extern "C" {
 /** The most entries an event history holds (owlink_set_history()); more is OWLINK_ERR_CONFIG. */
 #define OWLINK_HISTORY_MAX 65535U
 
+/** The longest internet probe path (owlink_config_t.inet_path), in bytes. */
+#define OWLINK_INET_PATH_MAX 128U
+
 /** Manager states. */
 typedef enum
 {
@@ -129,12 +132,12 @@ typedef enum
   OWLINK_SCAN_FAILED
 } owlink_scan_poll_t;
 
-/** A port's health probe, as probe_read() reports the latest one. */
+/** A port's probe, as probe_read() (health), dns_read() or http_read() (internet) reports it. */
 typedef enum
 {
   OWLINK_PROBE_RUNNING = 0, /**< no answer yet (also an abandoned probe) */
-  OWLINK_PROBE_OK,          /**< the echo came back */
-  OWLINK_PROBE_FAILED       /**< it couldn't be sent, or the port gave up on it */
+  OWLINK_PROBE_OK,          /**< the echo came back, or the server answered (with its code) */
+  OWLINK_PROBE_FAILED       /**< it couldn't be sent, or the port gave up on it (with a code) */
 } owlink_probe_read_t;
 
 /** How the next network is chosen (owlink_config_t.select). docs/api.md#owlink_config_t */
@@ -153,6 +156,32 @@ typedef enum
   OWLINK_ROAM_LIST,          /**< also another network of the list that isn't cooling */
   OWLINK_ROAM_COUNT
 } owlink_roam_t;
+
+/** The internet probe's kind (owlink_config_t.inet_kind). docs/api.md#internet-probe */
+typedef enum
+{
+  OWLINK_INET_DNS = 0, /**< a DNS query for inet_host's address (the default) */
+  OWLINK_INET_HTTP,    /**< an HTTP GET of inet_path from inet_host, passing on inet_status */
+  OWLINK_INET_COUNT
+} owlink_inet_t;
+
+/** What the internet probe says (owlink_status_t.inet_state). */
+typedef enum
+{
+  OWLINK_INTERNET_UNKNOWN = 0, /**< no result in this connection yet, or not CONNECTED */
+  OWLINK_INTERNET_OK,          /**< the latest probe passed */
+  OWLINK_INTERNET_DOWN         /**< inet_failures probes failed in a row */
+} owlink_internet_t;
+
+/** An internet probe, as dns_start() and http_start() get it. docs/ports.md#internet-probes */
+typedef struct
+{
+  uint8_t dns_server[4]; /**< 0.0.0.0: the station's own DNS server, resolved by the port */
+  const char *host;      /**< the name (DNS), or the server (HTTP: a name or a strict IPv4) */
+  const char *path;      /**< HTTP: the path to GET */
+  uint16_t port;         /**< HTTP: the TCP port */
+  uint32_t timeout_ms;   /**< the port closes the probe at this deadline; the core times it too */
+} owlink_inet_probe_t;
 
 /** Connection details for display. */
 typedef struct
@@ -215,6 +244,15 @@ typedef struct
    *  pins and scan_bssid are refused. docs/ports.md#bssid-joins */
   bool (*join_bssid)(void *ctx, const char *ssid, const char *password, const uint8_t bssid[6],
                      uint8_t channel);
+  /** Optional (both or none): start a DNS query for probe->host's address; false when it
+   *  couldn't start. Never blocks. docs/ports.md#internet-probes */
+  bool (*dns_start)(void *ctx, const owlink_inet_probe_t *probe);
+  /** The query's state and its code, from the polling task only (it may advance the probe). */
+  owlink_probe_read_t (*dns_read)(void *ctx, int32_t *code);
+  /** Optional (both or none): start an HTTP GET of probe->path from probe->host, as dns_start(). */
+  bool (*http_start)(void *ctx, const owlink_inet_probe_t *probe);
+  /** The GET's state and its code (the status), from the polling task only, as dns_read(). */
+  owlink_probe_read_t (*http_read)(void *ctx, int32_t *code);
 } owlink_port_t;
 
 /** Configuration; owlink_config_defaults() gives the defaults. docs/api.md#owlink_config_t */
@@ -249,6 +287,16 @@ typedef struct
   uint32_t roam_scan_min_ms; /**< the least time between two roam scans (60000) */
   uint8_t roam_margin_db;    /**< a candidate reads at least this much stronger (8) */
   uint8_t roam_scope;        /**< an owlink_roam_t: where roaming may move (SAME_SSID) */
+  uint32_t inet_period_ms;   /**< an internet probe this often in CONNECTED (0: off, the default) */
+  uint8_t inet_kind;         /**< an owlink_inet_t: a DNS query or an HTTP GET (DNS) */
+  const char *inet_host;     /**< the name to resolve (DNS) or the server (HTTP); kept (NULL) */
+  const char *inet_path;     /**< HTTP: the path to GET, from "/"; kept (NULL) */
+  uint16_t inet_port;        /**< HTTP: the server's TCP port (80) */
+  uint16_t inet_status;      /**< HTTP: the status that passes (204) */
+  uint8_t inet_dns_server[4]; /**< the DNS server asked (0.0.0.0: the station's own, the default) */
+  uint32_t inet_timeout_ms;  /**< a whole probe's longest wait (5000; below the period) */
+  uint8_t inet_failures;     /**< failed probes in a row before the internet reads down (2) */
+  bool inet_rejoin;          /**< at that limit, rejoin with NO_TRAFFIC instead (false) */
 } owlink_config_t;
 
 /** Counters since owlink_init(). */
@@ -272,6 +320,9 @@ typedef struct
   uint32_t events;          /**< events raised: the latest event's number (wraps at 2^32) */
   uint32_t roams;           /**< roams started (moves to a stronger access point) */
   uint32_t roam_scans;      /**< roam scans started */
+  uint32_t inet_probes;     /**< internet probes started */
+  uint32_t inet_failures;   /**< internet probes that failed or timed out */
+  uint32_t inet_skipped;    /**< internet probes that couldn't start (no DNS server, no socket) */
 } owlink_counters_t;
 
 /** A consistent copy of the manager's status. Durations are 64-bit: the manager's clock runs
@@ -305,6 +356,10 @@ typedef struct
   uint16_t history_capacity; /**< the event history's entries (0: off) */
   uint16_t history_count;    /**< the events it keeps now */
   bool roam_on;              /**< roaming is on (roam_rssi_dbm or roam_scan_ms not 0) */
+  bool inet_on;              /**< the internet probe is on (inet_period_ms not 0) */
+  owlink_internet_t inet_state; /**< what it says in this connection (UNKNOWN outside CONNECTED) */
+  /** The latest internet probe result's code (0 before any). docs/api.md#internet-probe */
+  int32_t inet_code;
 } owlink_status_t;
 
 /** One network's failures and cooldown (owlink_get_network_state()). */
@@ -315,8 +370,8 @@ typedef struct
   uint32_t cooldown_left_ms; /**< the time to the cooldown's end, else 0 */
 } owlink_network_state_t;
 
-/** What happened: one event per transition, each implying the state it enters; leaving
- *  CONNECTED also raises DISCONNECTED first. */
+/** What happened: one event per transition, each implying the state it enters (INTERNET_UP and
+ *  _DOWN, raised in CONNECTED, enter none); leaving CONNECTED also raises DISCONNECTED first. */
 typedef enum
 {
   OWLINK_EVENT_STARTED = 0,      /**< start() carried out: STARTING (interface wait) */
@@ -333,6 +388,8 @@ typedef enum
   OWLINK_EVENT_NETWORK_CHANGED,  /**< a change of networks carried out while running:
                                       STARTING, on the new list */
   OWLINK_EVENT_SCANNING,         /**< a scan started before choosing the network: SCANNING */
+  OWLINK_EVENT_INTERNET_UP,      /**< the internet probe passed, the internet not known OK */
+  OWLINK_EVENT_INTERNET_DOWN,    /**< inet_failures internet probes failed in a row */
   OWLINK_EVENT_COUNT
 } owlink_event_id_t;
 
@@ -343,9 +400,11 @@ typedef struct
   /** FAILED: the failure. LINK_INTERRUPTED: LINK_LOST or IP_LOST. JOINING: ROAMING for a roam.
    *  DISCONNECTED: the reason of the event after it (NONE before STOPPED). Else NONE. */
   owlink_reason_t reason;
-  int32_t raw;       /**< FAILED (and the DISCONNECTED before it): the platform's code, else 0 */
+  /** FAILED (and the DISCONNECTED before it): the platform's code; INTERNET_UP and _DOWN: the
+   *  probe's code (docs/api.md#internet-probe); else 0. */
+  int32_t raw;
   uint32_t retry_ms; /**< FAILED: time until the next attempt, else 0 */
-  /** CONNECTED: the connection's number for the traffic reports, new on every entry; else 0. */
+  /** CONNECTED: its number for the traffic reports (new each entry); INTERNET_*: the current one */
   uint32_t connection;
   /** The network concerned, never NULL: STARTED and NETWORK_CHANGED the list's first, JOINING
    *  the one joined, others the one the transition began on. A copy, valid during the call. */
@@ -432,7 +491,7 @@ typedef struct
   uint32_t traffic_report_on; /* the connection that report is about */
   bool traffic_unproven;      /* since a NO_TRAFFIC failure, until traffic is reported OK */
   bool wake_requested;        /* owlink_wake(): the next poll runs at once */
-  /* The poller's own (no lock): a transition whose commit failed, kept for its retry. */
+  /* The poller's own (no lock): a transition or notice whose commit failed, kept for its retry. */
   bool commit_pending;
   owlink_event_id_t pending_id;
   owlink_reason_t pending_reason;
@@ -487,6 +546,20 @@ typedef struct
   bool roam_join_owed;           /* its join_bssid() waits for the old association to go */
   uint8_t roam_from;             /* the network the roam left */
   uint64_t roam_join_ms;         /* the clock at its join_bssid() call */
+  /* The poller's own: the internet probe in CONNECTED (owlink_inet.c). */
+  bool inet_probing;             /* a probe in flight */
+  uint64_t inet_probe_ms;        /* the clock when it started */
+  uint64_t inet_due_ms;          /* the clock of the next start */
+  uint8_t inet_fail_count;       /* failed probes in a row */
+  uint8_t inet_wanted;           /* the owlink_internet_t the results call for (a notice) */
+  uint32_t inet_probes_unsaved;  /* the counters' deltas, stored at the poller's next good take */
+  uint32_t inet_failures_unsaved;
+  uint32_t inet_skipped_unsaved;
+  int32_t inet_code_unsaved;     /* the latest result's code, stored at the next good take */
+  bool has_inet_code_unsaved;
+  /* Written under the lock: what the internet probe says (a notice's commit), its latest code. */
+  owlink_internet_t inet_state;
+  int32_t inet_code;
 } owlink_t;
 
 /** Fill @p cfg with the documented defaults. docs/api.md#owlink_config_defaults */

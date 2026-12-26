@@ -8,6 +8,7 @@
 idf_component_register(SRCS "../../../src/owlink.c"
                             "../../../src/owlink_health.c"
                             "../../../src/owlink_history.c"
+                            "../../../src/owlink_inet.c"
                             "../../../src/owlink_map.c"
                             "../../../src/owlink_radio.c"
                             "../../../src/owlink_roam.c"

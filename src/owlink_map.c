@@ -523,3 +523,412 @@ bool owlink_unor4_ping_ok(int32_t result)
 {
   return result >= 0;
 }
+
+/*---------------------------------------------------------------------------------------
+ * The internet probe: the DNS and HTTP bytes every port's probe uses, and the core's checks
+ *-------------------------------------------------------------------------------------*/
+
+static bool inet_is_digit(char c)
+{
+  return (c >= '0') && (c <= '9');
+}
+
+static bool inet_is_alnum(char c)
+{
+  return inet_is_digit(c) || ((c >= 'a') && (c <= 'z')) || ((c >= 'A') && (c <= 'Z'));
+}
+
+static char inet_lower(char c)
+{
+  return ((c >= 'A') && (c <= 'Z')) ? (char)((c - 'A') + 'a') : c;
+}
+
+/* A host name: 1 to 253 bytes, labels of 1 to 63 letters, digits and '-' (not first or last),
+ * joined by '.'. */
+static bool inet_name_valid(const char *name)
+{
+  size_t n = 0U;
+  size_t label = 0U;
+  char prev = '.';
+  bool ok = true;
+
+  while (ok && (name[n] != '\0'))
+  {
+    char c = name[n];
+
+    if (c == '.')
+    {
+      ok = (label > 0U) && (prev != '-');
+      label = 0U;
+    }
+    else if (inet_is_alnum(c) || (c == '-'))
+    {
+      ok = ((c != '-') || (label > 0U)) && (label < 63U);
+      label++;
+    }
+    else
+    {
+      ok = false;
+    }
+    prev = c;
+    n++;
+    ok = ok && (n <= 253U);
+  }
+
+  return ok && (label > 0U) && (prev != '-');
+}
+
+bool owlink_inet_ipv4_parse(const char *text, uint8_t addr[4])
+{
+  uint8_t value[4] = {0U, 0U, 0U, 0U};
+  size_t pos = 0U;
+  uint8_t part = 0U;
+  bool ok = (text != NULL);
+
+  while (ok && (part < 4U))
+  {
+    uint32_t v = 0U;
+    size_t digits = 0U;
+
+    while (inet_is_digit(text[pos]) && (digits < 4U))
+    {
+      v = (v * 10U) + (uint32_t)(text[pos] - '0');
+      digits++;
+      pos++;
+    }
+    /* 1 to 3 digits up to 255, no leading zero ("0" itself is fine). */
+    ok = (digits >= 1U) && (digits <= 3U) && (v <= 255U) &&
+         ((digits == 1U) || (text[pos - digits] != '0'));
+    if (ok)
+    {
+      value[part] = (uint8_t)v;
+      part++;
+      ok = (text[pos] == ((part < 4U) ? '.' : '\0'));
+      pos++;
+    }
+  }
+  if (ok && (addr != NULL))
+  {
+    (void)memcpy(addr, value, sizeof(value));
+  }
+
+  return ok;
+}
+
+bool owlink_inet_host_valid(const char *host, uint8_t kind)
+{
+  bool valid = false;
+
+  if (host != NULL)
+  {
+    if (owlink_inet_ipv4_parse(host, NULL))
+    {
+      valid = (kind == (uint8_t)OWLINK_INET_HTTP); /* a DNS probe resolves a name */
+    }
+    else
+    {
+      valid = inet_name_valid(host);
+    }
+  }
+
+  return valid;
+}
+
+bool owlink_inet_path_valid(const char *path)
+{
+  size_t n = 0U;
+  bool ok = (path != NULL) && (path[0] == '/');
+
+  while (ok && (path[n] != '\0'))
+  {
+    uint8_t c = (uint8_t)path[n];
+
+    ok = (c >= 0x21U) && (c <= 0x7EU) && (c != (uint8_t)'#');
+    n++;
+    ok = ok && (n <= OWLINK_INET_PATH_MAX);
+  }
+
+  return ok;
+}
+
+size_t owlink_dns_query_build(uint8_t *out, size_t size, uint16_t id, const char *name)
+{
+  size_t len = 0U;
+
+  if ((out != NULL) && (name != NULL) && inet_name_valid(name) &&
+      ((12U + strlen(name) + 2U + 4U) <= size))
+  {
+    size_t n = strlen(name);
+    size_t pos = 12U;
+    size_t start = 0U;
+    size_t i;
+
+    (void)memset(out, 0, 12U);
+    out[0] = (uint8_t)(id >> 8U);
+    out[1] = (uint8_t)(id & 0xFFU);
+    out[2] = 0x01U; /* RD: recursion desired */
+    out[5] = 1U;    /* one question */
+    for (i = 0U; i <= n; i++)
+    {
+      if ((name[i] == '.') || (name[i] == '\0'))
+      {
+        size_t label = i - start;
+
+        out[pos] = (uint8_t)label;
+        pos++;
+        (void)memcpy(&out[pos], &name[start], label);
+        pos += label;
+        start = i + 1U;
+      }
+    }
+    out[pos] = 0U; /* the root */
+    out[pos + 1U] = 0U;
+    out[pos + 2U] = 1U; /* type A */
+    out[pos + 3U] = 0U;
+    out[pos + 4U] = 1U; /* class IN */
+    len = pos + 5U;
+  }
+
+  return len;
+}
+
+/* Skip a name at packet[*pos]: labels ended by a zero byte or a pointer (not followed); false
+ * when it runs past @p len or uses a reserved label type. */
+static bool dns_skip_name(const uint8_t *packet, size_t len, size_t *pos)
+{
+  bool ok = true;
+  bool more = true;
+
+  while (ok && more)
+  {
+    if (*pos >= len)
+    {
+      ok = false;
+    }
+    else if (packet[*pos] == 0U)
+    {
+      *pos += 1U;
+      more = false;
+    }
+    else if ((packet[*pos] & 0xC0U) == 0xC0U)
+    {
+      ok = (*pos + 2U) <= len;
+      *pos += 2U;
+      more = false;
+    }
+    else if ((packet[*pos] & 0xC0U) != 0U)
+    {
+      ok = false;
+    }
+    else
+    {
+      *pos += 1U + (size_t)packet[*pos];
+    }
+  }
+
+  return ok;
+}
+
+/* Whether the question at packet[*pos] is @p name's A record in class IN (case ignored), *pos
+ * moved past it. A pointer can't be our question: nothing comes before it to point at. */
+static bool dns_question_is(const uint8_t *packet, size_t len, size_t *pos, const char *name)
+{
+  size_t i = 0U;
+  bool ok = true;
+  bool more = true;
+
+  while (ok && more)
+  {
+    size_t label = (*pos < len) ? (size_t)packet[*pos] : 64U;
+
+    if (label == 0U)
+    {
+      *pos += 1U;
+      more = false;
+      ok = (name[i] == '\0');
+    }
+    else if ((label > 63U) || ((*pos + 1U + label) > len))
+    {
+      ok = false;
+    }
+    else
+    {
+      size_t k;
+
+      if (i != 0U)
+      {
+        ok = (name[i] == '.');
+        i++;
+      }
+      for (k = 0U; ok && (k < label); k++)
+      {
+        ok = (name[i] != '\0') && (inet_lower(name[i]) == inet_lower((char)packet[*pos + 1U + k]));
+        i++;
+      }
+      *pos += 1U + label;
+    }
+  }
+  if (ok)
+  {
+    ok = ((*pos + 4U) <= len) && (packet[*pos] == 0U) && (packet[*pos + 1U] == 1U) &&
+         (packet[*pos + 2U] == 0U) && (packet[*pos + 3U] == 1U);
+    *pos += 4U;
+  }
+
+  return ok;
+}
+
+owlink_dns_parse_t owlink_dns_answer_parse(const uint8_t *packet, size_t len, uint16_t id,
+                                           const char *name, owlink_dns_answer_t *out)
+{
+  owlink_dns_parse_t result = OWLINK_DNS_FOREIGN;
+  size_t pos = 12U;
+
+  (void)memset(out, 0, sizeof(*out));
+  /* Our id, QR set (a response), one question, and it is ours. */
+  if ((len >= 12U) && (packet[0] == (uint8_t)(id >> 8U)) && (packet[1] == (uint8_t)(id & 0xFFU)) &&
+      ((packet[2] & 0x80U) != 0U) && (packet[4] == 0U) && (packet[5] == 1U) &&
+      dns_question_is(packet, len, &pos, name))
+  {
+    uint32_t count = ((uint32_t)packet[6] << 8U) | (uint32_t)packet[7];
+
+    out->rcode = (uint8_t)(packet[3] & 0x0FU);
+    result = OWLINK_DNS_ANSWER;
+    /* With no error, the answers up to the first A record (CNAMEs before it skipped). */
+    while ((out->rcode == 0U) && (result == OWLINK_DNS_ANSWER) && !out->has_addr && (count > 0U))
+    {
+      if (!dns_skip_name(packet, len, &pos) || ((pos + 10U) > len))
+      {
+        result = OWLINK_DNS_MALFORMED;
+      }
+      else
+      {
+        uint32_t type = ((uint32_t)packet[pos] << 8U) | (uint32_t)packet[pos + 1U];
+        uint32_t cls = ((uint32_t)packet[pos + 2U] << 8U) | (uint32_t)packet[pos + 3U];
+        size_t rdlength = ((size_t)packet[pos + 8U] << 8U) | (size_t)packet[pos + 9U];
+
+        pos += 10U;
+        if ((pos + rdlength) > len)
+        {
+          result = OWLINK_DNS_MALFORMED;
+        }
+        else
+        {
+          if ((type == 1U) && (cls == 1U) && (rdlength == 4U))
+          {
+            (void)memcpy(out->addr, &packet[pos], 4U);
+            out->has_addr = true;
+          }
+          pos += rdlength;
+        }
+      }
+      count--;
+    }
+  }
+
+  return result;
+}
+
+/* Append @p text to @p out at *pos: false when it doesn't fit in @p size. */
+static bool http_put(char *out, size_t size, size_t *pos, const char *text)
+{
+  size_t n = strlen(text);
+  bool fits = (n <= size) && (*pos <= (size - n));
+
+  if (fits)
+  {
+    (void)memcpy(&out[*pos], text, n);
+    *pos += n;
+  }
+
+  return fits;
+}
+
+size_t owlink_http_request_build(char *out, size_t size, const char *host, uint16_t port,
+                                 const char *path)
+{
+  char port_text[7]; /* ":65535" */
+  size_t pos = 0U;
+  bool ok = (out != NULL) && (host != NULL) && (path != NULL);
+
+  port_text[0] = '\0';
+  if (port != 80U)
+  {
+    char digits[5];
+    size_t nd = 0U;
+    size_t k = 1U;
+    uint32_t v = port;
+
+    do
+    {
+      digits[nd] = (char)('0' + (v % 10U));
+      nd++;
+      v /= 10U;
+    } while (v != 0U);
+    port_text[0] = ':';
+    while (nd > 0U)
+    {
+      nd--;
+      port_text[k] = digits[nd];
+      k++;
+    }
+    port_text[k] = '\0';
+  }
+  ok = ok && http_put(out, size, &pos, "GET ") && http_put(out, size, &pos, path) &&
+       http_put(out, size, &pos, " HTTP/1.1\r\nHost: ") && http_put(out, size, &pos, host) &&
+       http_put(out, size, &pos, port_text) &&
+       http_put(out, size, &pos, "\r\nConnection: close\r\nUser-Agent: OpenWiFiLink\r\n\r\n");
+
+  return ok ? pos : 0U;
+}
+
+/* Byte @p i of a status line "HTTP/1.x NNN" and the space or CR after it: as expected. */
+static bool http_status_byte(size_t i, uint8_t b)
+{
+  static const char prefix[] = "HTTP/1.";
+  bool ok;
+
+  if (i < 7U)
+  {
+    ok = (b == (uint8_t)prefix[i]);
+  }
+  else if (i == 8U)
+  {
+    ok = (b == (uint8_t)' ');
+  }
+  else if (i == 12U)
+  {
+    ok = (b == (uint8_t)' ') || (b == (uint8_t)'\r');
+  }
+  else
+  {
+    ok = (b >= (uint8_t)'0') && (b <= (uint8_t)'9'); /* the minor version, the code */
+  }
+
+  return ok;
+}
+
+bool owlink_http_status_parse(const uint8_t *data, size_t len, int32_t *status)
+{
+  size_t i;
+  bool decided = false;
+
+  for (i = 0U; !decided && (i < len) && (i < 13U); i++)
+  {
+    if (!http_status_byte(i, data[i]))
+    {
+      decided = true;
+      *status = OWLINK_INET_BAD_RESPONSE;
+    }
+  }
+  if (!decided && (len >= 13U))
+  {
+    int32_t code = ((int32_t)(data[9] - (uint8_t)'0') * 100) +
+                   ((int32_t)(data[10] - (uint8_t)'0') * 10) + (int32_t)(data[11] - (uint8_t)'0');
+
+    decided = true;
+    *status = ((code >= 100) && (code <= 599)) ? code : OWLINK_INET_BAD_RESPONSE;
+  }
+
+  return decided;
+}

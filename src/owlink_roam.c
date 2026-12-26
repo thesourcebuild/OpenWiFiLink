@@ -4,7 +4,7 @@
  *        row or the period comes, and a move when an access point reads roam_margin_db stronger.
  *
  * A scan asked for starts once roam_scan_min_ms has passed since the latest roam scan, no
- * health probe is in flight and a refused start's retry time has come. The port is asked before
+ * health or internet probe is in flight and a refused start's retry time has come. The port is asked before
  * the scan's timeout is applied (owlink_scan_poll()); a scan's start is stamped after the port's
  * call returns, as a health probe's.
  *
@@ -104,14 +104,14 @@ static void roam_check_period(owlink_t *m, uint64_t now)
 }
 
 /* A scan asked for may start: roam_scan_min_ms since the latest roam scan (or none yet), no
- * health probe in flight (a scan can delay its reply), and a refused start's retry time come. */
+ * probe in flight (a scan can delay its reply), and a refused start's retry time come. */
 static bool roam_may_start(const owlink_t *m, uint64_t now)
 {
   bool min_passed = !m->has_roam_scan || (roam_since(now, m->roam_last_scan_ms) >=
                                           (uint64_t)m->cfg.roam_scan_min_ms);
   bool retry_come = !m->has_roam_retry || (now >= m->roam_retry_ms);
 
-  return min_passed && retry_come && !m->probing;
+  return min_passed && retry_come && !m->probing && !m->inet_probing;
 }
 
 /* Start the roam scan; the next periodic one a period after it. A refused start is retried a
@@ -246,6 +246,12 @@ bool owlink_roam_due(const owlink_t *m, uint64_t *due)
       {
         held = true;
         start = m->probe_ms + (uint64_t)m->cfg.health_timeout_ms;
+      }
+      if (m->inet_probing &&
+          (!held || ((m->inet_probe_ms + (uint64_t)m->cfg.inet_timeout_ms) > start)))
+      {
+        held = true;
+        start = m->inet_probe_ms + (uint64_t)m->cfg.inet_timeout_ms;
       }
       if (held)
       {
