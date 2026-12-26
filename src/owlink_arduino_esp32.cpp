@@ -14,6 +14,8 @@
 #include "esp_idf_version.h"
 #include "esp_random.h"
 #include "esp_wifi.h"
+#include "probes/esp_idf/owlink_esp_idf_dns.h"
+#include "probes/esp_idf/owlink_esp_idf_http.h"
 #include "probes/esp_idf/owlink_esp_idf_ping.h"
 #include "owlink_map.h"
 #include "owlink_arduino.h"
@@ -142,6 +144,59 @@ static owlink_probe_read_t esp32_probe_read(void *ctx)
   return owlink_esp_idf_ping_read();
 }
 
+/* The internet probe's DNS server, or (0.0.0.0) the station's first; false without one. */
+static bool esp32_dns_server(const owlink_inet_probe_t *probe, uint8_t out[4])
+{
+  (void)memcpy(out, probe->dns_server, 4U);
+  if ((out[0] == 0U) && (out[1] == 0U) && (out[2] == 0U) && (out[3] == 0U))
+  {
+    IPAddress dns = WiFi.dnsIP(0);
+
+    out[0] = dns[0];
+    out[1] = dns[1];
+    out[2] = dns[2];
+    out[3] = dns[3];
+  }
+
+  return (out[0] != 0U) || (out[1] != 0U) || (out[2] != 0U) || (out[3] != 0U);
+}
+
+/* The internet probes over sockets (owlink_esp_idf_dns.h, owlink_esp_idf_http.h): every call
+ * from the polling task, so no lock. */
+static bool esp32_dns_start(void *ctx, const owlink_inet_probe_t *probe)
+{
+  uint8_t server[4];
+
+  (void)ctx;
+  return esp32_dns_server(probe, server) &&
+         owlink_esp_idf_dns_start(server, 53U, probe->host, probe->timeout_ms,
+                                  (uint32_t)millis());
+}
+
+static owlink_probe_read_t esp32_dns_read(void *ctx, int32_t *code)
+{
+  (void)ctx;
+  return owlink_esp_idf_dns_read(code, (uint32_t)millis());
+}
+
+static bool esp32_http_start(void *ctx, const owlink_inet_probe_t *probe)
+{
+  uint8_t server[4];
+  bool have = esp32_dns_server(probe, server);
+
+  (void)ctx;
+  /* A strict IPv4 host needs no DNS server. */
+  return (have || owlink_inet_ipv4_parse(probe->host, NULL)) &&
+         owlink_esp_idf_http_start(server, 53U, probe->host, probe->path, probe->port,
+                                   probe->timeout_ms, (uint32_t)millis());
+}
+
+static owlink_probe_read_t esp32_http_read(void *ctx, int32_t *code)
+{
+  (void)ctx;
+  return owlink_esp_idf_http_read(code, (uint32_t)millis());
+}
+
 /* Abandon a scan of ours still running (leave(), join()): esp_wifi_connect() fails while the
  * driver scans, and scanDelete() alone stops nothing. */
 static void esp32_scan_abandon(void)
@@ -194,6 +249,8 @@ static void esp32_leave(void *ctx)
   owlink_esp_on_leave(&s_rec);
   portEXIT_CRITICAL(&s_mux);
   owlink_esp_idf_ping_abandon();
+  owlink_esp_idf_dns_abandon();
+  owlink_esp_idf_http_abandon();
   esp32_scan_abandon();
   (void)WiFi.disconnect();
 }
@@ -305,6 +362,9 @@ static void esp32_link_status(void *ctx, owlink_link_status_t *out)
    * while lwIP removes the address the moment a lease expires. */
   has_address = (WiFi.localIP() != IPAddress(0U, 0U, 0U, 0U));
   owlink_esp_link(&rec, has_address, out);
+  /* The internet probe's deadline: nothing stays open once the core stops reading. */
+  owlink_esp_idf_dns_check((uint32_t)millis());
+  owlink_esp_idf_http_check((uint32_t)millis());
 }
 
 /* WIFI_OFF stops and deinitialises the driver, WIFI_STA brings it back. OFF is recorded
@@ -414,6 +474,10 @@ owlink_result_t owlink_arduino_port(owlink_port_t *port)
       port->probe_start = esp32_probe_start;
       port->probe_read = esp32_probe_read;
       port->join_bssid = esp32_join_bssid;
+      port->dns_start = esp32_dns_start;
+      port->dns_read = esp32_dns_read;
+      port->http_start = esp32_http_start;
+      port->http_read = esp32_http_read;
       result = OWLINK_OK;
     }
     else

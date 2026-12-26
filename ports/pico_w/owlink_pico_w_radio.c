@@ -42,9 +42,8 @@ static int32_t pico_read_locked(bool *dhcp_running, bool *dhcp_bound)
   return (int32_t)cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
 }
 
-/* join() and join_bssid(): @p bssid NULL for any access point; @p channel 0 for no hint. */
-static bool pico_join_ap(const char *ssid, const char *password, const uint8_t *bssid,
-                         uint8_t channel)
+/* join() and join_bssid(): @p bssid NULL for any access point. */
+static bool pico_join_ap(const char *ssid, const char *password, const uint8_t *bssid)
 {
   struct netif *netif = &cyw43_state.netif[CYW43_ITF_STA];
   bool started;
@@ -63,20 +62,20 @@ static bool pico_join_ap(const char *ssid, const char *password, const uint8_t *
   }
   cyw43_arch_lwip_end();
   /* Only starts the join: its progress shows in the link status. WPA2 AES (open when the
-   * password is NULL). By BSSID the driver's own call, which takes the channel hint the arch
-   * helper doesn't pass. */
+   * password is NULL). By BSSID the driver's own call, without the channel hint: with one,
+   * the CYW43439 finds no network (-2) at once (seen on a Pico W, SDK 2.3.0). */
   if (bssid == NULL)
   {
     started = (cyw43_arch_wifi_connect_async(ssid, password, CYW43_AUTH_WPA2_AES_PSK) == 0);
   }
   else
   {
-    uint32_t hint = (channel != 0U) ? (uint32_t)channel : CYW43_CHANNEL_NONE;
     uint32_t auth = (password != NULL) ? CYW43_AUTH_WPA2_AES_PSK : CYW43_AUTH_OPEN;
 
     started = (cyw43_wifi_join(&cyw43_state, strlen(ssid), (const uint8_t *)ssid,
                                (password != NULL) ? strlen(password) : 0U,
-                               (const uint8_t *)password, auth, bssid, hint) == 0);
+                               (const uint8_t *)password, auth, bssid,
+                               CYW43_CHANNEL_NONE) == 0);
   }
   if (!started)
   {
@@ -91,14 +90,15 @@ static bool pico_join_ap(const char *ssid, const char *password, const uint8_t *
 bool owlink_pico_w_join(void *ctx, const char *ssid, const char *password)
 {
   (void)ctx;
-  return pico_join_ap(ssid, password, NULL, 0U);
+  return pico_join_ap(ssid, password, NULL);
 }
 
 bool owlink_pico_w_join_bssid(void *ctx, const char *ssid, const char *password,
                               const uint8_t bssid[6], uint8_t channel)
 {
   (void)ctx;
-  return pico_join_ap(ssid, password, bssid, channel);
+  (void)channel; /* no hint: see pico_join_ap() */
+  return pico_join_ap(ssid, password, bssid);
 }
 
 /* No waiting here: leave() of an association marks the tracker leaving (its
@@ -118,6 +118,7 @@ void owlink_pico_w_leave(void *ctx)
 #if OWLINK_LWIP_ICMP_ON
   owlink_lwip_icmp_abandon();
 #endif
+  owlink_pico_w_inet_abandon_locked();
   cyw43_arch_lwip_end();
   (void)cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
 }
@@ -133,6 +134,7 @@ void owlink_pico_w_link_status(void *ctx, owlink_link_status_t *out)
   cyw43_arch_lwip_begin();
   code = pico_read_locked(&dhcp_running, &dhcp_bound);
   owlink_cyw43_link(&owlink_pico_w_tracker, code, dhcp_running, dhcp_bound, out);
+  owlink_pico_w_inet_check_locked(); /* nothing stays open once the core stops reading */
   cyw43_arch_lwip_end();
 }
 

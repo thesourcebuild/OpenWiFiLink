@@ -13,7 +13,12 @@
 #include "pico/cyw43_arch.h"
 #include "pico/rand.h"
 #include "lwip/netif.h"
+#include "probes/lwip/owlink_lwip_dns.h"
+#include "probes/lwip/owlink_lwip_http.h"
 #include "probes/lwip/owlink_lwip_icmp.h"
+#if (OWLINK_LWIP_DNS_ON || OWLINK_LWIP_HTTP_ON) && LWIP_DNS
+#include "lwip/dns.h"
+#endif
 #include "owlink_map.h"
 #include "owlink_pico_w.h"
 #include "owlink_pico_w_internal.h"
@@ -82,8 +87,8 @@ static void pico_netif_changed(struct netif *netif, netif_nsc_reason_t reason,
 }
 #endif
 
-#if OWLINK_LWIP_ICMP_ON
-/* The probe module's hooks: lwIP's own lock (recursive in every arch mode, and held when the
+#if OWLINK_LWIP_ICMP_ON || OWLINK_LWIP_DNS_ON || OWLINK_LWIP_HTTP_ON
+/* The probe modules' hooks: lwIP's own lock (recursive in every arch mode, and held when the
  * reply arrives), and the wake hook when a probe ends. */
 static void pico_ping_lock(void *arg)
 {
@@ -107,7 +112,9 @@ static void pico_ping_notify(void *arg)
   }
 }
 #endif
+#endif
 
+#if OWLINK_LWIP_ICMP_ON
 /* An echo to @p target, or (0.0.0.0) to the station's gateway; false without one. The core
  * times the probe (@p timeout_ms unused). */
 static bool pico_probe_start(void *ctx, const uint8_t target[4], uint32_t timeout_ms)
@@ -143,6 +150,111 @@ static owlink_probe_read_t pico_probe_read(void *ctx)
   return owlink_lwip_icmp_read();
 }
 #endif
+
+#if OWLINK_LWIP_DNS_ON || OWLINK_LWIP_HTTP_ON
+/* Under the lwIP lock: the probe's DNS server, or (0.0.0.0) the station's first (lwIP's,
+ * with LWIP_DNS); false without one. */
+static bool pico_dns_server(const owlink_inet_probe_t *probe, uint8_t out[4])
+{
+  (void)memcpy(out, probe->dns_server, 4U);
+#if LWIP_DNS
+  if ((out[0] == 0U) && (out[1] == 0U) && (out[2] == 0U) && (out[3] == 0U))
+  {
+    const ip_addr_t *server = dns_getserver(0U);
+
+    out[0] = ip4_addr1(ip_2_ip4(server));
+    out[1] = ip4_addr2(ip_2_ip4(server));
+    out[2] = ip4_addr3(ip_2_ip4(server));
+    out[3] = ip4_addr4(ip_2_ip4(server));
+  }
+#endif
+
+  return (out[0] != 0U) || (out[1] != 0U) || (out[2] != 0U) || (out[3] != 0U);
+}
+#endif
+
+#if OWLINK_LWIP_DNS_ON
+static bool pico_dns_start(void *ctx, const owlink_inet_probe_t *probe)
+{
+  uint8_t server[4];
+  bool started = false;
+
+  (void)ctx;
+  cyw43_arch_lwip_begin();
+  if (pico_dns_server(probe, server))
+  {
+    started = owlink_lwip_dns_start(server, probe->host, probe->timeout_ms, pico_now_ms(NULL));
+  }
+  cyw43_arch_lwip_end();
+
+  return started;
+}
+
+/* Under the lwIP lock: the read may free the query's PCB. */
+static owlink_probe_read_t pico_dns_read(void *ctx, int32_t *code)
+{
+  owlink_probe_read_t result;
+
+  (void)ctx;
+  cyw43_arch_lwip_begin();
+  result = owlink_lwip_dns_read(code, pico_now_ms(NULL));
+  cyw43_arch_lwip_end();
+
+  return result;
+}
+#endif
+
+#if OWLINK_LWIP_HTTP_ON
+static bool pico_http_start(void *ctx, const owlink_inet_probe_t *probe)
+{
+  uint8_t server[4];
+  bool started = false;
+
+  (void)ctx;
+  cyw43_arch_lwip_begin();
+  /* A strict IPv4 host needs no DNS server. */
+  if (pico_dns_server(probe, server) || owlink_inet_ipv4_parse(probe->host, NULL))
+  {
+    started = owlink_lwip_http_start(server, probe->host, probe->path, probe->port,
+                                     probe->timeout_ms, pico_now_ms(NULL));
+  }
+  cyw43_arch_lwip_end();
+
+  return started;
+}
+
+static owlink_probe_read_t pico_http_read(void *ctx, int32_t *code)
+{
+  owlink_probe_read_t result;
+
+  (void)ctx;
+  cyw43_arch_lwip_begin();
+  result = owlink_lwip_http_read(code, pico_now_ms(NULL));
+  cyw43_arch_lwip_end();
+
+  return result;
+}
+#endif
+
+void owlink_pico_w_inet_abandon_locked(void)
+{
+#if OWLINK_LWIP_DNS_ON
+  owlink_lwip_dns_abandon();
+#endif
+#if OWLINK_LWIP_HTTP_ON
+  owlink_lwip_http_abandon();
+#endif
+}
+
+void owlink_pico_w_inet_check_locked(void)
+{
+#if OWLINK_LWIP_DNS_ON
+  owlink_lwip_dns_check(pico_now_ms(NULL));
+#endif
+#if OWLINK_LWIP_HTTP_ON
+  owlink_lwip_http_check(pico_now_ms(NULL));
+#endif
+}
 
 owlink_result_t owlink_pico_w_set_wake(owlink_wake_fn_t fn, void *arg)
 {
@@ -198,6 +310,24 @@ owlink_result_t owlink_pico_w_port(owlink_port_t *port)
 #endif
     port->probe_start = pico_probe_start;
     port->probe_read = pico_probe_read;
+#endif
+#if OWLINK_LWIP_DNS_ON
+#if OWLINK_PICO_W_WAKE
+    owlink_lwip_dns_setup(pico_ping_lock, pico_ping_unlock, pico_ping_notify, NULL);
+#else
+    owlink_lwip_dns_setup(pico_ping_lock, pico_ping_unlock, NULL, NULL);
+#endif
+    port->dns_start = pico_dns_start;
+    port->dns_read = pico_dns_read;
+#endif
+#if OWLINK_LWIP_HTTP_ON
+#if OWLINK_PICO_W_WAKE
+    owlink_lwip_http_setup(pico_ping_lock, pico_ping_unlock, pico_ping_notify, NULL);
+#else
+    owlink_lwip_http_setup(pico_ping_lock, pico_ping_unlock, NULL, NULL);
+#endif
+    port->http_start = pico_http_start;
+    port->http_read = pico_http_read;
 #endif
     result = OWLINK_OK;
   }

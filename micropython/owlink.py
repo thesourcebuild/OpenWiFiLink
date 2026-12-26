@@ -231,6 +231,9 @@ _ICMP_PAYLOAD = b"OWLprobe"
 _ICMP_COPY_MAX = 96
 _PROBE_DRAIN_MAX = 4
 _ENOMEM = 12
+# The socket errors the internet probe tells apart: not yet, and a connect in progress
+_EAGAIN = 11
+_EINPROGRESS = 115
 
 # ESP-IDF disconnect reasons, as MicroPython's ESP32 status() passes them on
 _ESP_ASSOC_LEAVE = 8
@@ -693,9 +696,248 @@ def _make_probe(wlan, socket_mod, select_mod, now_ms, ticks_diff):
     return _IcmpProbe(wlan, socket_mod, select_mod, now_ms, ticks_diff)
 
 
+class _InetProbe:
+    """A board link's internet probe (the C socket modules' twin): a DNS query of our own over
+    a non-blocking UDP socket, or an HTTP GET over a non-blocking TCP socket after resolving
+    its host that way (getaddrinfo() blocks). Each read advances every stage that is ready,
+    as select.poll().ipoll(0) tells: resolving, connecting (connect() gave EINPROGRESS; done
+    at POLLOUT, refused at POLLHUP or POLLERR), sending (from an offset: a partial send goes
+    on, EAGAIN is not yet), receiving (until the status line decides). The sockets are opened
+    at the start (a shortage is a skip) and closed exactly once: at the result, the deadline
+    (also checked by the link's read()), LINK_OFF, leave() and the next start."""
+
+    def __init__(self, wlan, socket_mod, select_mod, now_ms, ticks_diff):
+        self._wlan = wlan
+        self._socket = socket_mod
+        self._sel = select_mod
+        self._poller = select_mod.poll()
+        self._now = now_ms
+        self._ticks_diff = ticks_diff
+        self._udp = None
+        self._tcp = None
+        self._stage = None  # "dns", "resolve", "connect", "send", "recv"; None: idle or ended
+        self._result = (PROBE_RUNNING, 0)
+        self._id = 0
+        self._host = None
+        self._port = 80
+        self._request = b""
+        self._sent = 0
+        self._head = b""
+        self._start = 0
+        self._timeout_ms = 0
+
+    def _server(self, server):
+        """The DNS server as text: server, or (0, 0, 0, 0) the station's; None without one."""
+        if tuple(server) == (0, 0, 0, 0):
+            text = self._wlan.ifconfig()[3]
+        else:
+            text = "%d.%d.%d.%d" % tuple(server)
+        return None if not text or text == "0.0.0.0" else text
+
+    def start(self, server, host, path, port, timeout_ms):
+        """A DNS query for host (path None), or a GET of path from host:port. False when it
+        couldn't start (no DNS server, no socket): skipped."""
+        self.abandon()
+        http = path is not None
+        ip = inet_ipv4_parse(host) if http else None
+        try:
+            dns = None if ip is not None else self._server(server)
+            if ip is None and dns is None:
+                return False
+            if http:
+                self._tcp = self._socket.socket(self._socket.AF_INET, self._socket.SOCK_STREAM)
+                self._tcp.setblocking(False)
+            if ip is None:
+                self._udp = self._socket.socket(self._socket.AF_INET, self._socket.SOCK_DGRAM)
+                self._udp.setblocking(False)
+        except (MemoryError, OSError):
+            self.close()
+            return False
+        self._host = host
+        self._port = port
+        self._request = http_request_build(host, port, path) if http else b""
+        self._sent = 0
+        self._head = b""
+        self._timeout_ms = timeout_ms
+        self._start = self._now()
+        self._result = (PROBE_RUNNING, 0)
+        if ip is not None:
+            self._connect("%d.%d.%d.%d" % ip)
+            return True
+        self._id = (self._id + 0x9E37 + (self._start & 0xFFFF)) & 0xFFFF
+        self._stage = "resolve" if http else "dns"
+        try:
+            self._poller.register(self._udp, self._sel.POLLIN)
+            self._udp.sendto(dns_query_build(self._id, host), (dns, 53))
+        except (MemoryError, OSError):
+            self._end(PROBE_FAILED, INET_NO_ADDRESS if http else INET_NO_ANSWER)
+        return True
+
+    def _connect(self, ip):
+        """The TCP connect to ip: done at once, in progress, or failed (-1)."""
+        try:
+            self._poller.register(self._tcp, self._sel.POLLOUT)
+            self._tcp.connect((ip, self._port))
+            self._stage = "send"
+        except OSError as e:
+            if e.args and e.args[0] == _EINPROGRESS:
+                self._stage = "connect"
+            else:
+                self._end(PROBE_FAILED, INET_NO_ANSWER)
+        except MemoryError:
+            self._end(PROBE_FAILED, INET_NO_ANSWER)
+
+    def read(self):
+        """(PROBE_*, code): every ready stage advanced, then the deadline; RUNNING also once
+        abandoned. Any exception ends it: -2 while resolving, else -1."""
+        if self._stage is not None:
+            try:
+                self._advance()
+            except Exception:
+                self._end(PROBE_FAILED,
+                          INET_NO_ADDRESS if self._stage == "resolve" else INET_NO_ANSWER)
+            self.check_deadline()
+        return self._result
+
+    def _events(self):
+        udp_ev = 0
+        tcp_ev = 0
+        for entry in self._poller.ipoll(0):
+            if entry[0] is self._udp:
+                udp_ev |= entry[1]
+            elif entry[0] is self._tcp:
+                tcp_ev |= entry[1]
+        return udp_ev, tcp_ev
+
+    def _advance(self):
+        udp_ev, tcp_ev = self._events()
+        sel = self._sel
+        if self._stage in ("dns", "resolve") and udp_ev & sel.POLLIN:
+            self._take_answers()
+            udp_ev, tcp_ev = self._events()
+        if self._stage == "connect" and tcp_ev:
+            if tcp_ev & (sel.POLLHUP | sel.POLLERR):
+                self._end(PROBE_FAILED, INET_NO_ANSWER)  # refused, unreachable
+            elif tcp_ev & sel.POLLOUT:
+                self._stage = "send"
+        if self._stage == "send" and tcp_ev & sel.POLLOUT:
+            self._send()
+            udp_ev, tcp_ev = self._events()
+        if self._stage == "recv" and tcp_ev & (sel.POLLIN | sel.POLLHUP | sel.POLLERR):
+            self._receive()
+
+    def _take_answers(self):
+        n = 0
+        while self._stage in ("dns", "resolve") and n < _PROBE_DRAIN_MAX:
+            n += 1
+            try:
+                data = self._udp.recv(512)
+            except OSError as e:
+                if e.args and e.args[0] == _EAGAIN:
+                    return
+                raise
+            outcome, rcode, addr = dns_answer_parse(data, self._id, self._host)
+            if outcome == DNS_FOREIGN:
+                continue
+            if self._stage == "resolve":
+                if outcome == DNS_ANSWER and rcode == 0 and addr is not None:
+                    self._close_udp()
+                    self._connect("%d.%d.%d.%d" % addr)
+                else:
+                    self._end(PROBE_FAILED, INET_NO_ADDRESS)
+            elif outcome == DNS_MALFORMED:
+                self._end(PROBE_FAILED, INET_BAD_RESPONSE)
+            elif rcode == 0 and addr is None:
+                self._end(PROBE_FAILED, INET_NO_ADDRESS)  # NODATA
+            else:
+                self._end(PROBE_OK, rcode)  # the server answered
+
+    def _send(self):
+        try:
+            n = self._tcp.send(self._request[self._sent:])
+        except OSError as e:
+            if e.args and e.args[0] == _EAGAIN:
+                return  # not yet
+            raise
+        self._sent += n or 0
+        if self._sent >= len(self._request):
+            self._stage = "recv"
+            self._poller.modify(self._tcp, self._sel.POLLIN)
+
+    def _receive(self):
+        try:
+            data = self._tcp.recv(16 - len(self._head))
+        except OSError as e:
+            if e.args and e.args[0] == _EAGAIN:
+                return
+            raise
+        if not data:
+            self._end(PROBE_FAILED, INET_BAD_RESPONSE if self._head else INET_NO_ANSWER)
+            return
+        self._head += data
+        status = http_status_parse(self._head)
+        if status is not None:
+            self._end(PROBE_OK if status > 0 else PROBE_FAILED, status)
+
+    def check_deadline(self):
+        """A probe past its timeout: -2 while resolving, else -1; its sockets closed."""
+        if (self._stage is not None and
+                not 0 <= self._ticks_diff(self._now(), self._start) < self._timeout_ms):
+            self._end(PROBE_FAILED,
+                      INET_NO_ADDRESS if self._stage == "resolve" else INET_NO_ANSWER)
+
+    def _end(self, probe, code):
+        self._result = (probe, code)
+        self._stage = None
+        self.close()
+
+    def abandon(self):
+        """The probe no longer counts: RUNNING, its sockets closed."""
+        self._result = (PROBE_RUNNING, 0)
+        self._stage = None
+        self.close()
+
+    def _close_udp(self):
+        sock = self._udp
+        if sock is not None:
+            self._udp = None
+            self._release(sock)
+
+    def close(self):
+        self._close_udp()
+        sock = self._tcp
+        if sock is not None:
+            self._tcp = None
+            self._release(sock)
+
+    def _release(self, sock):
+        try:
+            self._poller.unregister(sock)
+        except (OSError, KeyError, ValueError):
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def _make_inet(wlan, socket_mod, select_mod, now_ms, ticks_diff):
+    """A board link's internet probe, or None without UDP and TCP sockets, select.poll() or
+    ticks."""
+    socket_mod = socket_mod or _socket
+    select_mod = select_mod or _select
+    now_ms = now_ms or getattr(time, "ticks_ms", None)
+    ticks_diff = ticks_diff or getattr(time, "ticks_diff", None)
+    if (socket_mod is None or not hasattr(socket_mod, "SOCK_DGRAM") or
+            not hasattr(socket_mod, "SOCK_STREAM") or select_mod is None or
+            not hasattr(select_mod, "poll") or now_ms is None or ticks_diff is None):
+        return None
+    return _InetProbe(wlan, socket_mod, select_mod, now_ms, ticks_diff)
+
+
 def _probe_after_read(probe, reading):
-    """A board link's read() ends its probe on time: closed at the deadline, and abandoned
-    when the interface is off (no leave() follows that)."""
+    """A board link's read() ends its probe (the health or the internet one) on time: closed
+    at the deadline, and abandoned when the interface is off (no leave() follows that)."""
     if probe is not None:
         if reading[0] == LINK_OFF:
             probe.abandon()
@@ -720,7 +962,9 @@ class Cyw43Link:
     at once). Until then it reads NO_IP.
 
     The health probe (_IcmpProbe) is offered where socket.SOCK_RAW exists; else probe_start
-    and probe_read are None. The modules and the clock can be injected, for the tests."""
+    and probe_read are None. The internet probe (_InetProbe) is offered with UDP and TCP
+    sockets and select.poll(); else dns_start, dns_read, http_start and http_read are None.
+    The modules and the clock can be injected, for the tests."""
 
     def __init__(self, wlan, socket_mod=None, select_mod=None, now_ms=None, ticks_diff=None):
         self._wlan = wlan
@@ -731,22 +975,24 @@ class Cyw43Link:
         if self._probe is None:
             self.probe_start = None
             self.probe_read = None
+        self._inet = _make_inet(wlan, socket_mod, select_mod, now_ms, ticks_diff)
+        if self._inet is None:
+            self.dns_start = self.dns_read = self.http_start = self.http_read = None
 
     def join(self, ssid, password):
-        return self._join(ssid, password, None, 0)
+        return self._join(ssid, password, None)
 
     def join_bssid(self, ssid, password, bssid, channel):
-        """As join(), to the access point bssid; channel a hint (0: none)."""
-        return self._join(ssid, password, bssid, channel)
+        """As join(), to the access point bssid. The channel hint isn't passed: with one,
+        the CYW43439 finds no network at once (seen on a Pico W with the Pico SDK 2.3.0)."""
+        return self._join(ssid, password, bssid)
 
-    def _join(self, ssid, password, bssid, channel):
+    def _join(self, ssid, password, bssid):
         self._leave_pending = False  # the join supersedes a leave still pending
         old_link_up = self._wlan.status() in _CYW43_ASSOCIATED
         try:
             if bssid is None:
                 self._wlan.connect(ssid, password)
-            elif channel:
-                self._wlan.connect(ssid, password, bssid=bssid, channel=channel)
             else:
                 self._wlan.connect(ssid, password, bssid=bssid)
         except (OSError, ValueError):
@@ -760,6 +1006,8 @@ class Cyw43Link:
         self._armed = False
         if self._probe is not None:
             self._probe.abandon()
+        if self._inet is not None:
+            self._inet.abandon()
         # Leaving an association (the link up: 2 or 3): its disassociation event will come
         self._leave_pending = self._leave_pending or self._wlan.status() in _CYW43_ASSOCIATED
         self._wlan.disconnect()
@@ -769,6 +1017,18 @@ class Cyw43Link:
 
     def probe_read(self):
         return self._probe.read()
+
+    def dns_start(self, server, host, timeout_ms):
+        return self._inet.start(server, host, None, 0, timeout_ms)
+
+    def dns_read(self):
+        return self._inet.read()
+
+    def http_start(self, server, host, path, port, timeout_ms):
+        return self._inet.start(server, host, path, port, timeout_ms)
+
+    def http_read(self):
+        return self._inet.read()
 
     def _dhcp_off_or_bound(self):
         """True unless ipconfig() shows DHCP running without a bound address (and True when
@@ -788,6 +1048,7 @@ class Cyw43Link:
     def read(self):
         reading = self._read()
         _probe_after_read(self._probe, reading)
+        _probe_after_read(self._inet, reading)
         return reading
 
     def _read(self):
@@ -843,7 +1104,7 @@ class Esp32Link:
     status changes; a join with no answer then ends in JOIN_TIMEOUT, which escalates. The same
     failure again can't be told from it, and ends so too.
 
-    The health probe as Cyw43Link's."""
+    The health and internet probes as Cyw43Link's."""
 
     def __init__(self, wlan, socket_mod=None, select_mod=None, now_ms=None, ticks_diff=None):
         self._wlan = wlan
@@ -857,6 +1118,9 @@ class Esp32Link:
         if self._probe is None:
             self.probe_start = None
             self.probe_read = None
+        self._inet = _make_inet(wlan, socket_mod, select_mod, now_ms, ticks_diff)
+        if self._inet is None:
+            self.dns_start = self.dns_read = self.http_start = self.http_read = None
 
     def join(self, ssid, password):
         return self._join(ssid, password, None)
@@ -888,6 +1152,8 @@ class Esp32Link:
         self._leaving = True
         if self._probe is not None:
             self._probe.abandon()
+        if self._inet is not None:
+            self._inet.abandon()
         # A driver that refuses (not started, or an internal error) is left as it is: the
         # manager backs off, and the next join() or radio restart starts from scratch
         try:
@@ -909,9 +1175,22 @@ class Esp32Link:
     def probe_read(self):
         return self._probe.read()
 
+    def dns_start(self, server, host, timeout_ms):
+        return self._inet.start(server, host, None, 0, timeout_ms)
+
+    def dns_read(self):
+        return self._inet.read()
+
+    def http_start(self, server, host, path, port, timeout_ms):
+        return self._inet.start(server, host, path, port, timeout_ms)
+
+    def http_read(self):
+        return self._inet.read()
+
     def read(self):
         reading = self._read()
         _probe_after_read(self._probe, reading)
+        _probe_after_read(self._inet, reading)
         return reading
 
     def _read(self):

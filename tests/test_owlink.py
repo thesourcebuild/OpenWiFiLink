@@ -4313,11 +4313,12 @@ def test_C07_status_bssid():
 
 
 def test_P15_link_join_bssid():
-    # rp2: connect() with bssid= and, when not 0, channel=; the join's bookkeeping as join()'s
+    # rp2: connect() with bssid= and never channel= (the CYW43439 fails a join with the hint);
+    # the join's bookkeeping as join()'s
     wlan = FakeRp2Wlan()
     link = w.Cyw43Link(wlan)
     assert link.join_bssid("NetA", "pass-a", ap(1), 6)
-    assert wlan.connect_kwargs == {"bssid": ap(1), "channel": 6}
+    assert wlan.connect_kwargs == {"bssid": ap(1)}
     assert link.join_bssid("NetA", "pass-a", ap(1), 0)
     assert wlan.connect_kwargs == {"bssid": ap(1)}
     wlan.code = 0
@@ -5703,6 +5704,391 @@ def test_C08_history_lines_internet():
     lines = w.history_lines(r.mgr)
     assert any(line.endswith(" s ago: INTERNET_UP TestNet, code 0") for line in lines), lines
     assert any(line.endswith(" s ago: INTERNET_DOWN TestNet, code -2") for line in lines)
+
+
+class FakeInetSock:
+    """A UDP or TCP socket of FakeInetModule: what was sent, what recv() returns, and the
+    events FakeInetPoll reports for it."""
+
+    def __init__(self, mod, kind):
+        self.mod = mod
+        self.kind = kind
+        self.blocking = True
+        self.sent = []       # UDP: (data, addr); TCP: data
+        self.queue = []      # what recv() returns, in order (b"": the peer's close)
+        self.closes = 0
+        self.connect_to = None
+        self.writable = True  # TCP: POLLOUT once connected
+        self.connected = False
+        self.hup = False      # TCP: POLLHUP (refused, reset)
+        mod.sockets.append(self)
+
+    def setblocking(self, flag):
+        self.blocking = flag
+
+    def sendto(self, data, addr):
+        if self.mod.sendto_error is not None:
+            raise self.mod.sendto_error
+        self.sent.append((bytes(data), addr))
+
+    def connect(self, addr):
+        self.connect_to = addr
+        if self.mod.connect_error is not None:
+            raise self.mod.connect_error
+        if self.mod.connect_now:
+            self.connected = True
+            return
+        raise OSError(115)  # EINPROGRESS
+
+    def send(self, data):
+        if self.mod.send_errors:
+            raise self.mod.send_errors.pop(0)
+        n = len(data)
+        if self.mod.send_limits:
+            n = min(n, self.mod.send_limits.pop(0))
+        self.sent.append(bytes(data[:n]))
+        return n
+
+    def recv(self, n):
+        if self.mod.recv_error is not None:
+            raise self.mod.recv_error
+        if not self.queue:
+            raise OSError(11)  # EAGAIN
+        data = self.queue.pop(0)
+        if self.kind == FakeInetModule.SOCK_STREAM:
+            assert n <= 16
+            if len(data) > n:
+                self.queue.insert(0, data[n:])
+                data = data[:n]
+        return data
+
+    def close(self):
+        self.closes += 1
+        if self.mod.close_error:
+            raise OSError(5)
+
+
+class FakeInetModule:
+    """socket with UDP and TCP: the sockets made, and errors on command."""
+    AF_INET = 2
+    SOCK_STREAM = 1
+    SOCK_DGRAM = 2
+
+    def __init__(self):
+        self.sockets = []
+        self.socket_errors = []  # raised by the next socket() calls, in order (None: none)
+        self.sendto_error = None
+        self.connect_error = None
+        self.connect_now = False
+        self.send_errors = []
+        self.send_limits = []
+        self.recv_error = None
+        self.close_error = False
+
+    def socket(self, family, kind):
+        assert family == 2 and kind in (1, 2)
+        if self.socket_errors:
+            error = self.socket_errors.pop(0)
+            if error is not None:
+                raise error
+        return FakeInetSock(self, kind)
+
+    def udp(self):
+        return [s for s in self.sockets if s.kind == self.SOCK_DGRAM][-1]
+
+    def tcp(self):
+        return [s for s in self.sockets if s.kind == self.SOCK_STREAM][-1]
+
+
+class FakeInetPoll:
+    def __init__(self):
+        self.masks = {}
+
+    def register(self, sock, mask):
+        self.masks[id(sock)] = (sock, mask)
+
+    def modify(self, sock, mask):
+        assert id(sock) in self.masks
+        self.masks[id(sock)] = (sock, mask)
+
+    def unregister(self, sock):
+        del self.masks[id(sock)]
+
+    def ipoll(self, timeout):
+        assert timeout == 0
+        sel = FakeInetSelect
+        for sock, mask in list(self.masks.values()):
+            ev = 0
+            if sock.kind == FakeInetModule.SOCK_DGRAM:
+                ev = sel.POLLIN if sock.queue else 0
+            else:
+                if sock.hup:
+                    ev |= sel.POLLHUP
+                if sock.connected and sock.writable and mask & sel.POLLOUT:
+                    ev |= sel.POLLOUT
+                if sock.queue and mask & sel.POLLIN:
+                    ev |= sel.POLLIN
+            if ev:
+                yield (sock, ev)
+
+
+class FakeInetSelect:
+    POLLIN = 1
+    POLLOUT = 4
+    POLLERR = 8
+    POLLHUP = 16
+
+    def __init__(self):
+        self.polls = []
+
+    def poll(self):
+        p = FakeInetPoll()
+        self.polls.append(p)
+        return p
+
+
+def inet_link(kind="rp2"):
+    """A board link with its internet probe on fake socket and select modules and a clock."""
+    clock = Clock(1000)
+    mod = FakeInetModule()
+    sel = FakeInetSelect()
+    wlan = FakeRp2Wlan() if kind == "rp2" else FakeEsp32Wlan()
+    cls = w.Cyw43Link if kind == "rp2" else w.Esp32Link
+    link = cls(wlan, socket_mod=mod, select_mod=sel, now_ms=clock.now,
+               ticks_diff=fake_ticks_diff)
+    return link, wlan, mod, sel.polls[-1], clock
+
+
+def dns_reply(query, rcode=0, addr=None, id_delta=0, cut=0):
+    """The reply to query: its id (+ id_delta), rcode, an A record of addr, cut bytes short."""
+    r = bytearray(query)
+    ident = (((query[0] << 8) | query[1]) + id_delta) & 0xFFFF
+    r[0], r[1], r[2], r[3] = ident >> 8, ident & 0xFF, 0x81, 0x80 | rcode
+    if addr is not None:
+        r[7] = 1
+        r += bytes([0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 0x3C, 0, 4]) + bytes(addr)
+    return bytes(r[:len(r) - cut])
+
+
+def test_P17_link_dns_probe():
+    for kind in ("rp2", "esp32"):
+        # A pass, the server the station's (ifconfig()[3]): one non-blocking UDP socket, the
+        # query sent to it on 53; RUNNING until the answer, then (OK, 0), the socket closed
+        # once and unregistered
+        link, wlan, mod, poll, clock = inet_link(kind)
+        assert link.dns_start((0, 0, 0, 0), "example.com", 300)
+        udp = mod.udp()
+        assert not udp.blocking and len(mod.sockets) == 1
+        query, addr = udp.sent[0]
+        assert addr == ("192.168.1.1", 53) and query == w.dns_query_build(
+            (query[0] << 8) | query[1], "example.com")
+        assert link.dns_read() == (w.PROBE_RUNNING, 0)
+        udp.queue.append(dns_reply(query, 0, (93, 184, 216, 34)))
+        assert link.dns_read() == (w.PROBE_OK, 0)
+        assert udp.closes == 1 and not poll.masks
+        assert link.dns_read() == (w.PROBE_OK, 0) and udp.closes == 1
+
+    # A set server; NXDOMAIN, NODATA, malformed; a foreign id first
+    for rcode, addr, cut, want in ((3, None, 0, (w.PROBE_OK, 3)),
+                                   (0, None, 0, (w.PROBE_FAILED, -2)),
+                                   (0, (1, 2, 3, 4), 2, (w.PROBE_FAILED, -3))):
+        link, wlan, mod, poll, clock = inet_link()
+        assert link.dns_start((9, 9, 9, 9), "example.com", 300)
+        query, addr_to = mod.udp().sent[0]
+        assert addr_to == ("9.9.9.9", 53)
+        mod.udp().queue.append(dns_reply(query, rcode, addr, cut=cut))
+        assert link.dns_read() == want, (rcode, addr, cut)
+    link, wlan, mod, poll, clock = inet_link()
+    assert link.dns_start((0, 0, 0, 0), "example.com", 300)
+    query = mod.udp().sent[0][0]
+    mod.udp().queue += [dns_reply(query, 0, (1, 1, 1, 1), id_delta=1),
+                        dns_reply(query, 0, (2, 2, 2, 2))]
+    assert link.dns_read() == (w.PROBE_OK, 0)
+
+    # The deadline: RUNNING at 299, (FAILED, -1) at 300 and closed, also by the link's read()
+    link, wlan, mod, poll, clock = inet_link()
+    assert link.dns_start((0, 0, 0, 0), "example.com", 300)
+    clock.add(299)
+    assert link.dns_read() == (w.PROBE_RUNNING, 0)
+    clock.add(1)
+    assert link.dns_read() == (w.PROBE_FAILED, -1) and mod.udp().closes == 1
+    assert link.dns_start((0, 0, 0, 0), "example.com", 300)
+    clock.add(300)
+    link.read()
+    assert mod.udp().closes == 1 and link.dns_read() == (w.PROBE_FAILED, -1)
+
+    # leave() and LINK_OFF abandon: closed, RUNNING; the next start closes the last
+    link, wlan, mod, poll, clock = inet_link()
+    assert link.dns_start((0, 0, 0, 0), "example.com", 300)
+    link.leave()
+    assert mod.udp().closes == 1 and link.dns_read() == (w.PROBE_RUNNING, 0)
+    assert link.dns_start((0, 0, 0, 0), "example.com", 300)
+    wlan.active(False)
+    link.read()
+    assert mod.udp().closes == 1 and link.dns_read() == (w.PROBE_RUNNING, 0)
+    wlan.active(True)
+    assert link.dns_start((0, 0, 0, 0), "example.com", 300)
+    first = mod.udp()
+    assert link.dns_start((0, 0, 0, 0), "example.com", 300)
+    assert first.closes == 1 and mod.udp().closes == 0
+
+    # Skipped: no DNS server, socket() raising MemoryError or OSError; nothing open
+    link, wlan, mod, poll, clock = inet_link()
+    wlan.ifconfig = lambda: ("192.168.1.23", "255.255.255.0", "192.168.1.1", "0.0.0.0")
+    assert not link.dns_start((0, 0, 0, 0), "example.com", 300)
+    assert not mod.sockets
+    for error in (MemoryError(), OSError(23)):
+        link, wlan, mod, poll, clock = inet_link()
+        mod.socket_errors = [error]
+        assert not link.dns_start((0, 0, 0, 0), "example.com", 300)
+        assert not mod.sockets
+
+    # sendto() raising, recv() raising (not EAGAIN): (FAILED, -1), the socket closed once,
+    # even a close() that raises
+    link, wlan, mod, poll, clock = inet_link()
+    mod.sendto_error = OSError(113)
+    assert link.dns_start((0, 0, 0, 0), "example.com", 300)
+    assert link.dns_read() == (w.PROBE_FAILED, -1) and mod.udp().closes == 1
+    link, wlan, mod, poll, clock = inet_link()
+    mod.close_error = True
+    assert link.dns_start((0, 0, 0, 0), "example.com", 300)
+    mod.udp().queue.append(b"x")
+    mod.recv_error = OSError(104)
+    assert link.dns_read() == (w.PROBE_FAILED, -1) and mod.udp().closes == 1
+
+    # Without UDP / TCP sockets or select.poll(): None, and the manager refuses the probe
+    for socket_mod, select_mod in ((FakeSocketModule(), FakeInetSelect()),
+                                   (FakeInetModule(), object())):
+        link = w.Cyw43Link(FakeRp2Wlan(), socket_mod=socket_mod, select_mod=select_mod,
+                           now_ms=Clock(0).now, ticks_diff=fake_ticks_diff)
+        assert link.dns_start is None and link.http_read is None
+        assert inet_rejects(link, **inet_config())
+        assert inet_rejects(link, **inet_config(w.INET_HTTP))
+    link, wlan, mod, poll, clock = inet_link()
+    assert not inet_rejects(link, **inet_config())
+
+
+def test_P18_link_http_probe():
+    request = w.http_request_build("10.0.0.5", 80, "/generate_204")
+
+    # A strict IPv4: no UDP socket; connect() in progress (EINPROGRESS), POLLOUT, the request
+    # sent whole, the status line read: (OK, 204), the socket closed once
+    link, wlan, mod, poll, clock = inet_link()
+    assert link.http_start((0, 0, 0, 0), "10.0.0.5", "/generate_204", 80, 3000)
+    tcp = mod.tcp()
+    assert len(mod.sockets) == 1 and not tcp.blocking and tcp.connect_to == ("10.0.0.5", 80)
+    assert link.http_read() == (w.PROBE_RUNNING, 0) and not tcp.sent
+    tcp.connected = True
+    assert link.http_read() == (w.PROBE_RUNNING, 0)
+    assert b"".join(tcp.sent) == request
+    tcp.queue.append(b"HTTP/1.1 204 No Content\r\n")
+    assert link.http_read() == (w.PROBE_OK, 204) and tcp.closes == 1 and not poll.masks
+
+    # A name: resolved by a query of ours, then the connect to the answer's address
+    link, wlan, mod, poll, clock = inet_link("esp32")
+    assert link.http_start((0, 0, 0, 0), "probe.test", "/", 8080, 3000)
+    assert len(mod.sockets) == 2  # both opened at the start
+    udp, tcp = mod.udp(), mod.tcp()
+    assert tcp.connect_to is None
+    udp.queue.append(dns_reply(udp.sent[0][0], 0, (10, 0, 0, 9)))
+    assert link.http_read() == (w.PROBE_RUNNING, 0)
+    assert udp.closes == 1 and tcp.connect_to == ("10.0.0.9", 8080)
+    tcp.connected = True
+    tcp.queue.append(b"HTTP/1.0 302 Found\r\n")
+    assert link.http_read() == (w.PROBE_OK, 302)  # sent and read in one: every ready stage
+    assert b"Host: probe.test:8080\r\n" in b"".join(tcp.sent) and tcp.closes == 1
+
+    # The name not resolved (NXDOMAIN, or no answer by the deadline): -2, both closed
+    link, wlan, mod, poll, clock = inet_link()
+    assert link.http_start((0, 0, 0, 0), "probe.test", "/", 80, 3000)
+    mod.udp().queue.append(dns_reply(mod.udp().sent[0][0], 3))
+    assert link.http_read() == (w.PROBE_FAILED, -2)
+    assert mod.udp().closes == 1 and mod.tcp().closes == 1
+    link, wlan, mod, poll, clock = inet_link()
+    assert link.http_start((0, 0, 0, 0), "probe.test", "/", 80, 3000)
+    clock.add(3000)
+    assert link.http_read() == (w.PROBE_FAILED, -2)
+
+    # Refused (POLLHUP while connecting), a connect that fails at once, no answer by the
+    # deadline: -1
+    link, wlan, mod, poll, clock = inet_link()
+    assert link.http_start((0, 0, 0, 0), "10.0.0.5", "/", 80, 3000)
+    mod.tcp().hup = True
+    assert link.http_read() == (w.PROBE_FAILED, -1) and mod.tcp().closes == 1
+    link, wlan, mod, poll, clock = inet_link()
+    mod.connect_error = OSError(113)
+    assert link.http_start((0, 0, 0, 0), "10.0.0.5", "/", 80, 3000)
+    assert link.http_read() == (w.PROBE_FAILED, -1) and mod.tcp().closes == 1
+    link, wlan, mod, poll, clock = inet_link()
+    assert link.http_start((0, 0, 0, 0), "10.0.0.5", "/", 80, 3000)
+    clock.add(2999)
+    assert link.http_read() == (w.PROBE_RUNNING, 0)
+    clock.add(1)
+    assert link.http_read() == (w.PROBE_FAILED, -1)
+
+    # A partial send, then an OSError EAGAIN (not yet): the request goes out whole
+    link, wlan, mod, poll, clock = inet_link()
+    mod.connect_now = True
+    mod.send_limits = [10]
+    mod.send_errors = []
+    assert link.http_start((0, 0, 0, 0), "10.0.0.5", "/generate_204", 80, 3000)
+    tcp = mod.tcp()
+    tcp.connected = True
+    assert link.http_read() == (w.PROBE_RUNNING, 0) and len(tcp.sent) == 1
+    mod.send_errors = [OSError(11)]
+    assert link.http_read() == (w.PROBE_RUNNING, 0) and len(tcp.sent) == 1
+    assert link.http_read() == (w.PROBE_RUNNING, 0)
+    assert b"".join(tcp.sent) == request
+
+    # Another send error: -1; MemoryError on send: -1
+    for error in (OSError(32), MemoryError()):
+        link, wlan, mod, poll, clock = inet_link()
+        mod.connect_now = True
+        mod.send_errors = [error]
+        assert link.http_start((0, 0, 0, 0), "10.0.0.5", "/", 80, 3000)
+        mod.tcp().connected = True
+        assert link.http_read() == (w.PROBE_FAILED, -1) and mod.tcp().closes == 1
+
+    # The status line in pieces; the peer's close before it: -1 with no byte, -3 after some;
+    # recv() EAGAIN is not yet
+    for pieces, want in (([b"HTTP/1.", b"1 200 OK\r\n"], (w.PROBE_OK, 200)),
+                         ([b""], (w.PROBE_FAILED, -1)),
+                         ([b"HTT", b""], (w.PROBE_FAILED, -3)),
+                         ([b"<html>"], None)):
+        link, wlan, mod, poll, clock = inet_link()
+        mod.connect_now = True
+        assert link.http_start((0, 0, 0, 0), "10.0.0.5", "/", 80, 3000)
+        tcp = mod.tcp()
+        tcp.connected = True
+        assert link.http_read() == (w.PROBE_RUNNING, 0)  # sent
+        assert link.http_read() == (w.PROBE_RUNNING, 0)  # nothing yet (EAGAIN)
+        result = None
+        for piece in pieces:
+            tcp.queue.append(piece)
+            result = link.http_read()
+        assert result == (want if want is not None else (w.PROBE_FAILED, -3)), pieces
+        assert tcp.closes == 1
+
+    # Skipped: the second socket() failing closes the first; MemoryError at the first
+    link, wlan, mod, poll, clock = inet_link()
+    mod.socket_errors = [None, OSError(23)]
+    assert not link.http_start((0, 0, 0, 0), "probe.test", "/", 80, 3000)
+    assert len(mod.sockets) == 1 and mod.sockets[0].closes == 1
+    link, wlan, mod, poll, clock = inet_link()
+    mod.socket_errors = [MemoryError()]
+    assert not link.http_start((0, 0, 0, 0), "10.0.0.5", "/", 80, 3000)
+    assert not mod.sockets
+
+    # leave() and LINK_OFF close both sockets; RUNNING after
+    link, wlan, mod, poll, clock = inet_link()
+    assert link.http_start((0, 0, 0, 0), "probe.test", "/", 80, 3000)
+    link.leave()
+    assert mod.udp().closes == 1 and mod.tcp().closes == 1
+    assert link.http_read() == (w.PROBE_RUNNING, 0)
+    assert link.http_start((0, 0, 0, 0), "probe.test", "/", 80, 3000)
+    wlan.active(False)
+    link.read()
+    assert mod.udp().closes == 1 and mod.tcp().closes == 1
 
 
 def main():

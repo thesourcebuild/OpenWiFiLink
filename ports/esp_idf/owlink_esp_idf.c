@@ -14,6 +14,8 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
+#include "probes/esp_idf/owlink_esp_idf_dns.h"
+#include "probes/esp_idf/owlink_esp_idf_http.h"
 #include "probes/esp_idf/owlink_esp_idf_ping.h"
 #include "owlink_map.h"
 #include "owlink_esp_idf.h"
@@ -194,6 +196,62 @@ static owlink_probe_read_t esp_probe_read(void *ctx)
   return owlink_esp_idf_ping_read();
 }
 
+/* The internet probe's DNS server, or (0.0.0.0) the station's main one, an IPv4 address only;
+ * false without one. */
+static bool esp_dns_server(const owlink_inet_probe_t *probe, uint8_t out[4])
+{
+  esp_netif_dns_info_t dns;
+
+  (void)memcpy(out, probe->dns_server, 4U);
+  if ((out[0] == 0U) && (out[1] == 0U) && (out[2] == 0U) && (out[3] == 0U) &&
+      (esp_netif_get_dns_info(owlink_esp_idf_netif, ESP_NETIF_DNS_MAIN, &dns) == ESP_OK) &&
+      (dns.ip.type == ESP_IPADDR_TYPE_V4))
+  {
+    out[0] = esp_ip4_addr1(&dns.ip.u_addr.ip4);
+    out[1] = esp_ip4_addr2(&dns.ip.u_addr.ip4);
+    out[2] = esp_ip4_addr3(&dns.ip.u_addr.ip4);
+    out[3] = esp_ip4_addr4(&dns.ip.u_addr.ip4);
+  }
+
+  return (out[0] != 0U) || (out[1] != 0U) || (out[2] != 0U) || (out[3] != 0U);
+}
+
+/* The internet probes over sockets (owlink_esp_idf_dns.h, owlink_esp_idf_http.h): every call
+ * from the polling task, so no lock. */
+static bool esp_dns_start(void *ctx, const owlink_inet_probe_t *probe)
+{
+  uint8_t server[4];
+
+  (void)ctx;
+  return esp_dns_server(probe, server) &&
+         owlink_esp_idf_dns_start(server, 53U, probe->host, probe->timeout_ms,
+                                  owlink_esp_idf_now_ms(NULL));
+}
+
+static owlink_probe_read_t esp_dns_read(void *ctx, int32_t *code)
+{
+  (void)ctx;
+  return owlink_esp_idf_dns_read(code, owlink_esp_idf_now_ms(NULL));
+}
+
+static bool esp_http_start(void *ctx, const owlink_inet_probe_t *probe)
+{
+  uint8_t server[4];
+  bool have = esp_dns_server(probe, server);
+
+  (void)ctx;
+  /* A strict IPv4 host needs no DNS server. */
+  return (have || owlink_inet_ipv4_parse(probe->host, NULL)) &&
+         owlink_esp_idf_http_start(server, 53U, probe->host, probe->path, probe->port,
+                                   probe->timeout_ms, owlink_esp_idf_now_ms(NULL));
+}
+
+static owlink_probe_read_t esp_http_read(void *ctx, int32_t *code)
+{
+  (void)ctx;
+  return owlink_esp_idf_http_read(code, owlink_esp_idf_now_ms(NULL));
+}
+
 esp_netif_t *owlink_esp_idf_create_sta_netif(void)
 {
   esp_err_t err = ESP_OK;
@@ -277,6 +335,10 @@ owlink_result_t owlink_esp_idf_port(owlink_port_t *port)
       port->probe_start = esp_probe_start;
       port->probe_read = esp_probe_read;
       port->join_bssid = owlink_esp_idf_join_bssid;
+      port->dns_start = esp_dns_start;
+      port->dns_read = esp_dns_read;
+      port->http_start = esp_http_start;
+      port->http_read = esp_http_read;
     }
   }
 

@@ -40,6 +40,11 @@ bool owlink_pico_w_scan_entry(void *ctx, uint16_t index, owlink_scan_entry_t *ou
 /** Under cyw43_arch_lwip_begin(): a scan still running is abandoned (its results dropped). */
 void owlink_pico_w_scan_abandon_locked(void);
 
+/* owlink_pico_w.c, under cyw43_arch_lwip_begin(): the internet probe abandoned (leave()), and
+ * its deadline applied (link_status()); nothing without the probe modules. */
+void owlink_pico_w_inet_abandon_locked(void);
+void owlink_pico_w_inet_check_locked(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -12,6 +12,8 @@
 #include <WiFi.h>
 #include <pico/critical_section.h>
 #include <pico/cyw43_arch.h>
+#include "probes/lwip/owlink_lwip_dns.h"
+#include "probes/lwip/owlink_lwip_http.h"
 #include "probes/lwip/owlink_lwip_icmp.h"
 #include "owlink_map.h"
 #include "owlink_arduino.h"
@@ -243,6 +245,12 @@ static void rp2040_leave(void *ctx)
 #if OWLINK_LWIP_ICMP_ON
   owlink_lwip_icmp_abandon();
 #endif
+#if OWLINK_LWIP_DNS_ON
+  owlink_lwip_dns_abandon();
+#endif
+#if OWLINK_LWIP_HTTP_ON
+  owlink_lwip_http_abandon();
+#endif
   (void)WiFi.disconnect();
 }
 
@@ -264,6 +272,13 @@ static void rp2040_link_status(void *ctx, owlink_link_status_t *out)
    * LwipIntfDev::begin() zeroes the address before it starts DHCP (LwipIntfDev.h), so an
    * address shows only once DHCP has granted it. */
   owlink_cyw43_link(&s_join, code, false, false, out);
+  /* The internet probe's deadline: nothing stays open once the core stops reading. */
+#if OWLINK_LWIP_DNS_ON
+  owlink_lwip_dns_check((uint32_t)millis());
+#endif
+#if OWLINK_LWIP_HTTP_ON
+  owlink_lwip_http_check((uint32_t)millis());
+#endif
 }
 
 /* Power-cycle the chip: powerOff() leaves and powers it off; powerOn(false) powers it up
@@ -316,9 +331,9 @@ static void rp2040_info(void *ctx, owlink_info_t *out)
   }
 }
 
-#if OWLINK_LWIP_ICMP_ON
-/* The probe module's hooks: s_crit, as for the scan. No lwIP lock (the core wraps every raw_*
- * and pbuf_* call: holding one would deadlock), and no notify. */
+#if OWLINK_LWIP_ICMP_ON || OWLINK_LWIP_DNS_ON || OWLINK_LWIP_HTTP_ON
+/* The probe modules' hooks: s_crit, as for the scan. No lwIP lock (the core wraps every lwIP
+ * call: holding one would deadlock), and no notify. */
 static void rp2040_ping_lock(void *arg)
 {
   (void)arg;
@@ -330,7 +345,9 @@ static void rp2040_ping_unlock(void *arg)
   (void)arg;
   critical_section_exit(&s_crit);
 }
+#endif
 
+#if OWLINK_LWIP_ICMP_ON
 /* An echo to @p target, or (0.0.0.0) to the station's gateway; false without one. The core
  * times the probe (@p timeout_ms unused). */
 static bool rp2040_probe_start(void *ctx, const uint8_t target[4], uint32_t timeout_ms)
@@ -365,6 +382,62 @@ static owlink_probe_read_t rp2040_probe_read(void *ctx)
 }
 #endif
 
+#if OWLINK_LWIP_DNS_ON || OWLINK_LWIP_HTTP_ON
+/* The probe's DNS server, or (0.0.0.0) the station's; false without one. */
+static bool rp2040_dns_server(const owlink_inet_probe_t *probe, uint8_t out[4])
+{
+  memcpy(out, probe->dns_server, 4U);
+  if ((out[0] == 0U) && (out[1] == 0U) && (out[2] == 0U) && (out[3] == 0U))
+  {
+    IPAddress dns = WiFi.dnsIP();
+
+    out[0] = dns[0];
+    out[1] = dns[1];
+    out[2] = dns[2];
+    out[3] = dns[3];
+  }
+
+  return (out[0] != 0U) || (out[1] != 0U) || (out[2] != 0U) || (out[3] != 0U);
+}
+#endif
+
+#if OWLINK_LWIP_DNS_ON
+static bool rp2040_dns_start(void *ctx, const owlink_inet_probe_t *probe)
+{
+  uint8_t server[4];
+
+  (void)ctx;
+  return rp2040_dns_server(probe, server) &&
+         owlink_lwip_dns_start(server, probe->host, probe->timeout_ms, (uint32_t)millis());
+}
+
+static owlink_probe_read_t rp2040_dns_read(void *ctx, int32_t *code)
+{
+  (void)ctx;
+  return owlink_lwip_dns_read(code, (uint32_t)millis());
+}
+#endif
+
+#if OWLINK_LWIP_HTTP_ON
+static bool rp2040_http_start(void *ctx, const owlink_inet_probe_t *probe)
+{
+  uint8_t server[4];
+  bool have = rp2040_dns_server(probe, server);
+
+  (void)ctx;
+  /* A strict IPv4 host needs no DNS server. */
+  return (have || owlink_inet_ipv4_parse(probe->host, NULL)) &&
+         owlink_lwip_http_start(server, probe->host, probe->path, probe->port,
+                                probe->timeout_ms, (uint32_t)millis());
+}
+
+static owlink_probe_read_t rp2040_http_read(void *ctx, int32_t *code)
+{
+  (void)ctx;
+  return owlink_lwip_http_read(code, (uint32_t)millis());
+}
+#endif
+
 owlink_result_t owlink_arduino_port(owlink_port_t *port)
 {
   owlink_result_t result = OWLINK_ERR_NULL;
@@ -378,6 +451,12 @@ owlink_result_t owlink_arduino_port(owlink_port_t *port)
     }
 #if OWLINK_LWIP_ICMP_ON
     owlink_lwip_icmp_setup(rp2040_ping_lock, rp2040_ping_unlock, NULL, NULL);
+#endif
+#if OWLINK_LWIP_DNS_ON
+    owlink_lwip_dns_setup(rp2040_ping_lock, rp2040_ping_unlock, NULL, NULL);
+#endif
+#if OWLINK_LWIP_HTTP_ON
+    owlink_lwip_http_setup(rp2040_ping_lock, rp2040_ping_unlock, NULL, NULL);
 #endif
     owlink_cyw43_disarm(&s_join);
     /* No retries inside the core's join code: the manager is the only owner. */
@@ -399,6 +478,14 @@ owlink_result_t owlink_arduino_port(owlink_port_t *port)
 #if OWLINK_LWIP_ICMP_ON
     port->probe_start = rp2040_probe_start;
     port->probe_read = rp2040_probe_read;
+#endif
+#if OWLINK_LWIP_DNS_ON
+    port->dns_start = rp2040_dns_start;
+    port->dns_read = rp2040_dns_read;
+#endif
+#if OWLINK_LWIP_HTTP_ON
+    port->http_start = rp2040_http_start;
+    port->http_read = rp2040_http_read;
 #endif
     /* arduino-pico's CYW43 shim (CYW43shim.cpp, 6.5.0 and its master branch) calls strlen()
      * on the NULL password of an open network, which is undefined: join secured ones only. */

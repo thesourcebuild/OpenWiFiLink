@@ -219,6 +219,67 @@ if(OWLINK_BUILD_TESTS)
     set_tests_properties(test_owlink_threads PROPERTIES TIMEOUT 120)
   endif()
 
+  # The cyw43 ports' lwIP probe modules against lwIP's own headers and a fake of its calls
+  # (L01): lwIP from OWLINK_LWIP_DIR, else the Pico SDK's (PICO_SDK_PATH, else the VS Code
+  # extension's, as cmake/pico_vscode.cmake finds it). OWLINK_REQUIRE_L01 (the gate scripts)
+  # makes a missing lwIP an error instead of a skipped test.
+  option(OWLINK_REQUIRE_L01 "Fail when lwIP's headers aren't found for the L01 test" OFF)
+  if(NOT OWLINK_LWIP_DIR)
+    if(DEFINED ENV{PICO_SDK_PATH})
+      set(OWLINK_LWIP_DIR "$ENV{PICO_SDK_PATH}/lib/lwip")
+    elseif(DEFINED ENV{USERPROFILE})
+      file(TO_CMAKE_PATH "$ENV{USERPROFILE}/.pico-sdk/sdk/2.3.0/lib/lwip" OWLINK_LWIP_DIR)
+    else()
+      set(OWLINK_LWIP_DIR "$ENV{HOME}/.pico-sdk/sdk/2.3.0/lib/lwip")
+    endif()
+  endif()
+  if(EXISTS "${OWLINK_LWIP_DIR}/src/include/lwip/tcp.h")
+    add_executable(test_owlink_lwip tests/test_owlink_lwip.c src/probes/lwip/owlink_lwip_dns.c
+                                    src/probes/lwip/owlink_lwip_http.c src/owlink_map.c)
+    target_include_directories(test_owlink_lwip PRIVATE src tests/lwip_host
+                                                        "${OWLINK_LWIP_DIR}/src/include")
+    target_compile_definitions(test_owlink_lwip PRIVATE OWLINK_LWIP_DNS=1 OWLINK_LWIP_HTTP=1)
+    set_target_properties(test_owlink_lwip PROPERTIES
+      C_STANDARD 99
+      C_STANDARD_REQUIRED ON
+      C_EXTENSIONS OFF)
+    if(MSVC)
+      target_compile_options(test_owlink_lwip PRIVATE /W4 /WX)
+    else()
+      target_compile_options(test_owlink_lwip PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME test_owlink_lwip COMMAND test_owlink_lwip)
+    message(STATUS "OpenWiFiLink: L01 runs against lwIP in ${OWLINK_LWIP_DIR}")
+  elseif(OWLINK_REQUIRE_L01)
+    message(FATAL_ERROR "OpenWiFiLink: no lwIP in ${OWLINK_LWIP_DIR} for L01: give it in "
+                        "OWLINK_LWIP_DIR")
+  else()
+    message(STATUS "OpenWiFiLink: no lwIP in ${OWLINK_LWIP_DIR}, so no L01 test")
+  endif()
+
+  # The ESP32 ports' socket probe modules on this host's sockets (N01, N02): POSIX only (MinGW
+  # and MSVC have no fcntl()). The HTTP module is built with send renamed, for the test's
+  # wrapper.
+  if(UNIX)
+    add_library(owlink_sockets_http OBJECT src/probes/esp_idf/owlink_esp_idf_http.c)
+    target_include_directories(owlink_sockets_http PRIVATE src)
+    target_compile_definitions(owlink_sockets_http PRIVATE OWLINK_SOCKET_HOST_TEST
+                                                           send=owlink_test_send)
+    add_executable(test_owlink_sockets tests/test_owlink_sockets.c
+                                       src/probes/esp_idf/owlink_esp_idf_dns.c src/owlink_map.c
+                                       $<TARGET_OBJECTS:owlink_sockets_http>)
+    target_include_directories(test_owlink_sockets PRIVATE src)
+    target_compile_definitions(test_owlink_sockets PRIVATE OWLINK_SOCKET_HOST_TEST)
+    foreach(t owlink_sockets_http test_owlink_sockets)
+      set_target_properties(${t} PROPERTIES
+        C_STANDARD 99
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF)
+      target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endforeach()
+    add_test(NAME test_owlink_sockets COMMAND test_owlink_sockets)
+  endif()
+
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
     add_test(NAME test_owlink_py

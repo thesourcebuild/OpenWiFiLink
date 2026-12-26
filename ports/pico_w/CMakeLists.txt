@@ -23,6 +23,8 @@ target_sources(owlink_pico_w INTERFACE
         ${CMAKE_CURRENT_LIST_DIR}/../../src/owlink_scan.c
         ${CMAKE_CURRENT_LIST_DIR}/../../src/owlink_select.c
         ${CMAKE_CURRENT_LIST_DIR}/../../src/owlink_status.c
+        ${CMAKE_CURRENT_LIST_DIR}/../../src/probes/lwip/owlink_lwip_dns.c
+        ${CMAKE_CURRENT_LIST_DIR}/../../src/probes/lwip/owlink_lwip_http.c
         ${CMAKE_CURRENT_LIST_DIR}/../../src/probes/lwip/owlink_lwip_icmp.c
         ${CMAKE_CURRENT_LIST_DIR}/owlink_pico_w.c
         ${CMAKE_CURRENT_LIST_DIR}/owlink_pico_w_radio.c
@@ -34,9 +36,11 @@ target_include_directories(owlink_pico_w INTERFACE
         ${CMAKE_CURRENT_LIST_DIR}
         )
 
-# The health probe over lwIP's raw API: built when the application's lwipopts.h has LWIP_RAW
-# and LWIP_ICMP (src/probes/lwip/owlink_lwip_icmp.h).
-target_compile_definitions(owlink_pico_w INTERFACE OWLINK_LWIP_ICMP=1)
+# The health probe over lwIP's raw API (built with LWIP_RAW and LWIP_ICMP), and the internet
+# probes over its UDP and TCP (LWIP_UDP; HTTP also LWIP_TCP), each when the application's
+# lwipopts.h has those (src/probes/lwip/).
+target_compile_definitions(owlink_pico_w INTERFACE OWLINK_LWIP_ICMP=1 OWLINK_LWIP_DNS=1
+                                                   OWLINK_LWIP_HTTP=1)
 
 # rand32 = get_rand_32()
 target_link_libraries(owlink_pico_w INTERFACE pico_rand)

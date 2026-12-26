@@ -13,6 +13,8 @@
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "probes/esp_idf/owlink_esp_idf_dns.h"
+#include "probes/esp_idf/owlink_esp_idf_http.h"
 #include "probes/esp_idf/owlink_esp_idf_ping.h"
 #include "owlink_map.h"
 #include "owlink_esp_idf_internal.h"
@@ -82,6 +84,8 @@ void owlink_esp_idf_leave(void *ctx)
   owlink_esp_on_leave(&owlink_esp_idf_record);
   portEXIT_CRITICAL(&owlink_esp_idf_mux);
   owlink_esp_idf_ping_abandon();
+  owlink_esp_idf_dns_abandon();
+  owlink_esp_idf_http_abandon();
   owlink_esp_idf_scan_abandon();
   (void)esp_wifi_disconnect();
 }
@@ -105,6 +109,9 @@ void owlink_esp_idf_link_status(void *ctx, owlink_link_status_t *out)
     has_address = (ip.ip.addr != 0U);
   }
   owlink_esp_link(&rec, has_address, out);
+  /* The internet probe's deadline: nothing stays open once the core stops reading. */
+  owlink_esp_idf_dns_check(owlink_esp_idf_now_ms(NULL));
+  owlink_esp_idf_http_check(owlink_esp_idf_now_ms(NULL));
 }
 
 /* Stop and start the Wi-Fi driver (radio off and on). OFF is recorded first: the STA_STOP
