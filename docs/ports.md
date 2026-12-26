@@ -17,18 +17,19 @@ Choose your platform below. For the manager's functions and return codes, see th
 If you're adding a driver, start with [Writing a port](#writing-a-port).
 [Port rules](#port-rules) explains how the supplied ports interpret driver events.
 
-Two port features are optional: a [scan](#scanning) before joining, for the `STRONGEST` and
-`SEEN` policies, and a [health probe](#probes), a ping of the gateway. A port offers them only
-where its SDK can do them without blocking, with one exception: the UNO R4's probe.
+Three port features are optional: a [scan](#scanning) before joining, for the `STRONGEST` and
+`SEEN` policies; a [health probe](#probes), a ping of the gateway; and a
+[BSSID join](#bssid-joins), for pinned networks and `scan_bssid`. A port offers them only where
+its SDK can do them without blocking, with one exception: the UNO R4's probe.
 
-| Port | Scan before joining | Health probe |
-| --- | --- | --- |
-| Pico W (Pico SDK) | Yes | Yes, when `lwipopts.h` sets `LWIP_RAW` |
-| ESP-IDF | Yes | Yes, with `esp_ping` |
-| Arduino ESP32 | Yes | Yes, with `esp_ping` |
-| arduino-pico | Yes | Yes |
-| UNO R4 WiFi | No: its scan holds `loop()` for seconds | Yes, but it holds `loop()` about 1 s per probe |
-| MicroPython | No: `wlan.scan()` blocks | Yes, where the build has `socket.SOCK_RAW` ([README](../README.md#micropython)) |
+| Port | Scan before joining | Health probe | BSSID join |
+| --- | --- | --- | --- |
+| Pico W (Pico SDK) | Yes | Yes, when `lwipopts.h` sets `LWIP_RAW` | Yes, with a channel hint |
+| ESP-IDF | Yes | Yes, with `esp_ping` | Yes, with a channel hint |
+| Arduino ESP32 | Yes | Yes, with `esp_ping` | Yes, with a channel hint |
+| arduino-pico | Yes | Yes | Yes, without a channel hint |
+| UNO R4 WiFi | No: its scan holds `loop()` for seconds | Yes, but it holds `loop()` about 1 s per probe | No: its bridge joins by SSID only |
+| MicroPython | No: `wlan.scan()` blocks | Yes, where the build has `socket.SOCK_RAW` ([README](../README.md#micropython)) | Yes, without a channel hint: the board links can't scan |
 
 **Check setup errors.** Compare each `owlink_result_t` with `OWLINK_OK` (zero).
 Use `owlink_result_name(result)` to log failures. Two ESP-IDF functions differ.
@@ -96,7 +97,10 @@ For the [health probe](#pico-w-scan-and-probe), `lwipopts.h` needs `LWIP_RAW 1` 
 ### Pico W link and radio
 
 **Joining.** The port calls `cyw43_arch_wifi_connect_async()` with WPA2 AES or
-a `NULL` password for an open network. It reads `cyw43_tcpip_link_status()`.
+a `NULL` password for an open network. A join by BSSID calls `cyw43_wifi_join()` itself,
+with the same security and the channel hint, which `cyw43_arch_wifi_connect_bssid_async()`
+doesn't pass. The pin holds for the join only: the driver's own rejoins go by SSID
+([BSSID joins](#bssid-joins)). The port reads `cyw43_tcpip_link_status()`.
 The enabled interface reports `DOWN` when disconnected. During an explicit join,
 `DOWN` before `UP` means the attempt ended without a usable error code. The
 [cyw43 join tracker](#cyw43-join-tracker) reports `FAILED` with `CONNECT_FAILED`.
@@ -138,7 +142,9 @@ assert. Reset the board to recover. See [cyw43-driver issue 181](https://github.
 
 **Other callbacks.** The port uses `to_ms_since_boot()` and `get_rand_32()`.
 `info()` checks the address under the lwIP lock and reports a valid address
-with RSSI from `cyw43_wifi_get_rssi()`. It doesn't report the channel.
+with the RSSI (`cyw43_wifi_get_rssi()`) and the access point (`cyw43_wifi_get_bssid()`).
+It reads both under that lock while the station interface is up, so a radio restart
+in another task can't come between the check and the reads. It doesn't report the channel.
 
 ### Pico W scan and probe
 
@@ -192,8 +198,8 @@ if (self != NULL)
 
 `owlink_result_t owlink_pico_w_port(owlink_port_t *port)`
 
-The function clears `*port`, installs the seven required callbacks and the scan
-functions, sets `ctx` to `NULL` and resets the [join tracker](#cyw43-join-tracker).
+The function clears `*port`, installs the seven required callbacks, `join_bssid`
+and the scan functions, sets `ctx` to `NULL` and resets the [join tracker](#cyw43-join-tracker).
 When lwIP has `LWIP_RAW` and `LWIP_ICMP`, it installs the probe too. Call it
 after `cyw43_arch_init()` and before `owlink_init()`. The tracker reset runs
 without the cyw43 lock, so finish setup before polling.
@@ -357,12 +363,12 @@ for the rules on missing SSIDs and reason 8.
 
 | Operation | ESP-IDF calls |
 | --- | --- |
-| Join | `esp_wifi_set_config()` followed by `esp_wifi_connect()`. The SSID and password fields accept up to 32 and 64 bytes respectively, without a trailing NUL at full length. |
+| Join | `esp_wifi_set_config()` followed by `esp_wifi_connect()`. The SSID and password fields accept up to 32 and 64 bytes respectively, without a trailing NUL at full length. By BSSID, the same configuration sets `bssid_set`, `bssid` and `channel` (0: none), and the driver joins that access point only. Without one, the driver's default fast scan joins the first access point of the SSID it finds, not the strongest. |
 | Leave | `esp_wifi_disconnect()` |
 | Restart | Record `OFF` before `esp_wifi_stop()` and `esp_wifi_start()`. If no new `STA_START` arrives, `STARTING` times out with `DRIVER_ERROR`. |
 | Clock | `esp_timer_get_time() / 1000` avoids a discontinuity when the RTOS tick counter wraps with a tick other than 1 ms. |
 | Random value | `esp_random()` |
-| RSSI and channel | `esp_wifi_sta_get_ap_info()` while associated |
+| RSSI, channel and BSSID | `esp_wifi_sta_get_ap_info()` while associated |
 | Scan | `esp_wifi_scan_start(NULL, false)`; the results through `esp_wifi_scan_get_ap_record()` at `SCAN_DONE`. `join()` and `leave()` call `esp_wifi_scan_stop()` on a scan still running. |
 | Probe | An `esp_ping` session per probe. See below. |
 
@@ -409,8 +415,8 @@ under the `owlink` tag. The example checks for this failure later when
 Call this after creating the station interface and initialising Wi-Fi, but
 before setting the mode or starting the driver. This keeps the mode in RAM too.
 Only a successful call writes to `*port`. It clears the structure, installs
-the seven required callbacks, the scan functions and the probe, and sets `ctx`
-to `NULL`.
+the seven required callbacks, `join_bssid`, the scan functions and the probe, and
+sets `ctx` to `NULL`.
 
 | Result | Cause |
 | --- | --- |
@@ -496,10 +502,10 @@ late events and pending disconnects.
 
 | Operation | Behavior |
 | --- | --- |
-| Join | `WiFi.STA.connect()` copies the credentials and reports whether this attempt started. `WiFi.begin()` can return an earlier attempt's status. |
+| Join | `WiFi.STA.connect()` copies the credentials and reports whether this attempt started. `WiFi.begin()` can return an earlier attempt's status. By BSSID, `WiFi.STA.connect(ssid, password, channel, bssid)`. |
 | Leave | `WiFi.disconnect()` waits up to 100 ms while associated. |
 | Restart | Switch from `WIFI_OFF` to `WIFI_STA` with `WiFi.mode()`. A failed disconnect can prevent `WiFi.disconnect(true)` from powering off the radio. |
-| Status | Read `WiFi.localIP()`, RSSI and channel while associated. |
+| Status | Read `WiFi.localIP()`, RSSI, channel and `WiFi.BSSID()` while associated. |
 | Timing and jitter | `millis()` and `esp_random()` |
 | Scan | `WiFi.scanNetworks(true)`, then `WiFi.scanComplete()` from the polling task, which copies the results into the port's buffer at the end. |
 | Probe | An `esp_ping` session per probe, as the [ESP-IDF probe](#esp-idf-probe), to `WiFi.gatewayIP()`. Nothing wakes `loop()`: the next poll sees the end. |
@@ -522,7 +528,9 @@ the driver sees that password.
 `WiFi.beginNoBlock()` can wait for one attempt. If it returns `WL_IDLE_STATUS`,
 the manager reports `DRIVER_ERROR`. The chip's link code may still describe
 the last attempt. The core copies the SSID but retains a password pointer,
-so the port keeps its own password copy.
+so the port keeps its own password copy. A join by BSSID passes it to
+`WiFi.beginNoBlock(ssid, password, bssid)`, which copies it; the core takes no
+channel hint, and its rejoins go by SSID ([BSSID joins](#bssid-joins)).
 
 **Reading the link.** Each join recreates the interface. `LwipIntfDev::begin()`
 clears the old address before DHCP, so the port passes `false, false` to the
@@ -540,8 +548,9 @@ and `WiFi.localIP()` because `WiFi.status()` combines several failure codes.
 the firmware while lwIP stays up. Restore the onboard LED after a restart if
 your sketch uses it.
 
-`info()` provides the address, RSSI and channel. The clock uses `millis()`
-and jitter uses `rp2040.hwrand32()`.
+`info()` provides the address, RSSI, channel and BSSID. The core ignores the
+result of its BSSID read, so the port reads into a zeroed buffer and takes all zero
+as none. The clock uses `millis()` and jitter uses `rp2040.hwrand32()`.
 
 **Scanning.** The port calls `cyw43_wifi_scan()` itself, as the Pico SDK port does,
 rather than `WiFi.scanNetworks()`: the core keeps its results in a `std::map` that the
@@ -578,9 +587,14 @@ afterward. The port avoids `+RESET` because it also resets the USB serial
 bridge. WiFiS3 has no TCP keepalive, so a missing client may go unnoticed
 until a write fails.
 
-`info()` provides the address and RSSI. The clock uses `millis()`. For jitter,
-`random(n)` uses the RA4M1 hardware random generator unless `randomSeed()`
+`info()` provides the address, RSSI and BSSID. While the board has an address, the
+BSSID costs one more serial exchange (`+GETBSSID`) per `info()`, so per
+`owlink_get_info()` and per call of the status lines. The clock uses `millis()`. For
+jitter, `random(n)` uses the RA4M1 hardware random generator unless `randomSeed()`
 switches it to `rand()`.
+
+**No BSSID join.** `+BEGINSTA` takes an SSID and a password only, so the port has no
+`join_bssid`: a pin or `scan_bssid` gives `OWLINK_ERR_UNSUPPORTED`.
 
 **No scan.** `WiFi.scanNetworks()` holds `loop()` for the whole scan, seconds every
 round, so the port offers none. `STRONGEST` and `SEEN` go in list order.
@@ -613,8 +627,8 @@ transport. The bridge firmware's ping waits out its 1 s interval before it answe
 
 Call this in `setup()` before enabling Wi-Fi so the ESP32 handler sees the
 first `STA_START` event. On success, the function clears `*port`, sets `ctx`
-to `NULL` and installs the seven required callbacks, the board's scan
-functions where it has them, and its probe.
+to `NULL` and installs the seven required callbacks, `join_bssid` and the scan
+functions where the board has them, and its probe.
 
 | Board | Setup |
 | --- | --- |
@@ -739,6 +753,7 @@ Seven callbacks are required. A missing callback causes `owlink_init()`
 to return `OWLINK_ERR_PORT`. The [scan](#scanning) and the [probe](#probes)
 are optional sets: leave a set's fields `NULL` when the driver can't do it
 without blocking. Part of a set also returns `OWLINK_ERR_PORT`.
+[`join_bssid`](#bssid-joins) is an optional callback of its own.
 
 | Callback | Implementation |
 | --- | --- |
@@ -748,7 +763,7 @@ without blocking. Part of a set also returns `OWLINK_ERR_PORT`.
 | `radio_restart(ctx)` | Power-cycle the radio or use the closest available reset. Enable the station interface again. |
 | `now_ms(ctx)` | Return a millisecond counter that wraps at 2³². |
 | `rand32(ctx)` | Return 32 random bits for retry jitter. |
-| `info(ctx, &out)` | Provide IP address, RSSI and channel where available. This callback must be safe from any task. |
+| `info(ctx, &out)` | Provide IP address, RSSI, channel and BSSID where available. This callback must be safe from any task. |
 
 **Credentials.** If the driver needs credentials after `join()` returns, copy
 them before returning. The application can reuse the original buffers after
@@ -758,7 +773,8 @@ with `OWLINK_ERR_UNSUPPORTED`. The default value is `false`.
 
 **Connection details.** The manager clears `owlink_info_t` before calling `info()`.
 Set the appropriate `has_*` flag for each value you supply. Store the first
-address octet in `ip[0]`. Report an address only when `link_status()` would accept it.
+address octet in `ip[0]`, and the access point's MAC address in `bssid`, `bssid[0]`
+first. Report an address only when `link_status()` would accept it.
 
 ### The link reading
 
@@ -886,9 +902,46 @@ offers it with two callbacks, both or none.
   is the whole probe: the port supplies the lock and unlock hooks and resolves the
   gateway. The lwIP calls run in whatever context the port makes legal.
 
+### BSSID joins
+
+A port that can join a given access point offers one more callback, optional.
+
+| Callback | Implementation |
+| --- | --- |
+| `join_bssid(ctx, ssid, password, bssid, channel)` | As `join()`: clear the previous attempt, start joining without waiting, return whether it started. Join the access point `bssid` (6 bytes, `bssid[0]` first) only. `channel` is a hint, 0 when unknown: pass it on where the driver takes one. |
+
+- **When the manager calls it:** instead of `join()`, whenever the join targets an access
+  point: a pinned network ([`owlink_init_networks_bssid()`](api.md#owlink_init_networks_bssid)),
+  or with `scan_bssid` the strongest access point the scan saw
+  ([Pinned access points](api.md#pinned-access-points)). The link reading and `leave()` are as
+  for `join()`.
+- **Without it** (NULL), the manager refuses pins and `scan_bssid` with
+  `OWLINK_ERR_UNSUPPORTED` and calls only `join()`.
+- **Share `join()`'s steps.** The supplied ports run both through one helper with an optional
+  BSSID, so a join by BSSID takes every step `join()` takes: abandoning a scan, arming a join
+  tracker, keeping a copy of the password.
+- **The driver's own rejoins.** A driver that rejoins by itself may do so by SSID: document it.
+  On cyw43 a pin holds for the join only. The driver's rejoins after a PSK key timeout, an ICV
+  error or an RSN mismatch go by SSID, and the firmware's roaming stays on. So on the Pico SDK,
+  arduino-pico and MicroPython rp2 the station can end up on another access point of the SSID,
+  and `info()`'s BSSID can differ from the pin.
+- **The connected BSSID.** Report it in `info()` (`has_bssid`, `bssid`) where the driver can
+  read it. Read it into a zeroed buffer and take all zero as none: some SDKs leave the buffer
+  untouched when they can't read it.
+
+| Port | `join_bssid` | The connected BSSID in `info()` |
+| --- | --- | --- |
+| Pico SDK | `cyw43_wifi_join()`, with the channel (0: `CYW43_CHANNEL_NONE`) | `cyw43_wifi_get_bssid()`, under the cyw43 lock while the station is up |
+| ESP-IDF | `bssid_set`, `bssid` and `channel` in `esp_wifi_set_config()` | `esp_wifi_sta_get_ap_info()` |
+| Arduino ESP32 | `WiFi.STA.connect(ssid, password, channel, bssid)` | `WiFi.BSSID()` |
+| arduino-pico | `WiFi.beginNoBlock(ssid, password, bssid)`, no channel | `WiFi.BSSID()` |
+| UNO R4 WiFi | none: `+BEGINSTA` takes an SSID and a password only | `WiFi.BSSID()`, one more serial exchange |
+| MicroPython | `connect(..., bssid=...)`. `Cyw43Link` passes `channel=` when given one, which only a link that scans would get; `Esp32Link` takes none | none: neither driver reports it |
+
 ### Adding a port
 
-1. Implement the callbacks, the optional scan and probe, and configure `no_open_networks`.
+1. Implement the callbacks, the optional scan, probe and `join_bssid`, and configure
+   `no_open_networks`.
 2. Add the SDK mappings to `owlink_map.c` as pure functions. Add a host test
    and a row in [SCENARIOS.md](../SCENARIOS.md).
 3. Verify numeric codes against the SDK constants at compile time. See the

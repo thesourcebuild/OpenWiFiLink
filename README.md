@@ -6,7 +6,8 @@ failures that a restart can help with. It never reboots the board. Nothing else 
 firmware reconnects, so there is one owner.
 
 With a list of networks it moves to the next one when a join fails, or scans first and joins
-the strongest one in range. When its own ping of the gateway, or the application's own check,
+the strongest one in range, to a given access point if asked, and it can rest a network that
+keeps failing. When its own ping of the gateway, or the application's own check,
 sees no traffic on a link that still reports connected, it rejoins, and a hung driver that
 keeps "connecting" still reaches the radio restart. The network can be changed while it runs.
 
@@ -277,7 +278,10 @@ scans before it chooses and joins the strongest network the scan saw; `OWLINK_SE
 joins the networks the scan saw in list order. Networks the scan didn't see, hidden ones
 included, come after. With `prefer_last`, the network that last connected goes first. Each
 network is tried at most once per round, and the scan runs once per round, only when two or
-more networks are left to try. See [Choosing the network](docs/api.md#choosing-the-network).
+more networks are left to try and not cooling (with `scan_bssid`, before every choice). With
+`cooldown_ms`, a network that failed `cooldown_failures`
+joins in a row (3 by default) is skipped for that long while another network is available. See
+[Choosing the network](docs/api.md#choosing-the-network).
 
 ### How long does the manager wait before retrying?
 
@@ -427,9 +431,9 @@ Use `owlink_is_connected(&wifi)` for a quick check. For details, call
 reading `st`. The snapshot includes the state, SSID, last failure, counters and retry
 delay. Another task can watch `st.counters.radio_restarts` to detect a restart.
 
-`owlink_get_info()` reads the IP address, signal strength and channel directly from
-the driver. If Wi-Fi switches networks between calls, these readings may describe a
-different network from the snapshot.
+`owlink_get_info()` reads the IP address, signal strength, channel and access point
+(BSSID) directly from the driver. If Wi-Fi switches networks between calls, these readings may
+describe a different network from the snapshot.
 
 For a serial monitor, call `owlink_status_lines(&wifi, emit, ctx)`. Your
 `emit(ctx, line)` function adds the newline. The output never includes the password.
@@ -447,9 +451,10 @@ Next retry  : in 1.4 s
 ```
 
 With several networks, the output shows the current position in the list and names
-the network that failed when known. With the health probes on, a `Health` line counts the
-probes sent, failed and skipped. See [status lines](docs/api.md#owlink_status_lines)
-for optional fields and error messages.
+the network that failed when known. A `BSSID` line names the access point where the port
+reports it. With the health probes on, a `Health` line counts the probes sent, failed and
+skipped; with cooldowns on, a `Cooldown` line counts the networks cooling and the cooldowns so
+far. See [status lines](docs/api.md#owlink_status_lines) for optional fields and error messages.
 
 ### Configure timeouts and retries
 
@@ -475,12 +480,16 @@ field, then pass `&cfg` instead.
 | `health_timeout_ms` | 5 s | How long a probe waits for its reply |
 | `health_failures` | 2 | Failed probes in a row before a rejoin |
 | `health_target` | 0.0.0.0 | The address to ping. 0.0.0.0 means the gateway. |
+| `scan_bssid` | off | After a scan, join the chosen network's strongest access point by its BSSID |
+| `cooldown_ms` | 0 (off) | How long a network that keeps failing is [skipped](#several-networks) |
+| `cooldown_failures` | 3 | Failed joins in a row before a cooldown |
 
 Use positive timeouts except where the table allows zero. Keep the base delay at or
 below the maximum and jitter at or below 100%. With the health probes on, keep their
-timeout below their period and `health_failures` at 1 or more. Invalid settings return
-`OWLINK_ERR_CONFIG`; health probes on a port that can't ping return
-`OWLINK_ERR_UNSUPPORTED`. SSIDs must be 1 to 32 bytes and passwords at most 64 bytes.
+timeout below their period and `health_failures` at 1 or more, and with cooldowns on,
+`cooldown_failures` at 1 or more. Invalid settings return `OWLINK_ERR_CONFIG`; health probes
+on a port that can't ping, and `scan_bssid` on a port that can't join a BSSID (the UNO R4),
+return `OWLINK_ERR_UNSUPPORTED`. SSIDs must be 1 to 32 bytes and passwords at most 64 bytes.
 
 ### Checking traffic
 
@@ -580,14 +589,35 @@ owlink_result_t result = owlink_init_networks(&wifi, &port, &cfg, networks, 2U);
 show. See [Which network gets tried next?](#which-network-gets-tried-next) and
 [Choosing the network](docs/api.md#choosing-the-network).
 
-Keep the array and its strings alive and unchanged while the manager uses them.
-A static array works well. See [list validation](docs/api.md#owlink_init_networks)
+To pin a network to one access point, pass its BSSID beside the list with
+`owlink_init_networks_bssid()`; an all-zero entry leaves that network unpinned. To join the
+strongest access point a scan saw instead, set `scan_bssid` with `STRONGEST` or `SEEN`. Both
+need a port that can join a BSSID, which every port but the UNO R4 can. See
+[Pinned access points](docs/api.md#pinned-access-points).
+
+```c
+static const owlink_bssid_t pins[] = {
+  {{0x02U, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U}},   /* Home: this access point only */
+  {{0U, 0U, 0U, 0U, 0U, 0U}}                      /* Phone: any */
+};
+owlink_result_t result = owlink_init_networks_bssid(&wifi, &port, NULL, networks, pins, 2U);
+```
+
+To stop trying a network that keeps failing (a wrong password, an access point switched off)
+at every round, set `cooldown_ms`. After `cooldown_failures` failed joins in a row, the network
+is skipped for that long while another network is available; when every network is cooling,
+the one whose cooldown ends soonest goes next, so the manager never waits longer than its
+backoff. `owlink_get_network_state()` shows a network's failures and its cooldown. See
+[Cooldown](docs/api.md#cooldown).
+
+Keep the arrays and their strings alive and unchanged while the manager uses them.
+Static arrays work well. See [list validation](docs/api.md#owlink_init_networks)
 for the errors returned by an empty list or invalid credentials.
 
 ### Changing the network
 
 Call `owlink_set_network(&wifi, ssid, password)` to switch to one network, or
-`owlink_set_networks()` to replace the whole list.
+`owlink_set_networks()` to replace the whole list (`owlink_set_networks_bssid()` with pins).
 
 **When does the switch happen?** The manager saves your request and applies it the next
 time `owlink_poll()` is due. If you send several requests before then, the last one
@@ -600,8 +630,8 @@ the manager accepts wins.
 - If a stop or start is also pending, the manager applies the change as part of that
   operation. A start uses the new network.
 
-**When can I reuse the old buffers?** The manager stores pointers to your SSID, password
-and network list. Keep both the current and pending configurations intact until
+**When can I reuse the old buffers?** The manager stores pointers to your SSID, password,
+network list and pins. Keep both the current and pending configurations intact until
 `owlink_get_status()` succeeds and reports `network_change_pending == false`. You can
 then reuse any old buffers that the new configuration doesn't use. If several tasks
 change networks, coordinate them so each task knows which buffers are still in use.
@@ -643,7 +673,11 @@ because the MicroPython manager has no lock.
   driver call, such as a radio restart, can delay other asyncio tasks.
 - **For one network**, pass `owlink.OWLink(owlink.link_for(wlan), ssid, password)`.
   Use `None` for an open network. The manager checks lengths in UTF-8 bytes and
-  rejects embedded NUL characters. It copies lists of 1 to 255 pairs.
+  rejects embedded NUL characters. It copies lists of 1 to 255 entries.
+- **To pin a network**, give its entry a third item, the access point's BSSID as 6 bytes
+  (`None`: no pin): `("Home", "home-pass", bytes([2, 0x11, 0x22, 0x33, 0x44, 0x55]))`. The
+  board links join it; a link that can't raises `ValueError`. `scan_bssid=True` is accepted
+  and does nothing on the board links, which can't scan.
 - **To change networks**, call `wifi.set_network(ssid, password)` or
   `wifi.set_networks(networks)`. The `wifi.ssid` property is read-only.
 - **To check status**, use `wifi.status()` or print each line from
@@ -656,6 +690,9 @@ because the MicroPython manager has no lock.
 - **Choosing the network**: `select=owlink.SELECT_STRONGEST` and `SELECT_SEEN` need a link
   that can scan. The board links can't, because `wlan.scan()` blocks, so those policies go in
   list order there. `prefer_last=True` works on every link.
+- **For cooldowns**, pass `cooldown_ms` (at most 2^28 ms) and `cooldown_failures` as in C.
+  `wifi.get_network_state(i)` returns a dict with `failures`, `cooling` and
+  `cooldown_left_ms`, or `None` past the list.
 
 #### Board-specific behavior
 
@@ -832,7 +869,7 @@ Implement the seven required callbacks. If any is missing, `owlink_init()` retur
 | `radio_restart(ctx)` | Power-cycle the radio or use the closest reset the platform supports. Bring the station interface back up. |
 | `now_ms(ctx)` | Return a 32-bit millisecond counter that wraps at 2³². |
 | `rand32(ctx)` | Return 32 random bits for retry jitter. |
-| `info(ctx, &out)` | Fill in the IP address, RSSI and channel where available. Set the corresponding `has_*` flags. Any task can call this function. |
+| `info(ctx, &out)` | Fill in the IP address, RSSI, channel and BSSID where available. Set the corresponding `has_*` flags. Any task can call this function. |
 
 **Credentials.** If the driver needs the SSID or password after `join()` returns,
 copy the strings before returning. The manager can switch networks and the application
@@ -844,13 +881,15 @@ with `OWLINK_ERR_UNSUPPORTED` before calling `join()`.
 
 ### Optional callbacks
 
-Two sets are optional. Leave a set's fields `NULL` if the driver can't do it without
-blocking. Supplying part of a set returns `OWLINK_ERR_PORT`.
+The scan and the probe are optional sets, and `join_bssid` is an optional callback. Leave
+their fields `NULL` if the driver can't do them without blocking. Supplying part of a set
+returns `OWLINK_ERR_PORT`.
 
-| Set | Callbacks | Used for |
+| Feature | Callbacks | Used for |
 | --- | --- | --- |
 | [Scan](docs/ports.md#scanning) | `scan_start(ctx)`, `scan_poll(ctx)`, `scan_entry(ctx, index, &out)` | The `STRONGEST` and `SEEN` policies, and `owlink_get_scan_entry()` |
 | [Probe](docs/ports.md#probes) | `probe_start(ctx, target, timeout_ms)`, `probe_read(ctx)` | The health probes |
+| [BSSID join](docs/ports.md#bssid-joins) | `join_bssid(ctx, ssid, password, bssid, channel)` | Pinned networks and `scan_bssid` |
 
 ### What should `link_status()` report?
 
@@ -905,7 +944,8 @@ ESP-IDF includes the SSID in its connection events.
 | `src/owlink_arduino*` | the Arduino ESP32 core 3.0 or later, arduino-pico (Pico W / Pico 2 W), the UNO R4 WiFi | `owlink_arduino_port()` | [Arduino](docs/ports.md#arduino) |
 
 Each port's page gives its setup and the order of its calls, which of its SDK's calls block,
-where its wake hook runs, what it can't tell apart, and whether it can scan and ping. The
+where its wake hook runs, what it can't tell apart, and whether it can scan, ping and join a
+BSSID. The
 setup calls return `owlink_result_t`, except `owlink_esp_idf_create_sta_netif()` (the netif,
 or NULL) and `owlink_esp_idf_set_wake()` (which can't fail). The rules the ports share
 (`src/owlink_map.{h,c}`) are under [Port rules](docs/ports.md#port-rules).

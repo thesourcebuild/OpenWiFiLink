@@ -3,6 +3,94 @@
 OpenWiFiLink's versions, newest first. From 0.6.0 on, each version has an **Upgrading** list:
 what can break, and how to fix it. Back to the [README](README.md).
 
+## 0.10.0
+
+A network can be pinned to one access point, a scan's choice can join the strongest access
+point it saw, and a network that keeps failing can be rested while the others are tried.
+
+### New
+
+- **BSSID pins:** `owlink_init_networks_bssid()` and `owlink_set_networks_bssid()` take an
+  `owlink_bssid_t` array beside the list (NULL: no pins; an all-zero entry: no pin for that
+  network). A pinned network joins that access point only. `owlink_network_t` is unchanged. See
+  [Pinned access points](docs/api.md#pinned-access-points).
+- **`scan_bssid`** (off by default): after a `STRONGEST` or `SEEN` scan, join the chosen
+  network's strongest access point by its BSSID and channel. With it a single network is
+  scanned too, before each join that chooses.
+- **Cooldowns:** `cooldown_ms` (0, off, by default) and `cooldown_failures` (3). A network that
+  fails that many joins in a row (`NO_TRAFFIC` included, `DRIVER_ERROR` not) is skipped for
+  `cooldown_ms` while another network is available. When every network is cooling, the one
+  whose cooldown ends soonest goes next, so the manager never waits longer than its backoff.
+  See [Cooldown](docs/api.md#cooldown).
+- **`owlink_get_network_state()`** reads a network's failures and cooldown.
+  `owlink_status_t.cooldown_on` and `networks_cooling` and `counters.cooldowns` are new too.
+- **The access point in view:** `owlink_info_t.has_bssid` and `bssid` (the access point the
+  station is on), `owlink_event_t.has_bssid` and `bssid` (on `JOINING`, the one the join
+  targets). The status lines add a `BSSID` line, and a `Cooldown` line with cooldowns on.
+- **The result `OWLINK_ERR_BSSID` (15):** a pin that is a group (broadcast or multicast)
+  address.
+- **An optional port function, `join_bssid()`** ([BSSID joins](docs/ports.md#bssid-joins)):
+  - **Pico SDK:** `cyw43_wifi_join()` with the channel hint. `info()` also reports the BSSID,
+    and now reads it and the RSSI under the cyw43 lock while the station is up.
+  - **ESP-IDF:** `bssid_set`, `bssid` and `channel` in the station's configuration.
+  - **Arduino ESP32:** `WiFi.STA.connect(ssid, password, channel, bssid)`.
+  - **arduino-pico:** `WiFi.beginNoBlock(ssid, password, bssid)`, without a channel hint.
+  - **UNO R4 WiFi:** none, since its bridge joins by SSID only. `info()` reads the BSSID, one
+    more serial exchange.
+  - **MicroPython:** a `networks=` entry may be `(ssid, password, bssid)`, and `Cyw43Link` and
+    `Esp32Link` join a pin. The twin has the cooldowns and `get_network_state()` too.
+
+### Fixed
+
+- **In rounds (`prefer_last`, `STRONGEST`, `SEEN`), a failure in `STARTING` or `SCANNING`
+  moved list order back to the network the manager was on.** So after a radio restart and a
+  start timeout, or after a scan the interface going off interrupted, the next join in list
+  order retried the network whose join had just failed, where list order without rounds moves
+  on. Now only a failed join, a `NO_TRAFFIC` and a failure after a connection move it.
+
+### Upgrading
+
+- **A new result:** `OWLINK_ERR_BSSID` (15), from `owlink_init_networks_bssid()` and
+  `owlink_set_networks_bssid()` only. A table indexed by result needs one more entry.
+  `OWLINK_ERR_UNSUPPORTED` also comes from a pin, or `scan_bssid`, on a port without
+  `join_bssid`, and `OWLINK_ERR_NO_ENTRY` from `owlink_get_network_state()` past the list.
+- **Sizes:** `owlink_t` grew from 448 to 608 bytes on a Cortex-M0+ (552 to 728 on x86-64),
+  `owlink_port_t` from 56 to 60 (112 to 120), `owlink_config_t` from 56 to 64,
+  `owlink_event_t` from 20 to 28 (32 to 40) and `owlink_info_t` from 10 to 18.
+  `owlink_status_t`, `owlink_counters_t` and `owlink_network_t` keep their sizes. Rebuild
+  everything that includes `owlink.h`.
+- **A port of your own:** `join_bssid` comes last in `owlink_port_t`, and NULL means no BSSID
+  joins: nothing to change if the port fills it with `memset()` or an initializer. One that
+  sets the fields one by one on a stack copy must zero it first. Its `info()` may report the
+  BSSID in the new `has_bssid` and `bssid`.
+- **A configuration:** the new fields come last in `owlink_config_t`.
+  `owlink_config_defaults()` gives `scan_bssid` false, `cooldown_ms` 0 and
+  `cooldown_failures` 3. Left at 0, they keep 0.9.x's behaviour.
+- **`ORDER` with cooldowns goes in rounds:** outside `JOINING`, `CONNECTED` and `RECOVERING`
+  the status shows the latest network tried, not the next one, as with the other policies.
+- **The fix above** can change where a join in list order goes after a radio restart and a
+  `STARTING` timeout, or after the interface went off during a scan, with `prefer_last`,
+  `STRONGEST` or `SEEN`: to the next network, not to the one that just failed.
+- **MicroPython:** `OWLink` takes `scan_bssid`, `cooldown_ms` and `cooldown_failures`. A
+  `networks=` entry may have a third item, the BSSID as 6 bytes or `None`; a pin, or
+  `scan_bssid`, on a link without `join_bssid()` raises `ValueError`. `Event` has a `bssid`,
+  and the board links' `info()` a `"bssid"` key (always `None`: neither driver reports it). A
+  link written for an earlier version keeps working.
+- **The version is 0.10.0** (`version`, `library.json`, `library.properties`).
+
+### Unchanged
+
+- With the default configuration the manager behaves as 0.9.1: joins by SSID, no cooldowns.
+- Every existing function's signature, every result code's number, and `owlink_network_t`.
+
+### Tests
+
+- C: S44 and S45 (pins, the scan's access point), S46 to S49 (cooldowns, their configuration
+  and view, retried commits, the eight tracked networks) and C07 (the `BSSID` and `Cooldown`
+  lines); S20 and S33 updated. T02 runs with cooldowns and a failing link, and reads the
+  networks' states from the reader thread.
+- Python: S44 to S47, S49 and C07, as in C; P15 (the board links' `join_bssid()`).
+
 ## 0.9.1
 
 The examples and the threaded test use OpenRTOSAL 0.6.2.
