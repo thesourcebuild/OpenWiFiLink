@@ -93,7 +93,13 @@ static bool s_join_open[MAX_JOINS]; /* the password was NULL */
 static bool s_join_pinned[MAX_JOINS];
 static uint8_t s_join_bssid[MAX_JOINS][6];
 static uint8_t s_join_channel[MAX_JOINS];
-static bool s_info_bssid; /* fp_info() reports the BSSID 02:11:22:33:44:55 */
+static bool s_info_bssid; /* fp_info() reports the BSSID s_info_ap (02:11:22:33:44:55) */
+/* S52 on: the access point and RSSI fp_info() reports, or no RSSI. */
+static uint8_t s_info_ap[6];
+static int16_t s_info_rssi;
+static bool s_info_no_rssi;
+/* S55: leave() turns the link to LEAVING (the old association's disassociation pending). */
+static bool s_leaving_after_leave;
 static uint32_t s_join_at[MAX_JOINS]; /* the fake clock at each join */
 /* S46 on: the link reads FAILED with s_fail_why[i] while the latest join went to s_fail_ssid[i]
  * (fail_joins_to()); otherwise it reads s_link. */
@@ -235,6 +241,12 @@ static void fp_leave(void *ctx)
   s_calls_leave++;
   log_add("leave;");
   arm_lock_failure();
+  if (s_leaving_after_leave)
+  {
+    s_link.link = OWLINK_LINK_LEAVING;
+    s_link.reason = OWLINK_REASON_NONE;
+    s_link.raw = 0;
+  }
   if (s_set_network_in_leave != NULL)
   {
     ASSERT_EQ(owlink_set_network(&s_mgr, s_set_network_in_leave, NULL), OWLINK_OK);
@@ -311,12 +323,14 @@ static bool s_scan_start_ok;
 static owlink_scan_poll_t s_scan_poll;
 static int s_calls_scan_start;
 static int s_calls_scan_poll;
+static uint32_t s_scan_at; /* the fake clock at the latest scan_start() */
 
 static bool fp_scan_start(void *ctx)
 {
   (void)ctx;
   port_call();
   s_calls_scan_start++;
+  s_scan_at = s_clock;
   log_add("scan;");
   arm_lock_failure();
   return s_scan_start_ok;
@@ -455,14 +469,12 @@ static void fp_info(void *ctx, owlink_info_t *out)
   out->ip[1] = 168U;
   out->ip[2] = 1U;
   out->ip[3] = 23U;
-  out->has_rssi = true;
-  out->rssi_dbm = -54;
+  out->has_rssi = !s_info_no_rssi;
+  out->rssi_dbm = s_info_rssi; /* written either way: has_rssi decides */
   if (s_info_bssid)
   {
-    static const uint8_t bssid[6] = {0x02U, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U};
-
     out->has_bssid = true;
-    memcpy(out->bssid, bssid, 6U);
+    memcpy(out->bssid, s_info_ap, 6U);
   }
 }
 
@@ -648,6 +660,15 @@ static void reset_at(const owlink_config_t *cfg, uint32_t clock)
   s_probe_start_ms = 0U;
   s_probe_failures_at_failed = 0U;
   s_info_bssid = false;
+  {
+    static const uint8_t default_ap[6] = {0x02U, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U};
+
+    memcpy(s_info_ap, default_ap, 6U);
+  }
+  s_info_rssi = -54;
+  s_info_no_rssi = false;
+  s_leaving_after_leave = false;
+  s_scan_at = 0U;
   memset((void *)s_fail_ssid, 0, sizeof(s_fail_ssid));
   ASSERT_EQ(owlink_init(&s_mgr, &port, cfg, "TestNet", "secret-pass"), OWLINK_OK);
   after_init();
@@ -2281,6 +2302,12 @@ static void test_S20_init_and_config(void)
   ASSERT_FALSE(cfg.scan_bssid);
   ASSERT_EQ(cfg.cooldown_ms, 0);
   ASSERT_EQ(cfg.cooldown_failures, 3);
+  ASSERT_EQ(cfg.roam_rssi_dbm, 0);
+  ASSERT_EQ(cfg.roam_check_ms, 5000);
+  ASSERT_EQ(cfg.roam_scan_ms, 0);
+  ASSERT_EQ(cfg.roam_scan_min_ms, 60000);
+  ASSERT_EQ(cfg.roam_margin_db, 8);
+  ASSERT_EQ(cfg.roam_scope, OWLINK_ROAM_SAME_SSID);
 
   ASSERT_EQ(owlink_init(&m, &port, NULL, "TestNet", NULL), OWLINK_OK);
   ASSERT_EQ(m.cfg.cooldown_ms, 0);
@@ -2292,6 +2319,9 @@ static void test_S20_init_and_config(void)
     ASSERT_EQ(st20.history_capacity, 0); /* no history */
     ASSERT_EQ(st20.history_count, 0);
     ASSERT_EQ(st20.counters.events, 0);
+    ASSERT_FALSE(st20.roam_on); /* roaming off */
+    ASSERT_EQ(st20.counters.roams, 0);
+    ASSERT_EQ(st20.counters.roam_scans, 0);
   }
   ASSERT_EQ(m.cfg.poll_period_ms, cfg.poll_period_ms);
   ASSERT_EQ(m.cfg.start_timeout_ms, cfg.start_timeout_ms);
@@ -3246,6 +3276,18 @@ static void test_S33_result_codes(void)
   }
   ASSERT_TRUE(strcmp(owlink_result_name((owlink_result_t)16), "?") == 0);
   ASSERT_TRUE(strcmp(owlink_result_name((owlink_result_t)-1), "?") == 0);
+
+  /* The reasons: OWLINK_REASON_ROAMING appended (the count grows by one), its name. Read from
+   * an array: MSVC's /W4 flags a constant comparison. */
+  {
+    static const int reasons[2] = {(int)OWLINK_REASON_ROAMING, (int)OWLINK_REASON_COUNT};
+
+    ASSERT_EQ(reasons[0], 12);
+    ASSERT_EQ(reasons[1], 13);
+  }
+  ASSERT_TRUE(strcmp(owlink_reason_name(OWLINK_REASON_ROAMING), "ROAMING") == 0);
+  ASSERT_TRUE(strcmp(owlink_reason_name(OWLINK_REASON_COUNT), "?") == 0);
+  ASSERT_TRUE(owlink_reason_hint(OWLINK_REASON_ROAMING) == NULL);
 
   /* owlink_config_defaults(). */
   ASSERT_EQ(owlink_config_defaults(NULL), OWLINK_ERR_NULL);
@@ -6503,6 +6545,882 @@ static void test_C07_status_bssid(void)
   ASSERT_LOCKING();
 }
 
+/*=======================================================================================
+ * Roaming (S52 on)
+ *=======================================================================================*/
+
+static const owlink_network_t s_one_a[1] = {{"NetA", "pass-a"}};
+
+/* Roaming on the weak-signal trigger: an RSSI below -75 dBm, read every second; roam scans at
+ * least 10 s apart, a 3 s scan timeout; a fixed 1 s backoff, no restarts. */
+static owlink_config_t roam_cfg(void)
+{
+  owlink_config_t cfg;
+
+  ASSERT_EQ(owlink_config_defaults(&cfg), OWLINK_OK);
+  cfg.roam_rssi_dbm = -75;
+  cfg.roam_check_ms = 1000U;
+  cfg.roam_scan_min_ms = 10000U;
+  cfg.scan_timeout_ms = 3000U;
+  cfg.backoff_max_ms = 1000U;
+  cfg.jitter_pct = 0U;
+  cfg.restart_after_failures = 0U;
+  return cfg;
+}
+
+/* The scanning, BSSID-joining port with the probe. */
+static owlink_port_t roam_probe_port(void)
+{
+  owlink_port_t port = pin_scan_port();
+
+  port.probe_start = fp_probe_start;
+  port.probe_read = fp_probe_read;
+  return port;
+}
+
+/* info() reports the access point ap(@p id). */
+static void info_ap(uint8_t id)
+{
+  owlink_bssid_t pin = ap(id);
+
+  s_info_bssid = true;
+  memcpy(s_info_ap, pin.addr, 6U);
+}
+
+/* A fresh manager on @p port with @p networks and @p pins, connected (its first join), info()
+ * reporting the access point ap(1) at -80 dBm; no scan results. Connected at 1150. */
+static void roam_connected_on(const owlink_config_t *cfg, owlink_port_t port,
+                              const owlink_network_t *networks, const owlink_bssid_t *pins,
+                              uint8_t count)
+{
+  reset_pins(cfg, port, networks, pins, count);
+  info_ap(1U);
+  s_info_rssi = -80;
+  connect_now();
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+}
+
+static void roam_connected(const owlink_config_t *cfg, const owlink_network_t *networks,
+                           const owlink_bssid_t *pins, uint8_t count)
+{
+  roam_connected_on(cfg, pin_scan_port(), networks, pins, count);
+}
+
+/* Poll 10 ms apart until the next scan_start() (bounded), and no further. */
+static void poll_until_scan(void)
+{
+  int scans = s_calls_scan_start;
+  int guard = 0;
+
+  while ((s_calls_scan_start == scans) && (guard < 100000))
+  {
+    poll_after(10U);
+    guard++;
+  }
+  ASSERT_TRUE(s_calls_scan_start > scans);
+}
+
+/* Poll for @p ms: every wait above 0 (never polling again at once), at most the period. */
+static void wait_never_zero(uint32_t ms)
+{
+  uint32_t left = ms;
+  uint32_t wait;
+
+  while (left > 0U)
+  {
+    wait = owlink_poll(&s_mgr);
+    ASSERT_TRUE(wait > 0U);
+    ASSERT_TRUE(wait <= s_mgr.cfg.poll_period_ms);
+    if (wait > left)
+    {
+      wait = left;
+    }
+    s_clock += wait;
+    left -= wait;
+  }
+}
+
+/* The number of events @p id so far. */
+static int events_of(owlink_event_id_t id)
+{
+  int n = 0;
+  int i;
+
+  for (i = 0; i < s_event_count; i++)
+  {
+    if (s_events[i].id == id)
+    {
+      n++;
+    }
+  }
+  return n;
+}
+
+/* The latest JOINING is a roam's to ap(@p id) on @p ssid, after a DISCONNECTED with ROAMING. */
+static void check_roam_event(const char *ssid, uint8_t id)
+{
+  owlink_bssid_t pin = ap(id);
+  const event_t *joining = latest_event(OWLINK_EVENT_JOINING);
+  const event_t *edge = latest_event(OWLINK_EVENT_DISCONNECTED);
+
+  ASSERT_EQ(joining->reason, OWLINK_REASON_ROAMING);
+  ASSERT_TRUE(joining->has_bssid);
+  ASSERT_TRUE(memcmp(joining->bssid, pin.addr, 6U) == 0);
+  ASSERT_TRUE(ssid_is(joining->ssid, ssid));
+  ASSERT_EQ(edge->reason, OWLINK_REASON_ROAMING);
+  ASSERT_EQ(edge->raw, 0);
+  ASSERT_TRUE((edge + 1) == joining); /* DISCONNECTED right before it */
+}
+
+static void test_S52_weak_signal_roam(void)
+{
+  static const uint8_t zero[6] = {0U, 0U, 0U, 0U, 0U, 0U};
+  static const uint8_t group[6] = {0x03U, 0U, 0U, 0U, 0U, 0x07U};
+  owlink_config_t cfg = roam_cfg();
+  owlink_bssid_t pins[1];
+  uint32_t first;
+
+  /* Two weak reads (-80 below -75) start a scan; an access point of the same SSID 10 dB
+   * stronger: leave(), DISCONNECTED then JOINING with ROAMING, join_bssid() to its BSSID and
+   * channel, CONNECTED. */
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  scan_add_ap("NetA", -70, 2U, false, 11U);
+  advance(1000U);
+  ASSERT_EQ(s_calls_scan_start, 0); /* one weak read */
+  advance(1500U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_EQ(s_scan_at, 3150U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_TRUE(strstr(s_log, "scan;leave;cb:DISCONNECTED;cb:JOINING;join;cb:CONNECTED;") != NULL);
+  check_roam_event("NetA", 2U);
+  check_join_ap(1, "NetA", 2U, 11U);
+  check_join(1, "NetA", "pass-a");
+  ASSERT_EQ(status().counters.roams, 1);
+  ASSERT_EQ(status().counters.roam_scans, 1);
+  ASSERT_EQ(status().counters.join_attempts, 2);
+  ASSERT_EQ(status().counters.join_successes, 2);
+  ASSERT_EQ(status().counters.disconnects, 1);
+  ASSERT_EQ(status().counters.failures, 0);
+  ASSERT_EQ(status().counters.failures_by_reason[OWLINK_REASON_ROAMING], 0);
+  ASSERT_TRUE(status().roam_on);
+
+  /* One weak read, then a strong one: no scan. Weak again twice: a scan. */
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  advance(1000U);
+  s_info_rssi = -60;
+  advance(5000U);
+  ASSERT_EQ(s_calls_scan_start, 0);
+  s_info_rssi = -80;
+  advance(1000U);
+  ASSERT_EQ(s_calls_scan_start, 0); /* the strong reads counted from 0 again */
+  advance(1100U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+
+  /* An RSSI equal to roam_rssi_dbm is not weak. */
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  s_info_rssi = -75;
+  advance(5000U);
+  ASSERT_EQ(s_calls_scan_start, 0);
+
+  /* A candidate only 5 dB stronger: no move (the margin is 8); exactly 8 dB: the move. */
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  scan_add_ap("NetA", -75, 2U, false, 11U);
+  advance(2500U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_EQ(s_calls_join, 1);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(status().counters.roams, 0);
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  scan_add_ap("NetA", -72, 2U, false, 11U);
+  advance(2500U);
+  check_join_ap(1, "NetA", 2U, 11U);
+
+  /* The current access point itself, a zero and a group BSSID are never chosen: the weaker
+   * ordinary one is. An open access point of a secured network is never chosen either. */
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  scan_add_ap("NetA", -40, 1U, false, 1U);
+  scan_add_raw("NetA", -41, zero, false, 1U);
+  scan_add_raw("NetA", -42, group, false, 1U);
+  scan_add_ap("NetA", -43, 4U, true, 1U);
+  scan_add_ap("NetA", -71, 3U, false, 9U);
+  advance(2500U);
+  check_join_ap(1, "NetA", 3U, 9U);
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  scan_add_ap("NetA", -43, 4U, true, 1U);
+  advance(2500U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_EQ(s_calls_join, 1);
+
+  /* A pinned network never roams (SAME_SSID). */
+  pins[0] = ap(1U);
+  roam_connected(&cfg, s_one_a, pins, 1U);
+  scan_add_ap("NetA", -50, 2U, false, 11U);
+  advance(2500U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_EQ(s_calls_join, 1);
+
+  /* A second trigger within roam_scan_min_ms waits, and scans when it ends (10 s after the
+   * first scan's start). */
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  advance(2500U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  first = s_scan_at;
+  advance(first + 9990U - s_clock);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  advance(20U);
+  ASSERT_EQ(s_calls_scan_start, 2);
+  ASSERT_EQ(s_scan_at, first + 10000U);
+
+  /* After a roam scan the weak reads count from 0: with a 1 s minimum, the next scan comes two
+   * reads (2 s) after it. */
+  cfg.roam_scan_min_ms = 1000U;
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  advance(2500U);
+  first = s_scan_at;
+  advance(first + 1990U - s_clock);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  advance(20U);
+  ASSERT_EQ(s_calls_scan_start, 2);
+  ASSERT_EQ(s_scan_at, first + 2000U);
+  cfg.roam_scan_min_ms = 10000U;
+
+  /* A scan that never ends: given up at scan_timeout_ms (3025, off the poll period's beat:
+   * the wait comes down to it), no move; a FAILED scan: no move. */
+  cfg.scan_timeout_ms = 3025U;
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  scan_add_ap("NetA", -50, 2U, false, 11U);
+  s_scan_poll = OWLINK_SCAN_RUNNING;
+  advance(2200U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_TRUE(s_mgr.roam_scanning);
+  advance(s_scan_at + 3020U - s_clock);
+  ASSERT_TRUE(s_mgr.roam_scanning);
+  advance(10U);
+  ASSERT_FALSE(s_mgr.roam_scanning);
+  ASSERT_EQ(s_calls_join, 1);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  cfg.scan_timeout_ms = 3000U;
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  scan_add_ap("NetA", -50, 2U, false, 11U);
+  s_scan_poll = OWLINK_SCAN_FAILED;
+  advance(2500U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_FALSE(s_mgr.roam_scanning);
+  ASSERT_EQ(s_calls_join, 1);
+
+  /* No RSSI in info(): no weak read; at the decision, no move. An RSSI without a BSSID: no
+   * move (the current access point couldn't be excluded). */
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  scan_add_ap("NetA", -50, 2U, false, 11U);
+  s_info_no_rssi = true;
+  advance(5000U);
+  ASSERT_EQ(s_calls_scan_start, 0);
+  s_info_no_rssi = false;
+  s_scan_poll = OWLINK_SCAN_RUNNING;
+  advance(2000U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  s_info_no_rssi = true;
+  s_scan_poll = OWLINK_SCAN_DONE;
+  advance(100U);
+  ASSERT_FALSE(s_mgr.roam_scanning);
+  ASSERT_EQ(s_calls_join, 1);
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  scan_add_ap("NetA", -50, 2U, false, 11U);
+  s_scan_poll = OWLINK_SCAN_RUNNING;
+  advance(2100U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  s_info_bssid = false;
+  s_scan_poll = OWLINK_SCAN_DONE;
+  advance(100U);
+  ASSERT_FALSE(s_mgr.roam_scanning);
+  ASSERT_EQ(s_calls_join, 1);
+  ASSERT_LOCKING();
+}
+
+static void test_S53_periodic_roam(void)
+{
+  owlink_config_t cfg = roam_cfg();
+
+  /* roam_scan_ms alone: a scan every period while connected, the first a period after
+   * CONNECTED (1150), each next a period after the latest scan's start. */
+  cfg.roam_rssi_dbm = 0;
+  cfg.roam_scan_ms = 20000U;
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  advance(19900U);
+  ASSERT_EQ(s_calls_scan_start, 0);
+  advance(100U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_EQ(s_scan_at, 21150U);
+  advance(20000U);
+  ASSERT_EQ(s_calls_scan_start, 2);
+  ASSERT_EQ(s_scan_at, 41150U);
+  ASSERT_TRUE(status().roam_on);
+
+  /* Both triggers: a weak trigger between periods scans (once the minimum has passed) and
+   * moves the next periodic scan a period after it. */
+  cfg = roam_cfg();
+  cfg.roam_scan_ms = 20000U;
+  cfg.roam_scan_min_ms = 5000U;
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  s_info_rssi = -60;
+  advance(20100U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_EQ(s_scan_at, 21150U);
+  s_info_rssi = -80;
+  advance(5000U); /* weak at 22150 and 23150: asked, held by the minimum until 26150 */
+  s_info_rssi = -60;
+  ASSERT_EQ(s_calls_scan_start, 2);
+  ASSERT_EQ(s_scan_at, 26150U);
+  advance(19800U); /* to 46100 */
+  ASSERT_EQ(s_calls_scan_start, 2);
+  advance(100U);
+  ASSERT_EQ(s_calls_scan_start, 3);
+  ASSERT_EQ(s_scan_at, 46150U);
+
+  /* roam_scan_min_ms holds a periodic scan: a 5 s period with a 10 s minimum scans every
+   * 10 s. */
+  cfg = roam_cfg();
+  cfg.roam_rssi_dbm = 0;
+  cfg.roam_scan_ms = 5000U;
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  advance(5100U);
+  ASSERT_EQ(s_scan_at, 6150U);
+  advance(9800U); /* to 16100 */
+  ASSERT_EQ(s_calls_scan_start, 1);
+  advance(200U);
+  ASSERT_EQ(s_calls_scan_start, 2);
+  ASSERT_EQ(s_scan_at, 16150U);
+  advance(10000U);
+  ASSERT_EQ(s_calls_scan_start, 3);
+  ASSERT_EQ(s_scan_at, 26150U);
+  ASSERT_LOCKING();
+}
+
+static void test_S54_roam_scope(void)
+{
+  owlink_config_t cfg = roam_cfg();
+  owlink_bssid_t pins[3];
+
+  /* OWLINK_ROAM_LIST: another network of the list, stronger by the margin: the move to it
+   * (JOINING names it; DISCONNECTED the one it left). */
+  cfg.roam_scope = (uint8_t)OWLINK_ROAM_LIST;
+  roam_connected(&cfg, s_three, NULL, 3U);
+  scan_add_ap("NetB", -60, 5U, false, 3U);
+  advance(2500U);
+  check_roam_event("NetB", 5U);
+  ASSERT_TRUE(ssid_is(latest_event(OWLINK_EVENT_DISCONNECTED)->ssid, "NetA"));
+  check_join_ap(1, "NetB", 5U, 3U);
+  check_join(1, "NetB", "pass-b");
+  ASSERT_TRUE(ssid_is(status().ssid, "NetB"));
+
+  /* SAME_SSID (the default) ignores the other networks. */
+  cfg.roam_scope = (uint8_t)OWLINK_ROAM_SAME_SSID;
+  roam_connected(&cfg, s_three, NULL, 3U);
+  scan_add_ap("NetB", -50, 5U, false, 3U);
+  advance(2500U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_EQ(s_calls_join, 1);
+
+  /* A pinned other network only through its pin (its other access points never). */
+  cfg.roam_scope = (uint8_t)OWLINK_ROAM_LIST;
+  memset(pins, 0, sizeof(pins));
+  pins[1] = ap(9U);
+  roam_connected(&cfg, s_three, pins, 3U);
+  scan_add_ap("NetB", -50, 5U, false, 3U);
+  scan_add_ap("NetB", -60, 9U, false, 4U);
+  advance(2500U);
+  check_join_ap(1, "NetB", 9U, 4U);
+
+  /* An open network (NetC, no password) only through its open access points. */
+  roam_connected(&cfg, s_three, NULL, 3U);
+  scan_add_ap("NetC", -50, 6U, false, 1U);
+  scan_add_ap("NetC", -65, 7U, true, 2U);
+  advance(2500U);
+  check_join_ap(1, "NetC", 7U, 2U);
+  check_join(1, "NetC", NULL);
+
+  /* Ties: the earlier network in the list (whatever the entries' order), then the earlier
+   * entry. */
+  roam_connected(&cfg, s_three, NULL, 3U);
+  scan_add_ap("NetC", -60, 6U, true, 1U);
+  scan_add_ap("NetB", -60, 5U, false, 2U);
+  advance(2500U);
+  check_join_ap(1, "NetB", 5U, 2U);
+  roam_connected(&cfg, s_three, NULL, 3U);
+  scan_add_ap("NetA", -60, 3U, false, 1U);
+  scan_add_ap("NetA", -60, 2U, false, 2U);
+  advance(2500U);
+  check_join_ap(1, "NetA", 3U, 1U);
+
+  /* A cooling network is never chosen: NetA cools after its failed join, NetB connects, and
+   * NetA's stronger access point is skipped. */
+  cfg.cooldown_ms = 600000U;
+  cfg.cooldown_failures = 1U;
+  reset_pins(&cfg, pin_scan_port(), s_three, NULL, 3U);
+  info_ap(1U);
+  s_info_rssi = -80;
+  fail_joins_to("NetA", OWLINK_REASON_AUTH_FAILED);
+  join_now();
+  ASSERT_EQ(last_event()->id, OWLINK_EVENT_FAILED);
+  fail_joins_to("NetA", OWLINK_REASON_NONE);
+  run_until_join();
+  ASSERT_TRUE(joined(1, "NetB"));
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_TRUE(net_state(0U).cooling);
+  scan_add_ap("NetA", -40, 7U, false, 1U);
+  advance(2500U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_EQ(s_calls_join, 2);
+  ASSERT_LOCKING();
+}
+
+/* S55: the roam to ap(2) (one network) or NetB ap(5) (s_three, LIST), up to its JOINING. */
+static void roam_until_joining(void)
+{
+  int guard = 0;
+
+  while ((events_of(OWLINK_EVENT_JOINING) < 2) && (guard < 100000))
+  {
+    poll_after(10U);
+    guard++;
+  }
+  ASSERT_EQ(state(), OWLINK_STATE_JOINING);
+  ASSERT_TRUE(s_mgr.roam_join);
+}
+
+static void test_S55_failed_roam(void)
+{
+  owlink_config_t cfg = roam_cfg();
+  owlink_config_t list = roam_cfg();
+  int joins;
+  int k;
+  uint32_t commit;
+
+  /* The roam's join fails (AUTH_FAILED): FAILED names the target's network; the next join is
+   * a plain retry of the network left, by SSID; neither network's cooldown count moves
+   * (cooldowns on, one failure each). In rounds (cooldowns) and without them. */
+  list.roam_scope = (uint8_t)OWLINK_ROAM_LIST;
+  list.cooldown_ms = 600000U;
+  list.cooldown_failures = 1U;
+  roam_connected(&list, s_three, NULL, 3U);
+  scan_add_ap("NetB", -60, 5U, false, 3U);
+  fail_joins_to("NetB", OWLINK_REASON_AUTH_FAILED);
+  advance(2300U);
+  ASSERT_EQ(last_event()->id, OWLINK_EVENT_FAILED);
+  ASSERT_EQ(last_event()->reason, OWLINK_REASON_AUTH_FAILED);
+  ASSERT_TRUE(ssid_is(last_event()->ssid, "NetB"));
+  ASSERT_TRUE(ssid_is(status().failure_ssid, "NetB"));
+  ASSERT_EQ(net_state(1U).failures, 0);
+  ASSERT_FALSE(net_state(1U).cooling);
+  ASSERT_EQ(status().counters.cooldowns, 0);
+  ASSERT_FALSE(s_mgr.roam_join);
+  fail_joins_to("NetB", OWLINK_REASON_NONE);
+  run_until_join();
+  check_join_ssid(2, "NetA");
+  ASSERT_EQ(net_state(0U).failures, 0);
+  cfg.roam_scope = (uint8_t)OWLINK_ROAM_LIST; /* ORDER without rounds */
+  roam_connected(&cfg, s_three, NULL, 3U);
+  scan_add_ap("NetB", -60, 5U, false, 3U);
+  fail_joins_to("NetB", OWLINK_REASON_AUTH_FAILED);
+  advance(2300U);
+  ASSERT_EQ(last_event()->id, OWLINK_EVENT_FAILED);
+  fail_joins_to("NetB", OWLINK_REASON_NONE);
+  run_until_join();
+  check_join_ssid(2, "NetA");
+
+  /* That retry failing too: the normal rules (the next network, the cooldown count). NetA
+   * fails from the roam's JOINING on (before, the connection to it would read FAILED). */
+  roam_connected(&list, s_three, NULL, 3U);
+  scan_add_ap("NetB", -60, 5U, false, 3U);
+  fail_joins_to("NetB", OWLINK_REASON_AUTH_FAILED);
+  roam_until_joining();
+  fail_joins_to("NetA", OWLINK_REASON_AUTH_FAILED);
+  advance(100U);
+  ASSERT_EQ(last_event()->id, OWLINK_EVENT_FAILED);
+  ASSERT_TRUE(ssid_is(last_event()->ssid, "NetB"));
+  run_until_join();
+  check_join_ssid(2, "NetA");
+  advance(60U);
+  ASSERT_EQ(last_event()->id, OWLINK_EVENT_FAILED);
+  ASSERT_TRUE(net_state(0U).cooling);
+  ASSERT_EQ(status().counters.cooldowns, 1);
+  run_until_join();
+  ASSERT_FALSE(joined(3, "NetA"));
+
+  /* A timed-out roam join (JOIN_TIMEOUT) falls back the same way; its timeout runs from the
+   * join_bssid() call, which waited 200 ms for the old association to go. */
+  cfg = roam_cfg();
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  scan_add_ap("NetA", -60, 2U, false, 11U);
+  s_leaving_after_leave = true;
+  roam_until_joining();
+  commit = latest_event(OWLINK_EVENT_JOINING)->at;
+  s_leaving_after_leave = false;
+  hold_while_leaving(200U);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  poll_until_join();
+  k = s_calls_join - 1;
+  ASSERT_TRUE(s_join_at[k] >= commit + 200U);
+  check_join_ap(k, "NetA", 2U, 11U);
+  advance(s_join_at[k] + 19950U - s_clock);
+  ASSERT_EQ(state(), OWLINK_STATE_JOINING);
+  wait_never_zero(40U);
+  advance(60U);
+  ASSERT_EQ(last_event()->id, OWLINK_EVENT_FAILED);
+  ASSERT_EQ(last_event()->reason, OWLINK_REASON_JOIN_TIMEOUT);
+  ASSERT_EQ(last_event()->at - s_join_at[k], 20000U);
+  run_until_join();
+  check_join_ssid(k + 1, "NetA");
+
+  /* The owed join waits while the link reads LEAVING, and at leave_timeout_ms (300) joins
+   * anyway; the wait is never 0 meanwhile. */
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  scan_add_ap("NetA", -60, 2U, false, 11U);
+  s_leaving_after_leave = true;
+  roam_until_joining();
+  commit = latest_event(OWLINK_EVENT_JOINING)->at;
+  joins = s_calls_join;
+  s_leaving_after_leave = false;
+  hold_while_leaving(290U);
+  poll_until_join();
+  ASSERT_EQ(s_calls_join, joins + 1);
+  ASSERT_EQ(s_join_at[s_calls_join - 1], commit + 300U);
+
+  /* join_bssid() returning false: leave() and FAILED with DRIVER_ERROR, then the fallback. */
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  scan_add_ap("NetA", -60, 2U, false, 11U);
+  roam_until_joining();
+  s_join_ok = false;
+  joins = s_calls_leave;
+  poll_until_join();
+  advance(10U);
+  ASSERT_EQ(last_event()->id, OWLINK_EVENT_FAILED);
+  ASSERT_EQ(last_event()->reason, OWLINK_REASON_DRIVER_ERROR);
+  ASSERT_EQ(s_calls_leave, joins + 1);
+  s_join_ok = true;
+  run_until_join();
+  check_join_ssid(s_calls_join - 1, "NetA");
+
+  /* The failed target is skipped by the next 5 roam scans, then chosen again; the next roam
+   * scan waits out roam_scan_min_ms from the failed roam's scan. */
+  cfg.roam_scan_min_ms = 3000U;
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  scan_add_ap("NetA", -60, 2U, false, 11U);
+  roam_until_joining();
+  fail_joins_to("NetA", OWLINK_REASON_AUTH_FAILED); /* the roam's join on */
+  commit = s_scan_at;
+  advance(100U);
+  ASSERT_EQ(last_event()->id, OWLINK_EVENT_FAILED);
+  fail_joins_to("NetA", OWLINK_REASON_NONE);
+  run_until_join();
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  poll_until_scan();
+  ASSERT_TRUE(s_scan_at >= commit + 3000U);
+  for (k = 1; k < 5; k++)
+  {
+    poll_until_scan();
+  }
+  advance(100U);
+  ASSERT_EQ(status().counters.roam_scans, 6);
+  ASSERT_EQ(status().counters.roams, 1);
+  poll_until_scan();
+  advance(100U);
+  ASSERT_EQ(status().counters.roams, 2);
+  check_roam_event("NetA", 2U);
+
+  /* A change of networks during the roam's JOINING: NETWORK_CHANGED, and the next failure
+   * follows the normal rules on the new list (no plain retry of the network left). */
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  scan_add_ap("NetA", -60, 2U, false, 11U);
+  s_leaving_after_leave = true;
+  roam_until_joining();
+  ASSERT_EQ(owlink_set_networks(&s_mgr, s_three, 3U), OWLINK_OK);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  s_leaving_after_leave = false;
+  advance(60U);
+  ASSERT_FALSE(s_mgr.roam_join);
+  ASSERT_EQ(latest_event(OWLINK_EVENT_NETWORK_CHANGED)->id, OWLINK_EVENT_NETWORK_CHANGED);
+  run_until_join();
+  k = s_calls_join - 1;
+  check_join_ssid(k, "NetA");
+  fail_and_rejoin();
+  check_join_ssid(k + 1, "NetB");
+
+  /* The link drops during a roam scan: the driver's row wins, the scan is forgotten. */
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  s_scan_poll = OWLINK_SCAN_RUNNING;
+  advance(2200U);
+  ASSERT_TRUE(s_mgr.roam_scanning);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(last_event()->reason, OWLINK_REASON_LINK_LOST);
+  ASSERT_FALSE(s_mgr.roam_scanning);
+
+  /* LINK_INTERRUPTED during a roam scan, then back: the port's old scan runs on, so the next
+   * roam scan's start is refused, and retried a check (1 s) later; the waits are never 0. */
+  cfg.roam_scan_min_ms = 1000U;
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  s_scan_poll = OWLINK_SCAN_RUNNING;
+  advance(2200U);
+  ASSERT_TRUE(s_mgr.roam_scanning);
+  set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_RECOVERING);
+  ASSERT_FALSE(s_mgr.roam_scanning);
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  s_scan_start_ok = false;
+  s_scan_poll = OWLINK_SCAN_DONE;
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  poll_until_scan(); /* asked after two weak reads: refused */
+  commit = s_scan_at;
+  ASSERT_FALSE(s_mgr.roam_scanning);
+  wait_never_zero(900U);
+  s_scan_start_ok = true;
+  poll_until_scan();
+  ASSERT_EQ(s_scan_at, commit + 1000U);
+  ASSERT_TRUE(s_mgr.roam_scanning);
+
+  /* NO_TRAFFIC with roaming on: the same rejoin as ever. */
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  ASSERT_EQ(owlink_report_no_traffic(&s_mgr, status().connection), OWLINK_OK);
+  advance(60U);
+  ASSERT_EQ(last_event()->reason, OWLINK_REASON_NO_TRAFFIC);
+  ASSERT_LOCKING();
+}
+
+static void test_S55_roam_and_probes(void)
+{
+  owlink_config_t cfg = roam_cfg();
+  uint32_t probe_at;
+
+  /* A probe and a roam scan due at the same poll: the scan first; the probe starts at the poll
+   * that reads the scan's end, never while it runs. */
+  cfg.roam_rssi_dbm = 0;
+  cfg.roam_scan_ms = 2000U;
+  cfg.health_period_ms = 2000U;
+  cfg.health_timeout_ms = 300U;
+  roam_connected_on(&cfg, roam_probe_port(), s_one_a, NULL, 1U);
+  s_probe_read = OWLINK_PROBE_OK;
+  s_scan_poll = OWLINK_SCAN_RUNNING;
+  advance(2100U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_EQ(s_scan_at, 3150U);
+  ASSERT_EQ(s_calls_probe_start, 0);
+  wait_never_zero(1000U);
+  ASSERT_EQ(s_calls_probe_start, 0); /* the probe's due passed: held by the scan */
+  s_scan_poll = OWLINK_SCAN_DONE;
+  advance(50U);
+  ASSERT_EQ(s_calls_probe_start, 1);
+  ASSERT_TRUE(strstr(s_log, "scan;probe;") != NULL);
+
+  /* A probe in flight holds a roam scan until it ends (here its timeout); the wait is never 0
+   * across the held request and the held probe, the minimum already passed. */
+  cfg.roam_scan_ms = 1100U;
+  cfg.health_period_ms = 1000U;
+  roam_connected_on(&cfg, roam_probe_port(), s_one_a, NULL, 1U);
+  s_probe_read = OWLINK_PROBE_RUNNING;
+  advance(1000U);
+  ASSERT_EQ(s_calls_probe_start, 1);
+  probe_at = s_probe_at;
+  ASSERT_EQ(probe_at, 2150U);
+  wait_never_zero(250U); /* asked at 2250, held by the probe until 2450 */
+  ASSERT_EQ(s_calls_scan_start, 0);
+  advance(100U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_EQ(s_scan_at, probe_at + 300U);
+
+  /* The minimum already passed, a probe in flight: the request waits for the probe (here its
+   * timeout), the waits never 0. Weak reads every 300 ms: a scan at 1750; the probe at 2150
+   * (900 ms timeout); asked at 2350, the minimum (500 ms) passed: held until 3050. */
+  cfg = roam_cfg();
+  cfg.roam_check_ms = 300U;
+  cfg.roam_scan_min_ms = 500U;
+  cfg.health_period_ms = 1000U;
+  cfg.health_timeout_ms = 900U;
+  roam_connected_on(&cfg, roam_probe_port(), s_one_a, NULL, 1U);
+  s_probe_read = OWLINK_PROBE_RUNNING;
+  advance(1200U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_EQ(s_scan_at, 1750U);
+  ASSERT_EQ(s_probe_at, 2150U);
+  wait_never_zero(650U);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  advance(100U);
+  ASSERT_EQ(s_calls_scan_start, 2);
+  ASSERT_EQ(s_scan_at, 3050U);
+  ASSERT_LOCKING();
+}
+
+static void test_S56_roam_config(void)
+{
+  owlink_config_t cfg = roam_cfg();
+  owlink_config_t bad;
+  owlink_port_t port = pin_scan_port();
+  owlink_port_t no_scan = pin_port();
+  owlink_port_t no_bssid = scan_port();
+  owlink_t m;
+  owlink_status_t st;
+
+  /* Off by default, and with both triggers 0 whatever the rest says. */
+  ASSERT_EQ(owlink_config_defaults(&bad), OWLINK_OK);
+  bad.roam_check_ms = 0U;
+  bad.roam_scan_min_ms = 0U;
+  bad.roam_margin_db = 255U;
+  ASSERT_EQ(owlink_init(&m, &no_scan, &bad, "NetA", "pass-a"), OWLINK_OK);
+  ASSERT_EQ(owlink_get_status(&m, &st), OWLINK_OK);
+  ASSERT_FALSE(st.roam_on);
+
+  /* OWLINK_ERR_CONFIG: a positive roam_rssi_dbm, roam_check_ms 0 with the weak trigger,
+   * roam_scope 2, roaming with scan_timeout_ms 0 (each trigger). */
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_OK);
+  ASSERT_EQ(owlink_get_status(&m, &st), OWLINK_OK);
+  ASSERT_TRUE(st.roam_on);
+  bad = cfg;
+  bad.roam_rssi_dbm = 1;
+  ASSERT_EQ(owlink_init(&m, &port, &bad, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  bad = cfg;
+  bad.roam_check_ms = 0U;
+  ASSERT_EQ(owlink_init(&m, &port, &bad, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  bad.roam_rssi_dbm = 0;
+  bad.roam_scan_ms = 1000U;
+  ASSERT_EQ(owlink_init(&m, &port, &bad, "NetA", "pass-a"), OWLINK_OK);
+  bad = cfg;
+  bad.roam_scope = 2U;
+  ASSERT_EQ(owlink_init(&m, &port, &bad, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  bad.roam_rssi_dbm = 0; /* roaming off: the scope is checked all the same */
+  ASSERT_EQ(owlink_init(&m, &port, &bad, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  bad = cfg;
+  bad.scan_timeout_ms = 0U;
+  ASSERT_EQ(owlink_init(&m, &port, &bad, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  bad.roam_rssi_dbm = 0;
+  bad.roam_scan_ms = 1000U;
+  ASSERT_EQ(owlink_init(&m, &port, &bad, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  bad.roam_scan_ms = 0U;
+  ASSERT_EQ(owlink_init(&m, &port, &bad, "NetA", "pass-a"), OWLINK_OK);
+
+  /* OWLINK_ERR_UNSUPPORTED on a port without the scan or without join_bssid, after the
+   * configuration's checks and before the credentials'. */
+  ASSERT_EQ(owlink_init(&m, &no_scan, &cfg, "NetA", "pass-a"), OWLINK_ERR_UNSUPPORTED);
+  ASSERT_EQ(owlink_init(&m, &no_bssid, &cfg, "NetA", "pass-a"), OWLINK_ERR_UNSUPPORTED);
+  bad = cfg;
+  bad.roam_rssi_dbm = 0;
+  bad.roam_scan_ms = 1000U;
+  ASSERT_EQ(owlink_init_networks(&m, &no_bssid, &bad, s_three, 3U), OWLINK_ERR_UNSUPPORTED);
+  bad = cfg;
+  bad.roam_rssi_dbm = 5;
+  ASSERT_EQ(owlink_init(&m, &no_scan, &bad, "NetA", "pass-a"), OWLINK_ERR_CONFIG);
+  ASSERT_EQ(owlink_init(&m, &no_scan, &cfg, "", "pass-a"), OWLINK_ERR_UNSUPPORTED);
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "", "pass-a"), OWLINK_ERR_SSID);
+}
+
+static void test_S57_roam_commits_retried(void)
+{
+  owlink_config_t cfg = roam_cfg();
+  int leaves;
+  int joins;
+
+  /* The roam's JOINING commit fails: retried alone at the next due poll (no second leave()),
+   * its events raised once, roams counted once, the network it left right. */
+  cfg.roam_scope = (uint8_t)OWLINK_ROAM_LIST;
+  roam_connected(&cfg, s_three, NULL, 3U);
+  scan_add_ap("NetB", -60, 5U, false, 3U);
+  s_scan_poll = OWLINK_SCAN_RUNNING;
+  advance(2200U);
+  ASSERT_TRUE(s_mgr.roam_scanning);
+  s_lock_fail_after_port = true;
+  s_scan_poll = OWLINK_SCAN_DONE;
+  leaves = s_calls_leave;
+  poll_after(50U);
+  ASSERT_EQ(s_calls_leave, leaves + 1);
+  ASSERT_TRUE(s_mgr.commit_pending);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  advance(200U);
+  ASSERT_EQ(s_calls_leave, leaves + 1);
+  ASSERT_EQ(events_of(OWLINK_EVENT_DISCONNECTED), 1);
+  ASSERT_EQ(events_of(OWLINK_EVENT_JOINING), 2);
+  ASSERT_EQ(status().counters.roams, 1);
+  ASSERT_EQ(s_mgr.roam_from, 0);
+  check_roam_event("NetB", 5U);
+  check_join_ap(1, "NetB", 5U, 3U);
+
+  /* The owed join_bssid() returns false and its FAILED commit fails: retried, one FAILED,
+   * no second join. */
+  roam_connected(&cfg, s_three, NULL, 3U);
+  scan_add_ap("NetB", -60, 5U, false, 3U);
+  roam_until_joining();
+  s_join_ok = false;
+  s_lock_fail_after_port = true;
+  joins = s_calls_join;
+  poll_until_join();
+  ASSERT_TRUE(s_mgr.commit_pending);
+  advance(200U);
+  ASSERT_EQ(s_calls_join, joins + 1);
+  ASSERT_EQ(events_of(OWLINK_EVENT_FAILED), 1);
+  ASSERT_EQ(last_event()->reason, OWLINK_REASON_DRIVER_ERROR);
+  s_join_ok = true;
+
+  /* A port reading with reason ROAMING is taken as one without a reason: FAILED is
+   * CONNECT_FAILED while joining and LINK_LOST after; JOINING at the join timeout is
+   * JOIN_TIMEOUT; nothing is counted under ROAMING. */
+  reset(NULL);
+  join_now();
+  set_link(OWLINK_LINK_FAILED, OWLINK_REASON_ROAMING, 7);
+  advance(60U);
+  ASSERT_EQ(last_event()->reason, OWLINK_REASON_CONNECT_FAILED);
+  reset(NULL);
+  connect_now();
+  set_link(OWLINK_LINK_FAILED, OWLINK_REASON_ROAMING, 7);
+  advance(60U);
+  ASSERT_EQ(last_event()->reason, OWLINK_REASON_LINK_LOST);
+  reset(NULL);
+  join_now();
+  set_link(OWLINK_LINK_JOINING, OWLINK_REASON_ROAMING, 7);
+  advance(20000U);
+  ASSERT_EQ(last_event()->reason, OWLINK_REASON_JOIN_TIMEOUT);
+  ASSERT_EQ(status().counters.failures_by_reason[OWLINK_REASON_ROAMING], 0);
+  ASSERT_LOCKING();
+}
+
+static void test_C09_status_roaming(void)
+{
+  owlink_config_t cfg = roam_cfg();
+
+  /* The Roaming line with roaming on: the roams and roam scans so far; none with it off. */
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  ASSERT_EQ(status_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_OUT("Roaming     : 0 roams, 0 scans\n");
+  scan_add_ap("NetA", -60, 2U, false, 11U);
+  advance(2500U);
+  ASSERT_EQ(status_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_OUT("Roaming     : 1 roams, 1 scans\n");
+  reset(NULL);
+  connect_now();
+  ASSERT_EQ(status_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_NOT_OUT("Roaming");
+  ASSERT_LOCKING();
+}
+
+static void test_C08_history_lines_roam(void)
+{
+  owlink_config_t cfg = roam_cfg();
+
+  /* A roam in the history lines: DISCONNECTED with ROAMING (code 0), then JOINING naming the
+   * access point it targets, with ROAMING. */
+  roam_connected(&cfg, s_one_a, NULL, 1U);
+  ASSERT_EQ(owlink_set_history(&s_mgr, s_hist, 8U), OWLINK_OK);
+  scan_add_ap("NetA", -60, 2U, false, 11U);
+  advance(2500U);
+  ASSERT_EQ(history_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_OUT(" s ago: DISCONNECTED NetA, ROAMING (code 0)\n");
+  ASSERT_OUT(" s ago: JOINING NetA (02:00:00:00:00:02), ROAMING\n");
+  ASSERT_LOCKING();
+}
+
 int main(void)
 {
   printf("OpenWiFiLink host tests\n");
@@ -6576,6 +7494,15 @@ int main(void)
   RUN(test_S49_cooldown_slots);
   RUN(test_S50_history);
   RUN(test_S51_history_config);
+  RUN(test_S52_weak_signal_roam);
+  RUN(test_S53_periodic_roam);
+  RUN(test_S54_roam_scope);
+  RUN(test_S55_failed_roam);
+  RUN(test_S55_roam_and_probes);
+  RUN(test_S56_roam_config);
+  RUN(test_S57_roam_commits_retried);
+  RUN(test_C09_status_roaming);
+  RUN(test_C08_history_lines_roam);
   RUN(test_C07_status_bssid);
   RUN(test_C08_history_lines);
   printf("%d tests, %d asserts, %d failures\n", s_tests_run, s_asserts, s_tests_fail);

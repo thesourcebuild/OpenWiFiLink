@@ -18,8 +18,9 @@ void owlink_radio_read(const owlink_t *m, owlink_link_status_t *link)
 }
 
 /* The reason a FAILED link reading stands for. A drop reported before a join finished is
- * an unclassified join failure (no link existed yet); a reading without a usable reason is
- * read the same way while joining, and as a lost link otherwise. */
+ * an unclassified join failure (no link existed yet); a reading without a usable reason (also
+ * ROAMING, the manager's own) is read the same way while joining, and as a lost link
+ * otherwise. */
 owlink_reason_t owlink_radio_failed_reason(const owlink_link_status_t *link,
                                            bool joining)
 {
@@ -27,7 +28,7 @@ owlink_reason_t owlink_radio_failed_reason(const owlink_link_status_t *link,
 
   /* Compared unsigned: a negative value from a port (MSVC's enums are signed) is out of
    * range too, so it never indexes counters.failures_by_reason. */
-  if ((reason == OWLINK_REASON_NONE) ||
+  if ((reason == OWLINK_REASON_NONE) || (reason == OWLINK_REASON_ROAMING) ||
       ((unsigned int)reason >= (unsigned int)OWLINK_REASON_COUNT))
   {
     reason = joining ? OWLINK_REASON_CONNECT_FAILED : OWLINK_REASON_LINK_LOST;
@@ -46,7 +47,7 @@ owlink_reason_t owlink_radio_failed_reason(const owlink_link_status_t *link,
 
 /* The reason a join that timed out ends with: associated without an address is a DHCP
  * timeout; a failure this attempt met while the platform retries (a JOINING reading's
- * reason) is the attempt's result; otherwise nothing associated in time. */
+ * reason, not NONE or ROAMING) is the attempt's result; otherwise nothing associated in time. */
 owlink_reason_t owlink_radio_timeout_reason(const owlink_link_status_t *link)
 {
   owlink_reason_t reason = OWLINK_REASON_JOIN_TIMEOUT;
@@ -55,7 +56,7 @@ owlink_reason_t owlink_radio_timeout_reason(const owlink_link_status_t *link)
   {
     reason = OWLINK_REASON_DHCP_TIMEOUT;
   }
-  else if (link->reason != OWLINK_REASON_NONE)
+  else if ((link->reason != OWLINK_REASON_NONE) && (link->reason != OWLINK_REASON_ROAMING))
   {
     reason = owlink_radio_failed_reason(link, true);
   }

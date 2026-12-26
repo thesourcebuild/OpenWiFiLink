@@ -4376,6 +4376,684 @@ def test_P15_link_join_bssid():
     assert getattr(w.HostLink(), "join_bssid", None) is None
 
 
+# ---- Roaming ----
+
+ONE_A = [("NetA", "pass-a")]  # test credentials only
+
+
+class FakeRoamLink(FakePinLink):
+    """FakePinLink whose info() reports rssi and bssid (None: none); leave() can turn the
+    reading to LINK_LEAVING, and the latest scan_start() is timed on the fake clock."""
+
+    def __init__(self, log, clock):
+        super().__init__(log)
+        self.clock = clock
+        self.rssi = -80
+        self.bssid = ap(1)
+        self.leaving_after_leave = False
+        self.scan_at = None
+
+    def leave(self):
+        super().leave()
+        if self.leaving_after_leave:
+            self.reading = (w.LINK_LEAVING, w.NONE, 0)
+
+    def scan_start(self):
+        self.scan_at = self.clock.t
+        return super().scan_start()
+
+    def info(self):
+        return {"ip": "192.168.1.23", "rssi": self.rssi, "channel": None, "bssid": self.bssid}
+
+
+class FakeRoamProbeLink(FakeRoamLink):
+    """FakeRoamLink with the probe: whether probe_start() sends one, what probe_read() answers,
+    and when the latest started."""
+
+    def __init__(self, log, clock):
+        super().__init__(log, clock)
+        self.probe_start_ok = True
+        self.probe_answer = w.PROBE_RUNNING
+        self.probe_starts = 0
+        self.probe_at = None
+
+    def probe_start(self, target, timeout_ms):
+        self.probe_starts += 1
+        self.probe_at = self.clock.t
+        self.log.append("probe")
+        return self.probe_start_ok
+
+    def probe_read(self):
+        return self.probe_answer
+
+
+def roam_config(**config):
+    """Roaming on the weak-signal trigger: an RSSI below -75 dBm, read every second; roam scans
+    at least 10 s apart, a 3 s scan timeout; a fixed 1 s backoff, no restarts."""
+    base = {"roam_rssi_dbm": -75, "roam_check_ms": 1000, "roam_scan_min_ms": 10000,
+            "scan_timeout_ms": 3000, "backoff_max_ms": 1000, "jitter_pct": 0,
+            "restart_after_failures": 0}
+    base.update(config)
+    return base
+
+
+def roam_rig(networks=None, probe=False, **config):
+    """A manager on the roaming link (networks: NetA alone by default), connected (its first
+    join, at 1150) with info() reporting ap(1) at -80 dBm; no scan results; r.fail fails joins."""
+    clock = Clock(1000)
+    link = (FakeRoamProbeLink if probe else FakeRoamLink)([], clock)
+    r = Rig(link=link, clock=clock, networks=ONE_A if networks is None else networks,
+            **roam_config(**config))
+    r.link.log = r.log
+    r.link.on_read = r._on_read
+    r.link.on_leave = r._on_leave
+    r.link.on_join = r._on_join
+    fail_table(r)
+    r.connect_now()
+    assert r.state() == w.CONNECTED
+    return r
+
+
+def poll_after(r, ms):
+    r.clock.add(ms)
+    r.mgr.poll()
+
+
+def poll_until(r, attribute):
+    """Poll 10 ms apart until the link's counter attribute has grown, and no further."""
+    before = getattr(r.link, attribute)
+    guard = 0
+    while getattr(r.link, attribute) == before and guard < 100000:
+        poll_after(r, 10)
+        guard += 1
+    assert getattr(r.link, attribute) > before
+
+
+def wait_never_zero(r, ms):
+    """Poll whenever due for ms: every wait above 0 (never polling again at once)."""
+    left = ms
+    while left > 0:
+        wait = r.mgr.poll()
+        assert 0 < wait <= r.mgr.poll_period_ms, wait
+        step = min(wait, left)
+        r.clock.add(step)
+        left -= step
+
+
+def events_of(r, event_id):
+    return sum(1 for event in r.events if event.id == event_id)
+
+
+def check_roam_event(r, ssid, ident):
+    """The latest JOINING is a roam's to ap(ident) on ssid, right after a DISCONNECTED with
+    ROAMING."""
+    joining = latest(r, w.EVENT_JOINING)
+    edge = latest(r, w.EVENT_DISCONNECTED)
+    assert joining.reason == w.ROAMING and joining.bssid == ap(ident) and joining.ssid == ssid
+    assert edge.reason == w.ROAMING and edge.raw == 0
+    assert r.events.index(edge) + 1 == r.events.index(joining)
+
+
+def roam_until_joining(r):
+    """Poll until the roam's JOINING (the second), and no further."""
+    guard = 0
+    while events_of(r, w.EVENT_JOINING) < 2 and guard < 100000:
+        poll_after(r, 10)
+        guard += 1
+    assert r.state() == w.JOINING and r.mgr._roam_join
+
+
+def test_S52_weak_signal_roam():
+    # Two weak reads (-80 below -75) start a scan; an access point of the same SSID 10 dB
+    # stronger: leave(), DISCONNECTED then JOINING with ROAMING, join_bssid() to its BSSID and
+    # channel, CONNECTED
+    r = roam_rig()
+    r.link.add_ap("NetA", -70, 2, False, 11)
+    r.advance(1000)
+    assert r.link.scan_starts == 0  # one weak read
+    r.advance(1500)
+    assert r.link.scan_starts == 1 and r.link.scan_at == 3150
+    assert r.state() == w.CONNECTED
+    assert r.logged("scan", "leave", "cb:DISCONNECTED", "cb:JOINING", "join", "cb:CONNECTED")
+    check_roam_event(r, "NetA", 2)
+    joined_ap(r, 1, "NetA", 2, 11)
+    assert r.link.joined[1] == ("NetA", "pass-a")
+    st = r.status()
+    c = st["counters"]
+    assert (c["roams"], c["roam_scans"], c["join_attempts"], c["join_successes"],
+            c["disconnects"], c["failures"]) == (1, 1, 2, 2, 1, 0)
+    assert c["failures_by_reason"][w.ROAMING] == 0 and st["roam_on"]
+
+    # One weak read, then a strong one: no scan. Weak again twice: a scan
+    r = roam_rig()
+    r.advance(1000)
+    r.link.rssi = -60
+    r.advance(5000)
+    assert r.link.scan_starts == 0
+    r.link.rssi = -80
+    r.advance(1000)
+    assert r.link.scan_starts == 0  # the strong reads counted from 0 again
+    r.advance(1100)
+    assert r.link.scan_starts == 1
+
+    # An RSSI equal to roam_rssi_dbm is not weak
+    r = roam_rig()
+    r.link.rssi = -75
+    r.advance(5000)
+    assert r.link.scan_starts == 0
+
+    # A candidate only 5 dB stronger: no move (the margin is 8); exactly 8 dB: the move
+    r = roam_rig()
+    r.link.add_ap("NetA", -75, 2, False, 11)
+    r.advance(2500)
+    assert r.link.scan_starts == 1 and r.link.joins == 1 and r.state() == w.CONNECTED
+    assert r.counter("roams") == 0
+    r = roam_rig()
+    r.link.add_ap("NetA", -72, 2, False, 11)
+    r.advance(2500)
+    joined_ap(r, 1, "NetA", 2, 11)
+
+    # The current access point, a zero and a group BSSID are never chosen; nor an open access
+    # point of a secured network
+    r = roam_rig()
+    r.link.add_ap("NetA", -40, 1, False, 1)
+    r.link.add_raw("NetA", -41, bytes(6), False, 1)
+    r.link.add_raw("NetA", -42, bytes([3, 0, 0, 0, 0, 7]), False, 1)
+    r.link.add_ap("NetA", -43, 4, True, 1)
+    r.link.add_ap("NetA", -71, 3, False, 9)
+    r.advance(2500)
+    joined_ap(r, 1, "NetA", 3, 9)
+    r = roam_rig()
+    r.link.add_ap("NetA", -43, 4, True, 1)
+    r.advance(2500)
+    assert r.link.scan_starts == 1 and r.link.joins == 1
+
+    # A pinned network never roams (ROAM_SAME_SSID)
+    r = roam_rig([("NetA", "pass-a", ap(1))])
+    r.link.add_ap("NetA", -50, 2, False, 11)
+    r.advance(2500)
+    assert r.link.scan_starts == 1 and r.link.joins == 1
+
+    # A second trigger within roam_scan_min_ms waits, and scans when it ends
+    r = roam_rig()
+    r.advance(2500)
+    assert r.link.scan_starts == 1
+    first = r.link.scan_at
+    r.advance(first + 9990 - r.clock.t)
+    assert r.link.scan_starts == 1
+    r.advance(20)
+    assert r.link.scan_starts == 2 and r.link.scan_at == first + 10000
+
+    # After a roam scan the weak reads count from 0: with a 1 s minimum, the next scan comes
+    # two reads (2 s) after it
+    r = roam_rig(roam_scan_min_ms=1000)
+    r.advance(2500)
+    first = r.link.scan_at
+    r.advance(first + 1990 - r.clock.t)
+    assert r.link.scan_starts == 1
+    r.advance(20)
+    assert r.link.scan_starts == 2 and r.link.scan_at == first + 2000
+
+    # A scan that never ends: given up at scan_timeout_ms (3025, off the poll period's beat),
+    # no move; a failed scan: no move
+    r = roam_rig(scan_timeout_ms=3025)
+    r.link.add_ap("NetA", -50, 2, False, 11)
+    r.link.scan_answer = w.SCAN_RUNNING
+    r.advance(2200)
+    assert r.link.scan_starts == 1 and r.mgr._roam_scanning
+    r.advance(r.link.scan_at + 3020 - r.clock.t)
+    assert r.mgr._roam_scanning
+    r.advance(10)
+    assert not r.mgr._roam_scanning and r.link.joins == 1 and r.state() == w.CONNECTED
+    r = roam_rig()
+    r.link.add_ap("NetA", -50, 2, False, 11)
+    r.link.scan_answer = w.SCAN_FAILED
+    r.advance(2500)
+    assert r.link.scan_starts == 1 and not r.mgr._roam_scanning and r.link.joins == 1
+
+    # No RSSI: no weak read, and at the decision no move; an RSSI without a BSSID: no move
+    r = roam_rig()
+    r.link.add_ap("NetA", -50, 2, False, 11)
+    r.link.rssi = None
+    r.advance(5000)
+    assert r.link.scan_starts == 0
+    r.link.rssi = -80
+    r.link.scan_answer = w.SCAN_RUNNING
+    r.advance(2000)
+    assert r.link.scan_starts == 1
+    r.link.rssi = None
+    r.link.scan_answer = w.SCAN_DONE
+    r.advance(100)
+    assert not r.mgr._roam_scanning and r.link.joins == 1
+    r = roam_rig()
+    r.link.add_ap("NetA", -50, 2, False, 11)
+    r.link.scan_answer = w.SCAN_RUNNING
+    r.advance(2100)
+    assert r.link.scan_starts == 1
+    r.link.bssid = None
+    r.link.scan_answer = w.SCAN_DONE
+    r.advance(100)
+    assert not r.mgr._roam_scanning and r.link.joins == 1
+
+
+def test_S53_periodic_roam():
+    # roam_scan_ms alone: a scan every period while connected, the first a period after
+    # CONNECTED, each next a period after the latest scan's start
+    r = roam_rig(roam_rssi_dbm=0, roam_scan_ms=20000)
+    r.advance(19900)
+    assert r.link.scan_starts == 0
+    r.advance(100)
+    assert r.link.scan_starts == 1 and r.link.scan_at == 21150
+    r.advance(20000)
+    assert r.link.scan_starts == 2 and r.link.scan_at == 41150
+    assert r.status()["roam_on"]
+
+    # Both triggers: a weak trigger between periods scans (once the minimum has passed) and
+    # moves the next periodic scan a period after it
+    r = roam_rig(roam_scan_ms=20000, roam_scan_min_ms=5000)
+    r.link.rssi = -60
+    r.advance(20100)
+    assert r.link.scan_starts == 1 and r.link.scan_at == 21150
+    r.link.rssi = -80
+    r.advance(5000)  # weak at 22150 and 23150: asked, held by the minimum until 26150
+    r.link.rssi = -60
+    assert r.link.scan_starts == 2 and r.link.scan_at == 26150
+    r.advance(19800)
+    assert r.link.scan_starts == 2
+    r.advance(100)
+    assert r.link.scan_starts == 3 and r.link.scan_at == 46150
+
+    # roam_scan_min_ms holds a periodic scan: a 5 s period with a 10 s minimum scans every 10 s
+    r = roam_rig(roam_rssi_dbm=0, roam_scan_ms=5000)
+    r.advance(5100)
+    assert r.link.scan_at == 6150
+    r.advance(9800)
+    assert r.link.scan_starts == 1
+    r.advance(200)
+    assert r.link.scan_starts == 2 and r.link.scan_at == 16150
+    r.advance(10000)
+    assert r.link.scan_starts == 3 and r.link.scan_at == 26150
+
+
+def test_S54_roam_scope():
+    # ROAM_LIST: another network of the list, stronger by the margin: the move to it
+    r = roam_rig(THREE, roam_scope=w.ROAM_LIST)
+    r.link.add_ap("NetB", -60, 5, False, 3)
+    r.advance(2500)
+    check_roam_event(r, "NetB", 5)
+    assert latest(r, w.EVENT_DISCONNECTED).ssid == "NetA"
+    joined_ap(r, 1, "NetB", 5, 3)
+    assert r.link.joined[1] == ("NetB", "pass-b") and r.status()["ssid"] == "NetB"
+
+    # ROAM_SAME_SSID (the default) ignores the other networks
+    r = roam_rig(THREE)
+    r.link.add_ap("NetB", -50, 5, False, 3)
+    r.advance(2500)
+    assert r.link.scan_starts == 1 and r.link.joins == 1
+
+    # A pinned other network only through its pin
+    r = roam_rig([("NetA", "pass-a"), ("NetB", "pass-b", ap(9)), ("NetC", None)],
+                 roam_scope=w.ROAM_LIST)
+    r.link.add_ap("NetB", -50, 5, False, 3)
+    r.link.add_ap("NetB", -60, 9, False, 4)
+    r.advance(2500)
+    joined_ap(r, 1, "NetB", 9, 4)
+
+    # An open network only through its open access points
+    r = roam_rig(THREE, roam_scope=w.ROAM_LIST)
+    r.link.add_ap("NetC", -50, 6, False, 1)
+    r.link.add_ap("NetC", -65, 7, True, 2)
+    r.advance(2500)
+    joined_ap(r, 1, "NetC", 7, 2)
+    assert r.link.joined[1] == ("NetC", None)
+
+    # Ties: the earlier network (whatever the entries' order), then the earlier entry
+    r = roam_rig(THREE, roam_scope=w.ROAM_LIST)
+    r.link.add_ap("NetC", -60, 6, True, 1)
+    r.link.add_ap("NetB", -60, 5, False, 2)
+    r.advance(2500)
+    joined_ap(r, 1, "NetB", 5, 2)
+    r = roam_rig(THREE, roam_scope=w.ROAM_LIST)
+    r.link.add_ap("NetA", -60, 3, False, 1)
+    r.link.add_ap("NetA", -60, 2, False, 2)
+    r.advance(2500)
+    joined_ap(r, 1, "NetA", 3, 1)
+
+    # A cooling network is never chosen: NetA cools after its failed join, NetB connects, and
+    # NetA's stronger access point is skipped
+    clock = Clock(1000)
+    link = FakeRoamLink([], clock)
+    r = Rig(link=link, clock=clock, networks=THREE,
+            **roam_config(roam_scope=w.ROAM_LIST, cooldown_ms=600000, cooldown_failures=1))
+    r.link.log = r.log
+    fail_table(r)
+    r.fail = {"NetA": w.AUTH_FAILED}
+    r.join_now()
+    assert r.last_event().id == w.EVENT_FAILED
+    r.fail = {}
+    run_until_join(r)
+    assert r.link.joined[1][0] == "NetB"
+    r.set_link(w.LINK_UP)
+    r.advance(60)
+    assert r.state() == w.CONNECTED and net(r, 0)["cooling"]
+    r.link.add_ap("NetA", -40, 7, False, 1)
+    r.advance(2500)
+    assert r.link.scan_starts == 1 and r.link.joins == 2
+
+
+def test_S55_failed_roam():
+    # The roam's join fails (AUTH_FAILED): FAILED names the target's network; the next join is
+    # a plain retry of the network left, by SSID; neither network's cooldown count moves. In
+    # rounds (cooldowns) and without them
+    rounds = {"roam_scope": w.ROAM_LIST, "cooldown_ms": 600000, "cooldown_failures": 1}
+    r = roam_rig(THREE, **rounds)
+    r.link.add_ap("NetB", -60, 5, False, 3)
+    r.fail = {"NetB": w.AUTH_FAILED}
+    r.advance(2300)
+    ev = r.last_event()
+    assert ev.id == w.EVENT_FAILED and ev.reason == w.AUTH_FAILED and ev.ssid == "NetB"
+    assert r.status()["failure_ssid"] == "NetB"
+    assert net(r, 1) == {"failures": 0, "cooling": False, "cooldown_left_ms": 0}
+    assert r.counter("cooldowns") == 0 and not r.mgr._roam_join
+    r.fail = {}
+    run_until_join(r)
+    joined_ssid(r, 2, "NetA")
+    assert net(r, 0)["failures"] == 0
+    r = roam_rig(THREE, roam_scope=w.ROAM_LIST)  # ORDER without rounds
+    r.link.add_ap("NetB", -60, 5, False, 3)
+    r.fail = {"NetB": w.AUTH_FAILED}
+    r.advance(2300)
+    assert r.last_event().id == w.EVENT_FAILED
+    r.fail = {}
+    run_until_join(r)
+    joined_ssid(r, 2, "NetA")
+
+    # That retry failing too: the normal rules (the next network, the cooldown count)
+    r = roam_rig(THREE, **rounds)
+    r.link.add_ap("NetB", -60, 5, False, 3)
+    r.fail = {"NetB": w.AUTH_FAILED}
+    roam_until_joining(r)
+    r.fail["NetA"] = w.AUTH_FAILED  # the roam's join on
+    r.advance(100)
+    assert r.last_event().id == w.EVENT_FAILED and r.last_event().ssid == "NetB"
+    run_until_join(r)
+    joined_ssid(r, 2, "NetA")
+    r.advance(60)
+    assert r.last_event().id == w.EVENT_FAILED
+    assert net(r, 0)["cooling"] and r.counter("cooldowns") == 1
+    run_until_join(r)
+    assert r.link.joined[3][0] != "NetA"
+
+    # A timed-out roam join (JOIN_TIMEOUT) falls back the same way; its timeout runs from the
+    # join_bssid() call, which waited 200 ms for the old association to go
+    r = roam_rig()
+    r.link.add_ap("NetA", -60, 2, False, 11)
+    r.link.leaving_after_leave = True
+    roam_until_joining(r)
+    commit = latest(r, w.EVENT_JOINING).tick
+    r.link.leaving_after_leave = False
+    hold_while_leaving(r, 200)
+    r.set_link(w.LINK_DOWN)
+    poll_until(r, "joins")
+    k = r.link.joins - 1
+    assert fake_ticks_diff(r.join_at[k], commit) >= 200
+    joined_ap(r, k, "NetA", 2, 11)
+    r.advance(fake_ticks_diff(r.join_at[k] + 19950, r.clock.t))
+    assert r.state() == w.JOINING
+    wait_never_zero(r, 40)
+    r.advance(60)
+    ev = r.last_event()
+    assert ev.id == w.EVENT_FAILED and ev.reason == w.JOIN_TIMEOUT
+    assert fake_ticks_diff(ev.tick, r.join_at[k]) == 20000
+    run_until_join(r)
+    joined_ssid(r, k + 1, "NetA")
+
+    # The owed join waits while the link reads LINK_LEAVING, and at leave_timeout_ms (300)
+    # joins anyway
+    r = roam_rig()
+    r.link.add_ap("NetA", -60, 2, False, 11)
+    r.link.leaving_after_leave = True
+    roam_until_joining(r)
+    commit = latest(r, w.EVENT_JOINING).tick
+    joins = r.link.joins
+    r.link.leaving_after_leave = False
+    hold_while_leaving(r, 290)
+    poll_until(r, "joins")
+    assert r.link.joins == joins + 1 and fake_ticks_diff(r.join_at[-1], commit) == 300
+
+    # join_bssid() returning False: leave() and FAILED with DRIVER_ERROR, then the fallback
+    r = roam_rig()
+    r.link.add_ap("NetA", -60, 2, False, 11)
+    roam_until_joining(r)
+    r.link.join_ok = False
+    leaves = r.link.leaves
+    poll_until(r, "joins")
+    r.advance(10)
+    assert r.last_event().id == w.EVENT_FAILED and r.last_event().reason == w.DRIVER_ERROR
+    assert r.link.leaves == leaves + 1
+    r.link.join_ok = True
+    run_until_join(r)
+    joined_ssid(r, r.link.joins - 1, "NetA")
+
+    # The failed target is skipped by the next 5 roam scans, then chosen again; the next roam
+    # scan waits out roam_scan_min_ms from the failed roam's scan
+    r = roam_rig(roam_scan_min_ms=3000)
+    r.link.add_ap("NetA", -60, 2, False, 11)
+    roam_until_joining(r)
+    r.fail = {"NetA": w.AUTH_FAILED}  # the roam's join on
+    commit = r.link.scan_at
+    r.advance(100)
+    assert r.last_event().id == w.EVENT_FAILED
+    r.fail = {}
+    run_until_join(r)
+    r.set_link(w.LINK_UP)
+    r.advance(60)
+    assert r.state() == w.CONNECTED
+    poll_until(r, "scan_starts")
+    assert fake_ticks_diff(r.link.scan_at, commit) >= 3000
+    for _ in range(4):
+        poll_until(r, "scan_starts")
+    r.advance(100)
+    assert (r.counter("roam_scans"), r.counter("roams")) == (6, 1)
+    poll_until(r, "scan_starts")
+    r.advance(100)
+    assert r.counter("roams") == 2
+    check_roam_event(r, "NetA", 2)
+
+    # A change of networks during the roam's JOINING: NETWORK_CHANGED, and the next failure
+    # follows the normal rules on the new list
+    r = roam_rig()
+    r.link.add_ap("NetA", -60, 2, False, 11)
+    r.link.leaving_after_leave = True
+    roam_until_joining(r)
+    assert r.mgr.set_networks(THREE)
+    r.set_link(w.LINK_DOWN)
+    r.link.leaving_after_leave = False
+    r.advance(60)
+    assert not r.mgr._roam_join and latest(r, w.EVENT_NETWORK_CHANGED) is not None
+    run_until_join(r)
+    k = r.link.joins - 1
+    joined_ssid(r, k, "NetA")
+    fail_and_rejoin(r)
+    joined_ssid(r, k + 1, "NetB")
+
+    # The link drops during a roam scan: the driver's row wins, the scan is forgotten
+    r = roam_rig()
+    r.link.scan_answer = w.SCAN_RUNNING
+    r.advance(2200)
+    assert r.mgr._roam_scanning
+    r.set_link(w.LINK_DOWN)
+    r.advance(60)
+    assert r.last_event().reason == w.LINK_LOST and not r.mgr._roam_scanning
+
+    # LINK_INTERRUPTED during a roam scan, then back: the next roam scan's start is refused
+    # (the link's old scan runs on), and retried a check later; the waits are never 0
+    r = roam_rig(roam_scan_min_ms=1000)
+    r.link.scan_answer = w.SCAN_RUNNING
+    r.advance(2200)
+    assert r.mgr._roam_scanning
+    r.set_link(w.LINK_JOINING)
+    r.advance(60)
+    assert r.state() == w.RECOVERING and not r.mgr._roam_scanning
+    r.set_link(w.LINK_UP)
+    r.link.scan_start_ok = False
+    r.link.scan_answer = w.SCAN_DONE
+    r.advance(60)
+    assert r.state() == w.CONNECTED
+    poll_until(r, "scan_starts")  # refused
+    refused = r.link.scan_at
+    assert not r.mgr._roam_scanning
+    wait_never_zero(r, 900)
+    r.link.scan_start_ok = True
+    poll_until(r, "scan_starts")
+    assert fake_ticks_diff(r.link.scan_at, refused) == 1000 and r.mgr._roam_scanning
+
+    # NO_TRAFFIC with roaming on: the same rejoin as ever
+    r = roam_rig()
+    no_traffic_now(r)
+
+
+def test_S55_roam_and_probes():
+    # A probe and a roam scan due at the same poll: the scan first; the probe starts at the poll
+    # that reads the scan's end, never while it runs
+    r = roam_rig(probe=True, roam_rssi_dbm=0, roam_scan_ms=2000, health_period_ms=2000,
+                 health_timeout_ms=300)
+    r.link.probe_answer = w.PROBE_OK
+    r.link.scan_answer = w.SCAN_RUNNING
+    r.advance(2100)
+    assert r.link.scan_starts == 1 and r.link.scan_at == 3150 and r.link.probe_starts == 0
+    wait_never_zero(r, 1000)
+    assert r.link.probe_starts == 0  # the probe's due passed: held by the scan
+    r.link.scan_answer = w.SCAN_DONE
+    r.advance(50)
+    assert r.link.probe_starts == 1 and r.logged("scan", "probe")
+
+    # A probe in flight holds a roam scan until it ends (its timeout); the wait is never 0
+    r = roam_rig(probe=True, roam_rssi_dbm=0, roam_scan_ms=1100, health_period_ms=1000,
+                 health_timeout_ms=300)
+    r.advance(1000)
+    assert r.link.probe_starts == 1 and r.link.probe_at == 2150
+    wait_never_zero(r, 250)  # asked at 2250, held by the probe until 2450
+    assert r.link.scan_starts == 0
+    r.advance(100)
+    assert r.link.scan_starts == 1 and r.link.scan_at == 2450
+
+    # The minimum already passed, a probe in flight: the request waits for the probe (its
+    # timeout), the waits never 0. Weak reads every 300 ms: a scan at 1750; the probe at 2150
+    # (900 ms timeout); asked at 2350, the minimum (500 ms) passed: held until 3050
+    r = roam_rig(probe=True, roam_check_ms=300, roam_scan_min_ms=500, health_period_ms=1000,
+                 health_timeout_ms=900)
+    r.advance(1200)
+    assert r.link.scan_starts == 1 and r.link.scan_at == 1750 and r.link.probe_at == 2150
+    wait_never_zero(r, 650)
+    assert r.link.scan_starts == 1
+    r.advance(100)
+    assert r.link.scan_starts == 2 and r.link.scan_at == 3050
+
+
+class FakeBssidLink(FakeLink):
+    """FakeLink with join_bssid() but no scan."""
+
+    def join_bssid(self, ssid, password, bssid, channel):
+        return self.join(ssid, password)
+
+
+def test_S56_roam_config():
+    clock = Clock(1000)
+
+    def manager(link, **config):
+        return w.OWLink(link, "NetA", "pass-a", now_ms=clock.now, ticks_diff=fake_ticks_diff,
+                        **config)
+
+    def roam_rejects(link, **config):
+        try:
+            manager(link, **config)
+        except ValueError:
+            return True
+        return False
+
+    # Off by default, and with both triggers 0 whatever the rest says
+    assert not roam_rejects(FakeLink([]), roam_check_ms=0, roam_scan_min_ms=0, roam_margin_db=255)
+    assert not manager(FakeLink([])).status()["roam_on"]
+    on = roam_config()
+    assert manager(FakePinLink([]), **on).status()["roam_on"]
+
+    # ValueError: a positive or out-of-range roam_rssi_dbm, roam_check_ms 0 with the weak
+    # trigger, a timer above 2^28 ms, roam_margin_db above 255, roam_scope 2, roaming with
+    # scan_timeout_ms 0 (each trigger)
+    pin = FakePinLink([])
+    assert roam_rejects(pin, **dict(on, roam_rssi_dbm=1))
+    assert roam_rejects(pin, **dict(on, roam_rssi_dbm=-32769))
+    assert roam_rejects(pin, **dict(on, roam_rssi_dbm=True))
+    assert roam_rejects(pin, **dict(on, roam_check_ms=0))
+    assert not roam_rejects(pin, **dict(on, roam_check_ms=0, roam_rssi_dbm=0, roam_scan_ms=1000))
+    for name in ("roam_check_ms", "roam_scan_ms", "roam_scan_min_ms"):
+        assert roam_rejects(pin, **dict(on, **{name: (1 << 28) + 1})), name
+        assert roam_rejects(pin, **dict(on, **{name: -1})), name
+    assert roam_rejects(pin, **dict(on, roam_margin_db=256))
+    assert roam_rejects(pin, **dict(on, roam_scope=2))
+    assert roam_rejects(pin, roam_scope=2)  # roaming off: checked all the same
+    assert roam_rejects(pin, **dict(on, scan_timeout_ms=0))
+    assert roam_rejects(pin, **dict(on, scan_timeout_ms=0, roam_rssi_dbm=0, roam_scan_ms=1000))
+    assert not roam_rejects(pin, **dict(on, scan_timeout_ms=0, roam_rssi_dbm=0))
+
+    # A link without the scan, or without join_bssid(): ValueError (the board links can't roam)
+    assert roam_rejects(FakeBssidLink([]), **on)
+    assert roam_rejects(FakeScanLink([]), **on)
+    assert roam_rejects(FakeScanLink([]), roam_scan_ms=1000)
+    assert getattr(w.Cyw43Link, "scan_start", None) is None
+    assert getattr(w.Esp32Link, "scan_start", None) is None
+
+
+def test_S57_roam_reason_from_link():
+    # A link's reading with reason ROAMING is taken as one without a reason: FAILED is
+    # CONNECT_FAILED while joining and LINK_LOST after; JOINING at the join timeout is
+    # JOIN_TIMEOUT; nothing is counted under ROAMING
+    r = Rig()
+    r.join_now()
+    r.set_link(w.LINK_FAILED, w.ROAMING, 7)
+    r.advance(60)
+    assert r.last_event().reason == w.CONNECT_FAILED
+    r = Rig()
+    r.connect_now()
+    r.set_link(w.LINK_FAILED, w.ROAMING, 7)
+    r.advance(60)
+    assert r.last_event().reason == w.LINK_LOST
+    r = Rig()
+    r.join_now()
+    r.set_link(w.LINK_JOINING, w.ROAMING, 7)
+    r.advance(20000)
+    assert r.last_event().reason == w.JOIN_TIMEOUT
+    assert r.counter("failures_by_reason")[w.ROAMING] == 0
+    assert w.REASON_NAMES[w.ROAMING] == "ROAMING" and len(w.REASON_NAMES) == 13
+    assert w.reason_hint(w.ROAMING) is None
+
+
+def test_C09_status_roaming():
+    # The Roaming line with roaming on: the roams and roam scans so far; none with it off
+    r = roam_rig()
+    assert "Roaming     : 0 roams, 0 scans" in w.status_lines(r.mgr)
+    r.link.add_ap("NetA", -60, 2, False, 11)
+    r.advance(2500)
+    assert "Roaming     : 1 roams, 1 scans" in w.status_lines(r.mgr)
+    r = Rig()
+    r.connect_now()
+    assert not any(line.startswith("Roaming") for line in w.status_lines(r.mgr))
+
+
+def test_C08_history_lines_roam():
+    # A roam in the history lines: DISCONNECTED with ROAMING (code 0), then JOINING naming the
+    # access point it targets, with ROAMING
+    r = roam_rig()
+    r.mgr.set_history(8)
+    r.link.add_ap("NetA", -60, 2, False, 11)
+    r.advance(2500)
+    lines = w.history_lines(r.mgr)
+    assert any(line.endswith(" s ago: DISCONNECTED NetA, ROAMING (code 0)") for line in lines)
+    assert any(line.endswith(" s ago: JOINING NetA (02:00:00:00:00:02), ROAMING")
+               for line in lines), lines
+
+
 def main():
     failures = 0
     tests = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_")]

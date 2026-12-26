@@ -1,7 +1,7 @@
 /**
  * @file owlink_select.h
  * @brief Internal to owlink.c: the choice of the next network with a policy (OWLINK_SELECT_*),
- *        prefer_last or cooldowns, in rounds that try each network once.
+ *        prefer_last or cooldowns, in rounds that try each network once; roaming's candidate.
  *
  * Only the polling task calls these. The choice runs outside the lock (its fields are the
  * poller's own); the cooldown slots are written only under the lock, read by the poller
@@ -46,6 +46,10 @@ bool owlink_select_wants_scan(const owlink_t *m, uint64_t now);
 /** The network to join next (owlink_select_prepare() called before), and its target in
  *  join_has_bssid / join_bssid / join_channel (a pin, or with scan_bssid the scan's). */
 uint8_t owlink_select_next(owlink_t *m, uint64_t now);
+
+/** After a roam scan: the strongest candidate reading at least roam_margin_db above @p rssi_dbm
+ *  (the current access point, @p bssid, never one) set as the join's target; false: none. */
+bool owlink_select_roam(owlink_t *m, int16_t rssi_dbm, const uint8_t bssid[6], uint64_t now);
 
 /** Free every cooldown slot. */
 void owlink_select_slots_init(owlink_t *m);

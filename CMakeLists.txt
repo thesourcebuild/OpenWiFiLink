@@ -137,6 +137,7 @@ add_library(owlink STATIC
   src/owlink_history.c
   src/owlink_map.c
   src/owlink_radio.c
+  src/owlink_roam.c
   src/owlink_scan.c
   src/owlink_select.c
   src/owlink_status.c)

@@ -43,11 +43,12 @@ STATE_NAMES = ("IDLE", "STARTING", "JOINING", "CONNECTED", "RECOVERING", "BACKOF
                "SCANNING")
 
 # Reasons, kept apart from the state
+# (ROAMING: a move to a stronger access point, never a failure)
 (NONE, AUTH_FAILED, AP_NOT_FOUND, ASSOC_FAILED, CONNECT_FAILED, DHCP_TIMEOUT, JOIN_TIMEOUT,
- LINK_LOST, IP_LOST, RECOVERY_TIMEOUT, DRIVER_ERROR, NO_TRAFFIC) = range(12)
+ LINK_LOST, IP_LOST, RECOVERY_TIMEOUT, DRIVER_ERROR, NO_TRAFFIC, ROAMING) = range(13)
 REASON_NAMES = ("NONE", "AUTH_FAILED", "AP_NOT_FOUND", "ASSOC_FAILED", "CONNECT_FAILED",
                 "DHCP_TIMEOUT", "JOIN_TIMEOUT", "LINK_LOST", "IP_LOST", "RECOVERY_TIMEOUT",
-                "DRIVER_ERROR", "NO_TRAFFIC")
+                "DRIVER_ERROR", "NO_TRAFFIC", "ROAMING")
 
 # A link's reading: (link, reason, raw code)
 # LINK_LEAVING: the link's leave() of an association hasn't finished (its disassociation not
@@ -69,6 +70,10 @@ _EVENT_STATES = (STARTING, JOINING, CONNECTED, RECOVERING, BACKOFF, STARTING, ST
 # How the next network is chosen (select=): list order (the default); a scan first, then the
 # networks seen strongest first, or in list order; the unseen ones (hidden too) after them
 SELECT_ORDER, SELECT_STRONGEST, SELECT_SEEN = range(3)
+
+# Where roaming may move (roam_scope=): another access point of the network in use (the
+# default), or also another network of the list that isn't cooling
+ROAM_SAME_SSID, ROAM_LIST = range(2)
 
 # A link's scan_poll(): running, done (its results count) or failed
 SCAN_RUNNING, SCAN_DONE, SCAN_FAILED = range(3)
@@ -99,7 +104,8 @@ class Event:
       EVENT_NETWORK_CHANGED (set_network() / set_networks() carried out while running:
       STARTING, on the new list) or EVENT_SCANNING (a scan before choosing the network)
     - reason: FAILED: the failure; LINK_INTERRUPTED: LINK_LOST (the driver rejoins) or
-      IP_LOST (DHCP renews); DISCONNECTED: the reason of the event that follows
+      IP_LOST (DHCP renews); JOINING: ROAMING for a roam's join; DISCONNECTED: the reason of
+      the event that follows
     - raw: FAILED (and the DISCONNECTED before it): the platform's own code
     - retry_ms: FAILED: time until the next attempt
     - connection: CONNECTED: the connection's number, for report_no_traffic() and
@@ -161,6 +167,10 @@ _SLOT_FREE = 0xFF
 # wrap (the C uint32_t), applied to every number since Python integers don't wrap
 _HISTORY_MAX = 65535
 _NUMBER_MASK = 0xFFFFFFFF
+# Roaming: the weak RSSI reads in a row that ask for a roam scan, and the roam scans that skip
+# a failed roam's target
+_ROAM_WEAK_READS = 2
+_ROAM_AVOID_SCANS = 5
 
 # The clocks (the long clock, the ms in the state) take in the ticks at least this often, so
 # a ticks_diff() over the ticks since is always in range
@@ -790,7 +800,11 @@ class OWLink:
 
     cooldown_ms (0: off; at most 2^28 ms) skips a network for that long after
     cooldown_failures failed joins in a row, while another network is available.
-    scan_bssid needs a link that scans: on Cyw43Link and Esp32Link it does nothing."""
+    scan_bssid needs a link that scans: on Cyw43Link and Esp32Link it does nothing.
+
+    Roaming (roam_rssi_dbm below 0, or roam_scan_ms) moves to an access point that reads
+    roam_margin_db stronger, found by a scan while connected; it needs a link that scans and
+    joins a BSSID, so Cyw43Link and Esp32Link raise ValueError then."""
 
     def __init__(self, link, ssid=None, password=None, poll_period_ms=50, start_timeout_ms=5000,
                  join_timeout_ms=20000, recovery_timeout_ms=20000, backoff_base_ms=1000,
@@ -799,7 +813,9 @@ class OWLink:
                  leave_timeout_ms=300, select=SELECT_ORDER, prefer_last=False,
                  scan_timeout_ms=10000, health_period_ms=0, health_timeout_ms=5000,
                  health_failures=2, health_target=(0, 0, 0, 0), scan_bssid=False,
-                 cooldown_ms=0, cooldown_failures=3):
+                 cooldown_ms=0, cooldown_failures=3, roam_rssi_dbm=0, roam_check_ms=5000,
+                 roam_scan_ms=0, roam_scan_min_ms=60000, roam_margin_db=8,
+                 roam_scope=ROAM_SAME_SSID):
         if networks is None:
             _check_credentials(ssid, password)
             networks = ((ssid, password, None),)
@@ -815,8 +831,10 @@ class OWLink:
             raise ValueError("the link has part of scan_start() / scan_poll() / scan_entry()")
         if select not in (SELECT_ORDER, SELECT_STRONGEST, SELECT_SEEN):
             raise ValueError("select is SELECT_ORDER, SELECT_STRONGEST or SELECT_SEEN")
-        if select != SELECT_ORDER and not 0 < scan_timeout_ms <= _MAX_TIMER_MS:
-            raise ValueError("scan_timeout_ms from 1 to 2^28 ms with a policy that scans")
+        roam_on = roam_rssi_dbm != 0 or roam_scan_ms != 0
+        if (select != SELECT_ORDER or roam_on) and not 0 < scan_timeout_ms <= _MAX_TIMER_MS:
+            raise ValueError("scan_timeout_ms from 1 to 2^28 ms with a policy that scans, or "
+                             "roaming")
         for value in (poll_period_ms, start_timeout_ms, join_timeout_ms, recovery_timeout_ms,
                       backoff_base_ms):
             if value <= 0:
@@ -855,6 +873,19 @@ class OWLink:
         self._can_join_bssid = getattr(link, "join_bssid", None) is not None
         if scan_bssid and not self._can_join_bssid:
             raise ValueError("scan_bssid with a link that can't join a BSSID")
+        if type(roam_rssi_dbm) is not int or not -32768 <= roam_rssi_dbm <= 0:
+            raise ValueError("roam_rssi_dbm from -32768 to 0 (off)")
+        for value in (roam_check_ms, roam_scan_ms, roam_scan_min_ms):
+            if not 0 <= value <= _MAX_TIMER_MS:
+                raise ValueError("roam_check_ms, roam_scan_ms, roam_scan_min_ms from 0 to 2^28 ms")
+        if roam_rssi_dbm and not roam_check_ms:
+            raise ValueError("with roam_rssi_dbm on: roam_check_ms from 1 to 2^28 ms")
+        if not 0 <= roam_margin_db <= 255:
+            raise ValueError("roam_margin_db from 0 to 255")
+        if roam_scope not in (ROAM_SAME_SSID, ROAM_LIST):
+            raise ValueError("roam_scope is ROAM_SAME_SSID or ROAM_LIST")
+        if roam_on and (not scan_methods or not self._can_join_bssid):
+            raise ValueError("roaming with a link that can't scan or join a BSSID")
         self._check_pins(networks)
         self.link = link
         self._networks = networks       # (ssid, password, bssid or None), validated, frozen
@@ -899,6 +930,33 @@ class OWLink:
         self.cooldown_failures = cooldown_failures
         # Each tracked network's failed joins in a row and cooldown, until on the long clock
         self._slots = [[_SLOT_FREE, 0, False, False, False, 0] for _ in range(_COOLDOWN_SLOTS)]
+        self.roam_rssi_dbm = roam_rssi_dbm
+        self.roam_check_ms = roam_check_ms
+        self.roam_scan_ms = roam_scan_ms
+        self.roam_scan_min_ms = roam_scan_min_ms
+        self.roam_margin_db = roam_margin_db
+        self.roam_scope = roam_scope
+        # Roaming in CONNECTED (the C owlink_roam.c): each timer on the ticks of its base and
+        # within 2^28 ms of it (small ints); the latest roam scan on the long clock
+        self._roam_scanning = False   # a roam scan runs
+        self._roam_asked = False      # a roam scan asked for, not yet started
+        self._roam_weak = 0           # weak RSSI reads in a row
+        self._roam_scan_tick = 0      # the roam scan's start
+        self._roam_check_tick = 0     # the RSSI is read roam_check_ms after this
+        self._roam_period_tick = 0    # the periodic scan is due roam_scan_ms after this
+        self._roam_retry_on = False   # a refused start, retried _roam_retry_ms after
+        self._roam_retry_tick = 0
+        self._roam_retry_ms = 0
+        self._roam_min_on = False     # a request held _roam_min_left ms after _roam_min_tick
+        self._roam_min_tick = 0
+        self._roam_min_left = 0
+        self._roam_last_scan_ms = None  # the long clock at the latest roam scan's start
+        self._roam_avoid = None       # a failed roam's target, skipped by the next roam scans
+        self._roam_avoid_scans = 0
+        self._roam_join = False       # the JOINING in progress is a roam's
+        self._roam_join_owed = False  # its join_bssid() waits for the old association to go
+        self._roam_from = 0           # the network the roam left
+        self._roam_join_tick = 0      # its join_bssid() call
         self._now = now_ms or time.ticks_ms
         self._ticks_diff = ticks_diff or time.ticks_diff
         self._rand32 = rand32 or _urandom32
@@ -923,7 +981,7 @@ class OWLink:
             "join_attempts": 0, "join_successes": 0, "failures": 0, "disconnects": 0,
             "radio_restarts": 0, "failures_by_reason": [0] * len(REASON_NAMES),
             "last_connect_ms": None, "probes": 0, "probe_failures": 0, "probes_skipped": 0,
-            "cooldowns": 0, "events": 0,
+            "cooldowns": 0, "events": 0, "roams": 0, "roam_scans": 0,
         }
         self._connection = 0          # the latest entry to CONNECTED's number (0: none yet)
         self._traffic_report = None   # the application's latest traffic report
@@ -1117,6 +1175,7 @@ class OWLink:
             "networks_cooling": sum(1 for slot in self._slots
                                     if slot[0] != _SLOT_FREE and slot[2] and slot[5] > now),
             "history_capacity": self._history_capacity, "history_count": self._history_count,
+            "roam_on": self._roam_on(),
         }
 
     def info(self):
@@ -1148,13 +1207,24 @@ class OWLink:
         self._state = _EVENT_STATES[event_id]
         self._in_state_ms = 0
         counters = self.counters
+        # A roam's JOINING sets these; every other transition clears them
+        roam_failed = self._roam_join and event_id == EVENT_FAILED
+        self._roam_join = False
+        self._roam_join_owed = False
         if from_state == CONNECTED:
             counters["disconnects"] += 1
             self._health_leave()
+            self._roam_leave()
         if event_id == EVENT_JOINING:
             # The network the join started on (the same one in list order), tried in this
-            # round; a plain retry is used up
+            # round; a plain retry is used up. A roam's (reason ROAMING) remembers the network
+            # it left, and owes its join_bssid() until the old association has gone.
             counters["join_attempts"] += 1
+            if reason == ROAMING:
+                counters["roams"] += 1
+                self._roam_join = True
+                self._roam_join_owed = True
+                self._roam_from = self._network_index
             self._network_index = self._join_index
             self._mark(self._join_index)
             self._plain_retry = False
@@ -1167,6 +1237,7 @@ class OWLink:
                 self._restartable = 0
             self._connection = 1 if self._connection >= _CONNECTION_MAX else self._connection + 1
             self._health_enter(tick)  # the first probe a period from now
+            self._roam_enter(tick)    # and roaming's first checks
             self._new_round()  # a new round, this network tried in it
             self._mark(self._network_index)
             self._slot_reset(self._network_index, True)
@@ -1190,10 +1261,20 @@ class OWLink:
             counters["failures"] += 1
             counters["failures_by_reason"][reason] += 1
             self._failure_network = self._network_index
-            if self._count_failure(from_state, reason, now):
+            if not roam_failed and self._count_failure(from_state, reason, now):
                 counters["cooldowns"] += 1
             moves = from_state == JOINING or reason == NO_TRAFFIC
-            if self._rounds():
+            if roam_failed:
+                # A failed roam, never counted towards a cooldown: its target is skipped by
+                # the next roam scans, and the next join is a plain retry of the network it
+                # left, by SSID (or its pin), as after a drop
+                self._roam_avoid = self._join_bssid
+                self._roam_avoid_scans = _ROAM_AVOID_SCANS
+                self._network_index = self._roam_from
+                if self._rounds():
+                    self._order_next = self._roam_from
+                    self._plain_retry = True
+            elif self._rounds():
                 # In rounds the next join chooses: list order would go on from _order_next,
                 # and a failure after a connection (not NO_TRAFFIC) retries this network.
                 # STARTING's and SCANNING's leave _order_next.
@@ -1346,23 +1427,78 @@ class OWLink:
                     best = slot
         return self._order_next % len(self._networks) if best is None else best[0]
 
+    def _pinned_entry(self, entry, index, pin):
+        """Scan entry is pinned network index's access point: its pin, the SSID the
+        network's or hidden."""
+        return bytes(entry["bssid"]) == pin and entry["ssid"] in (self._networks[index][0], "")
+
+    def _bssid_entry(self, entry, index):
+        """Scan entry is an access point of network index a join can target by BSSID: the
+        network's SSID, a usable BSSID, open or secured as the network is ("" either).
+        scan_bssid's rule, and roaming's."""
+        ssid, password, _ = self._networks[index]
+        if password is None:
+            open_ok = entry["open"]
+        elif password == "":
+            open_ok = True
+        else:
+            open_ok = not entry["open"]
+        return entry["ssid"] == ssid and _bssid_usable(entry["bssid"]) and open_ok
+
     def _entry_is(self, entry, index):
         """Whether scan entry is an eligible access point of network index: its pinned BSSID
         (the SSID the network's, or hidden); with scan_bssid one a join can target, open or
         secured as the network is ("" either); else the same SSID."""
-        ssid, password, pin = self._networks[index]
-        same_ssid = entry["ssid"] == ssid
+        pin = self._networks[index][2]
         if pin is not None:
-            return bytes(entry["bssid"]) == pin and (same_ssid or entry["ssid"] == "")
+            return self._pinned_entry(entry, index, pin)
         if self.scan_bssid:
-            if password is None:
-                open_ok = entry["open"]
-            elif password == "":
-                open_ok = True
-            else:
-                open_ok = not entry["open"]
-            return same_ssid and _bssid_usable(entry["bssid"]) and open_ok
-        return same_ssid
+            return self._bssid_entry(entry, index)
+        return entry["ssid"] == self._networks[index][0]
+
+    def _roam_entry(self, cooling, entry, index, current):
+        """Scan entry of network index is a roam candidate: of the network in use unless it is
+        pinned; with ROAM_LIST also of another network not cooling (a pinned one only through
+        its pin); never the current access point, nor a failed roam's target while its scans
+        last."""
+        pin = self._networks[index][2]
+        if index == self._network_index:
+            eligible = pin is None and self._bssid_entry(entry, index)
+        elif self.roam_scope == ROAM_LIST and index not in cooling:
+            eligible = (self._pinned_entry(entry, index, pin) if pin is not None
+                        else self._bssid_entry(entry, index))
+        else:
+            eligible = False
+        bssid = bytes(entry["bssid"])
+        return (eligible and bssid != current and
+                not (self._roam_avoid_scans and bssid == self._roam_avoid))
+
+    def _select_roam(self, rssi, current, now):
+        """After a roam scan: the strongest candidate reading at least roam_margin_db above
+        rssi (ties: the earlier network, then the earlier entry), set as the join's target;
+        False when none."""
+        cooling = self._cooling_now(now)
+        floor = rssi + self.roam_margin_db
+        best = None
+        best_index = 0
+        i = 0
+        while i < _SELECT_ENTRIES_MAX:
+            entry = self.link.scan_entry(i)
+            if entry is None:
+                break
+            for n in range(len(self._networks)):
+                if (self._roam_entry(cooling, entry, n, current) and entry["rssi_dbm"] >= floor
+                        and (best is None or entry["rssi_dbm"] > best["rssi_dbm"] or
+                             (entry["rssi_dbm"] == best["rssi_dbm"] and n < best_index))):
+                    best = entry
+                    best_index = n
+            i += 1
+        if best is None:
+            return False
+        self._join_index = best_index
+        self._join_bssid = bytes(best["bssid"])
+        self._join_channel = best["channel"]
+        return True
 
     def _target(self, index, use_scan):
         """The join's target for network index: its pin, or with scan_bssid its strongest
@@ -1566,7 +1702,7 @@ class OWLink:
     @staticmethod
     def _failed_reason(reading, joining):
         reason = reading[1]
-        if reason == NONE or not 0 <= reason < len(REASON_NAMES):
+        if reason in (NONE, ROAMING) or not 0 <= reason < len(REASON_NAMES):
             return CONNECT_FAILED if joining else LINK_LOST
         if joining and reason == LINK_LOST:
             return CONNECT_FAILED  # no link existed yet
@@ -1575,7 +1711,7 @@ class OWLink:
     def _join_timeout_reason(self, reading):
         if reading[0] == LINK_NO_IP:
             return DHCP_TIMEOUT
-        if reading[1] != NONE:
+        if reading[1] not in (NONE, ROAMING):
             return self._failed_reason(reading, True)  # met while the platform retries
         return JOIN_TIMEOUT
 
@@ -1636,15 +1772,40 @@ class OWLink:
             self._fail(DRIVER_ERROR, reading[2])
         return False
 
+    def _join_elapsed(self, tick):
+        """Ms a join has run at tick: since JOINING was entered, or for a roam's join since
+        its join_bssid() call."""
+        if self._roam_join:
+            return max(0, self._ticks_diff(tick, self._roam_join_tick))
+        return self._elapsed(tick)
+
+    def _roam_join_now(self):
+        """A roam's owed join: join_bssid() to the target _select_roam() chose, its timeout
+        timed from the call's return; one that can't start is a driver error, as any join's."""
+        self._roam_join_owed = False
+        ssid, password, _ = self._networks[self._join_index]
+        started = self.link.join_bssid(ssid, password, self._join_bssid, self._join_channel)
+        self._roam_join_tick = self._now()
+        if not started:
+            self.link.leave()
+            self._fail(DRIVER_ERROR, 0)
+
     def _step_joining(self, tick):
-        reading = self._leaving_is_down(self.link.read())
+        reading = self.link.read()
+        if self._roam_join_owed:
+            # A roam's join waits while the link reads LINK_LEAVING, at most leave_timeout_ms
+            # after the commit; no other row applies before its call
+            if not self._join_waits(reading, self._elapsed(tick)):
+                self._roam_join_now()
+            return
+        reading = self._leaving_is_down(reading)
         link = reading[0]
         if link == LINK_UP:
             self._transition(EVENT_CONNECTED)
         elif link == LINK_FAILED:
             self.link.leave()
             self._fail(self._failed_reason(reading, True), reading[2])
-        elif self._elapsed(tick) >= self.join_timeout_ms:
+        elif self._join_elapsed(tick) >= self.join_timeout_ms:
             self.link.leave()
             self._fail(self._join_timeout_reason(reading), reading[2])
         elif link == LINK_OFF:
@@ -1688,8 +1849,157 @@ class OWLink:
             # UP, but the application's check or the probes saw no traffic: rejoin
             self.link.leave()
             self._fail(NO_TRAFFIC, 0)
+        elif self._roam_step(tick):
+            # UP, and roaming chose a stronger access point (the join's target is set): leave,
+            # then JOINING with ROAMING, its join_bssid() owed until the old association went
+            self.link.leave()
+            self._transition(EVENT_JOINING, ROAMING)
+        elif not self._roam_scanning:
+            self._health_start(tick)  # UP, staying: the next probe when due (never mid-scan)
+
+    # ---- Roaming (the C owlink_roam.c) ----
+
+    def _roam_on(self):
+        return self.roam_rssi_dbm != 0 or self.roam_scan_ms != 0
+
+    def _roam_enter(self, tick):
+        """CONNECTED entered: each trigger's first due a period from tick."""
+        self._roam_leave()
+        self._roam_check_tick = tick
+        self._roam_period_tick = tick
+
+    def _roam_leave(self):
+        """CONNECTED left: a roam scan forgotten (the link abandons it on leave() or join())."""
+        self._roam_scanning = False
+        self._roam_asked = False
+        self._roam_weak = 0
+        self._roam_retry_on = False
+        self._roam_min_on = False
+
+    def _roam_ask(self, tick):
+        """A roam scan asked for: the rest of roam_scan_min_ms since the latest roam scan,
+        read once from the long clock, then timed on the ticks."""
+        if self._roam_asked:
+            return
+        self._roam_asked = True
+        if self._roam_last_scan_ms is not None:
+            left = self.roam_scan_min_ms - (self._clock_at(tick) - self._roam_last_scan_ms)
+            if left > 0:
+                self._roam_min_on = True
+                self._roam_min_tick = tick
+                self._roam_min_left = left
+
+    def _roam_held(self, tick):
+        """A hold on the scan asked for still runs: roam_scan_min_ms, a refused start's retry,
+        or a probe in flight (a scan can delay its reply). Holds that passed are dropped."""
+        if self._roam_min_on and not (0 <= self._ticks_diff(tick, self._roam_min_tick) <
+                                      self._roam_min_left):
+            self._roam_min_on = False
+        if self._roam_retry_on and not (0 <= self._ticks_diff(tick, self._roam_retry_tick) <
+                                        self._roam_retry_ms):
+            self._roam_retry_on = False
+        return self._roam_min_on or self._roam_retry_on or self._probing
+
+    def _roam_start(self, tick):
+        """Start the roam scan (stamped after scan_start() returns), the next periodic one a
+        period after it; a refused start is retried a check later (the poll period with only
+        the periodic trigger on), still asked for."""
+        if self.link.scan_start():
+            start = self._now()
+            self._roam_scanning = True
+            self._roam_asked = False
+            self._roam_weak = 0
+            self._roam_retry_on = False
+            self._roam_min_on = False
+            self._roam_scan_tick = start
+            self._roam_period_tick = start
+            self._roam_last_scan_ms = self._clock_at(start)
+            self.counters["roam_scans"] += 1
         else:
-            self._health_start(tick)  # UP, staying: the next probe when it is due
+            self._roam_retry_on = True
+            self._roam_retry_tick = tick
+            self._roam_retry_ms = self.roam_check_ms if self.roam_rssi_dbm else self.poll_period_ms
+
+    def _roam_decide(self, tick):
+        """After a scan that reported SCAN_DONE: the current RSSI and BSSID (without either no
+        move), then _select_roam()'s candidate. Each decision counts down the avoided BSSID."""
+        info = self.link.info()
+        rssi = info.get("rssi")
+        bssid = info.get("bssid")
+        move = False
+        if rssi is not None and bssid:
+            move = self._select_roam(rssi, bytes(bssid), self._clock_at(tick))
+        if self._roam_avoid_scans > 0:
+            self._roam_avoid_scans -= 1
+        return move
+
+    def _roam_step(self, tick):
+        """Roaming's check on a poll that reads UP and makes no other transition: True when a
+        move is chosen. A scan in progress first; else the weak-signal read when due (an RSSI
+        below roam_rssi_dbm twice in a row asks for a scan), the periodic trigger, and a scan
+        asked for once no hold remains."""
+        if not self._roam_on():
+            return False
+        if self._roam_scanning:
+            scan = self.link.scan_poll()
+            if scan == SCAN_DONE:
+                self._roam_scanning = False
+                return self._roam_decide(tick)
+            if scan == SCAN_FAILED or not (0 <= self._ticks_diff(tick, self._roam_scan_tick) <
+                                           self.scan_timeout_ms):
+                self._roam_scanning = False  # failed, or timed out: no move
+            return False
+        if self.roam_rssi_dbm and not (0 <= self._ticks_diff(tick, self._roam_check_tick) <
+                                       self.roam_check_ms):
+            rssi = self.link.info().get("rssi")
+            if rssi is not None and rssi < self.roam_rssi_dbm:
+                if self._roam_weak < 255:
+                    self._roam_weak += 1
+            else:
+                self._roam_weak = 0
+            if self._roam_weak >= _ROAM_WEAK_READS:
+                self._roam_ask(tick)
+            self._roam_check_tick = tick
+        if self.roam_scan_ms and not (0 <= self._ticks_diff(tick, self._roam_period_tick) <
+                                      self.roam_scan_ms):
+            self._roam_ask(tick)
+            self._roam_period_tick = tick
+        if self._roam_asked and not self._roam_held(tick):
+            self._roam_start(tick)
+        return False
+
+    def _connected_left(self, tick):
+        """Ms to the earliest of roaming's next deadline and the health probe's (held while
+        a roam scan runs); poll_period_ms when neither has one sooner."""
+        diff = self._ticks_diff
+        left = self.poll_period_ms
+        if self._roam_on():
+            if self._roam_scanning:
+                left = min(left, self.scan_timeout_ms - diff(tick, self._roam_scan_tick))
+            else:
+                if self.roam_rssi_dbm:
+                    left = min(left, self.roam_check_ms - diff(tick, self._roam_check_tick))
+                if self.roam_scan_ms:
+                    left = min(left, self.roam_scan_ms - diff(tick, self._roam_period_tick))
+                if self._roam_asked:
+                    # The scan asked for starts at the latest of its holds
+                    hold = None
+                    if self._roam_min_on:
+                        hold = self._roam_min_left - diff(tick, self._roam_min_tick)
+                    if self._roam_retry_on:
+                        h = self._roam_retry_ms - diff(tick, self._roam_retry_tick)
+                        hold = h if hold is None else max(hold, h)
+                    if self._probing:
+                        h = self.health_timeout_ms - diff(tick, self._probe_tick)
+                        hold = h if hold is None else max(hold, h)
+                    if hold is not None:
+                        left = min(left, hold)
+        if self.health_period_ms and not self._roam_scanning:
+            if self._probing:
+                left = min(left, self.health_timeout_ms - diff(tick, self._probe_tick))
+            else:
+                left = min(left, self.health_period_ms - diff(tick, self._health_tick))
+        return left
 
     # ---- The health probes (the C owlink_health.c) ----
 
@@ -1795,6 +2105,10 @@ class OWLink:
         state = self._state
         if state == STARTING:
             timeout = self.leave_timeout_ms if join_deferred else self.start_timeout_ms
+        elif state == JOINING and self._roam_join_owed:
+            timeout = self.leave_timeout_ms  # the owed join's leave deadline
+        elif state == JOINING and self._roam_join:
+            return max(0, min(self.poll_period_ms, self.join_timeout_ms - self._join_elapsed(tick)))
         elif state == JOINING:
             timeout = self.join_timeout_ms
         elif state == RECOVERING:
@@ -1805,13 +2119,9 @@ class OWLink:
             timeout = self._backoff_ms
             if join_deferred:
                 timeout += self.leave_timeout_ms
-        elif state == CONNECTED and self.health_period_ms:
-            # The probe's deadline, or the next probe
-            if self._probing:
-                left = self.health_timeout_ms - self._ticks_diff(tick, self._probe_tick)
-            else:
-                left = self.health_period_ms - self._ticks_diff(tick, self._health_tick)
-            return max(0, min(self.poll_period_ms, left))
+        elif state == CONNECTED and (self.health_period_ms or self._roam_on()):
+            # Roaming's next deadline, or the probe's (its timeout, or the next probe)
+            return max(0, self._connected_left(tick))
         else:
             return self.poll_period_ms
         return max(0, min(self.poll_period_ms, timeout - self._elapsed(tick)))
@@ -1912,6 +2222,9 @@ def status_lines(wifi):
     if st["cooldown_on"]:
         lines.append("Cooldown    : %d cooling, %d cooldowns" % (
             st["networks_cooling"], counters["cooldowns"]))
+    if st["roam_on"]:
+        lines.append("Roaming     : %d roams, %d scans" % (counters["roams"],
+                                                         counters["roam_scans"]))
     if st["state"] == BACKOFF:
         retry = st["next_retry_ms"]
         lines.append("Next retry  : in %d.%d s" % (retry // 1000, (retry % 1000) // 100))

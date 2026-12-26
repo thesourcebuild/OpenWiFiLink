@@ -190,32 +190,47 @@ static bool select_bssid_usable(const uint8_t addr[6])
   return (any != 0U) && ((addr[0] & 1U) == 0U);
 }
 
+/* Scan result @p entry is pinned network @p index's access point: its pin, the SSID the
+ * network's or hidden. */
+static bool select_pinned_entry(const owlink_t *m, const owlink_scan_entry_t *entry, uint8_t index,
+                                const uint8_t *pin)
+{
+  return (memcmp(entry->bssid, pin, sizeof(entry->bssid)) == 0) &&
+         ((strcmp(entry->ssid, select_network(m, index)->ssid) == 0) || (entry->ssid[0] == '\0'));
+}
+
+/* Scan result @p entry is an access point of network @p index a join can target by BSSID: the
+ * network's SSID, a usable BSSID, open or secured as the network is ("" either). scan_bssid's
+ * rule, and roaming's. */
+static bool select_bssid_entry(const owlink_t *m, const owlink_scan_entry_t *entry, uint8_t index)
+{
+  const owlink_network_t *network = select_network(m, index);
+  bool open_ok = (network->password == NULL)  ? entry->open
+                 : (network->password[0] == '\0') ? true
+                                                   : !entry->open;
+
+  return (strcmp(entry->ssid, network->ssid) == 0) && select_bssid_usable(entry->bssid) && open_ok;
+}
+
 /* Whether scan result @p entry is an eligible access point of network @p index: its pinned
  * BSSID (the SSID the network's, or hidden); with scan_bssid one a join can target, open or
  * secured as the network is ("" either); else the same SSID. */
 static bool select_entry_is(const owlink_t *m, const owlink_scan_entry_t *entry, uint8_t index)
 {
-  const owlink_network_t *network = select_network(m, index);
   const uint8_t *pin = select_pin(m, index);
-  bool same_ssid = strcmp(entry->ssid, network->ssid) == 0;
   bool eligible;
 
   if (pin != NULL)
   {
-    eligible = (memcmp(entry->bssid, pin, sizeof(entry->bssid)) == 0) &&
-               (same_ssid || (entry->ssid[0] == '\0'));
+    eligible = select_pinned_entry(m, entry, index, pin);
   }
   else if (m->cfg.scan_bssid)
   {
-    bool open_ok = (network->password == NULL)  ? entry->open
-                   : (network->password[0] == '\0') ? true
-                                                     : !entry->open;
-
-    eligible = same_ssid && select_bssid_usable(entry->bssid) && open_ok;
+    eligible = select_bssid_entry(m, entry, index);
   }
   else
   {
-    eligible = same_ssid;
+    eligible = strcmp(entry->ssid, select_network(m, index)->ssid) == 0;
   }
 
   return eligible;
@@ -300,6 +315,77 @@ static uint8_t select_from_scan(const owlink_t *m, const uint8_t *cooling, bool 
   }
 
   return found ? best : select_first_available(m, cooling, 0U);
+}
+
+/* Scan result @p entry of network @p index is a roam candidate: of the network in use unless it
+ * is pinned; with OWLINK_ROAM_LIST also of another network not in the cooldowns @p cooling (a
+ * pinned one only through its pin); never the current access point @p current, nor the BSSID
+ * a failed roam targeted while its scans last. */
+static bool select_roam_entry(const owlink_t *m, const uint8_t *cooling,
+                              const owlink_scan_entry_t *entry, uint8_t index,
+                              const uint8_t current[6])
+{
+  const uint8_t *pin = select_pin(m, index);
+  bool eligible;
+
+  if (index == m->network_index)
+  {
+    eligible = (pin == NULL) && select_bssid_entry(m, entry, index);
+  }
+  else if ((m->cfg.roam_scope == (uint8_t)OWLINK_ROAM_LIST) && !select_bit(cooling, index))
+  {
+    eligible = (pin != NULL) ? select_pinned_entry(m, entry, index, pin)
+                             : select_bssid_entry(m, entry, index);
+  }
+  else
+  {
+    eligible = false;
+  }
+
+  return eligible && (memcmp(entry->bssid, current, sizeof(entry->bssid)) != 0) &&
+         !((m->roam_avoid_scans != 0U) &&
+           (memcmp(entry->bssid, m->roam_avoid_bssid, sizeof(entry->bssid)) == 0));
+}
+
+bool owlink_select_roam(owlink_t *m, int16_t rssi_dbm, const uint8_t bssid[6], uint64_t now)
+{
+  uint8_t cooling[OWLINK_SELECT_BITS];
+  int32_t floor = (int32_t)rssi_dbm + (int32_t)m->cfg.roam_margin_db;
+  owlink_scan_entry_t entry;
+  owlink_scan_entry_t best;
+  uint8_t best_index = 0U;
+  bool found = false;
+  uint16_t i = 0U;
+  uint8_t n;
+
+  select_cooling_now(m, now, cooling);
+  (void)memset(&best, 0, sizeof(best));
+  while ((i < OWLINK_SELECT_ENTRIES_MAX) && m->port.scan_entry(m->port.ctx, i, &entry))
+  {
+    for (n = 0U; n < m->network_count; n++)
+    {
+      /* The strongest; ties: the earlier network, then the earlier entry. */
+      if (select_roam_entry(m, cooling, &entry, n, bssid) &&
+          ((int32_t)entry.rssi_dbm >= floor) &&
+          (!found || (entry.rssi_dbm > best.rssi_dbm) ||
+           ((entry.rssi_dbm == best.rssi_dbm) && (n < best_index))))
+      {
+        found = true;
+        best = entry;
+        best_index = n;
+      }
+    }
+    i++;
+  }
+  if (found)
+  {
+    m->join_index = best_index;
+    m->join_has_bssid = true;
+    (void)memcpy(m->join_bssid, best.bssid, sizeof(m->join_bssid));
+    m->join_channel = best.channel;
+  }
+
+  return found;
 }
 
 bool owlink_select_rounds(const owlink_t *m)

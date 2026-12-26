@@ -278,6 +278,7 @@ static int s_flips;        /* T02: link changes made by flipper */
 static owlink_link_t s_link; /* the fake port's link reading */
 static uint32_t s_rand;
 static uint32_t s_probe_reads; /* T02: probe_read() calls */
+static uint32_t s_scans;       /* T02: scan_start() calls */
 
 static owlink_event_id_t s_event_id[MAX_EVENTS];
 static uint64_t s_event_ms[MAX_EVENTS];
@@ -410,6 +411,15 @@ static bool fp_join(void *ctx, const char *ssid, const char *password)
   return true;
 }
 
+/* join_bssid(): as join() (T02's roams). */
+static bool fp_join_bssid(void *ctx, const char *ssid, const char *password,
+                          const uint8_t bssid[6], uint8_t channel)
+{
+  (void)bssid;
+  (void)channel;
+  return fp_join(ctx, ssid, password);
+}
+
 static void fp_leave(void *ctx)
 {
   (void)ctx;
@@ -455,18 +465,31 @@ static uint32_t fp_rand32(void *ctx)
   return r;
 }
 
+/* The current access point at -80 dBm, for roaming's decisions. */
 static void fp_info(void *ctx, owlink_info_t *out)
 {
   (void)ctx;
   not_under_lock();
   memset(out, 0, sizeof(*out));
+  out->has_rssi = true;
+  out->rssi_dbm = -80;
+  out->has_bssid = true;
+  out->bssid[0] = 0x02U;
+  out->bssid[5] = 0x09U;
 }
 
-/* The scan: always done, NetA at -60 and NetB at -50 (T02 joins the stronger). */
+/* The scan: done at once (the port's hook wakes the poller, as a port does on its scan's end),
+ * NetA (secured) and NetB (open) each through one access point; NetB the stronger (T02 joins
+ * it). Every other scan they read stronger than the current access point by the roaming
+ * margin, so a roam comes now and then. */
 static bool fp_scan_start(void *ctx)
 {
   (void)ctx;
   not_under_lock();
+  test_lock_take();
+  s_scans++;
+  test_lock_give();
+  ext_wake();
   return true;
 }
 
@@ -480,15 +503,28 @@ static owlink_scan_poll_t fp_scan_poll(void *ctx)
 static bool fp_scan_entry(void *ctx, uint16_t index, owlink_scan_entry_t *out)
 {
   bool found = index < 2U;
+  bool strong;
 
   (void)ctx;
   not_under_lock();
+  test_lock_take();
+  strong = (s_scans % 2U) == 0U;
+  test_lock_give();
   if (found)
   {
     memset(out, 0, sizeof(*out));
     (void)snprintf(out->ssid, sizeof(out->ssid), "%s", (index == 0U) ? "NetA" : "NetB");
+    out->bssid[0] = 0x02U;
     out->bssid[5] = (uint8_t)index;
-    out->rssi_dbm = (index == 0U) ? (int16_t)-60 : (int16_t)-50;
+    out->open = (index == 1U);
+    if (strong)
+    {
+      out->rssi_dbm = (index == 0U) ? (int16_t)-60 : (int16_t)-50;
+    }
+    else
+    {
+      out->rssi_dbm = (index == 0U) ? (int16_t)-95 : (int16_t)-90;
+    }
   }
   return found;
 }
@@ -550,6 +586,7 @@ static void fresh_manager(bool health)
   port.scan_entry = fp_scan_entry;
   port.probe_start = fp_probe_start;
   port.probe_read = fp_probe_read;
+  port.join_bssid = fp_join_bssid;
   CHECK(owlink_config_defaults(&cfg) == OWLINK_OK);
   cfg.poll_period_ms = POLL_PERIOD_MS;
   cfg.select = (uint8_t)OWLINK_SELECT_STRONGEST; /* a scan with the requester's two networks */
@@ -560,6 +597,10 @@ static void fresh_manager(bool health)
     cfg.cooldown_ms = 300U; /* every counted failure a short cooldown */
     cfg.cooldown_failures = 1U;
     cfg.join_timeout_ms = 15U; /* a join that outlasts two flips fails, on any host's timing */
+    cfg.roam_scan_ms = 1U;     /* a roam scan every 1 ms while connected, to any network */
+    cfg.roam_scan_min_ms = 1U;
+    cfg.roam_scope = (uint8_t)OWLINK_ROAM_LIST;
+    cfg.scan_timeout_ms = 5U; /* the poll that reads a scan's end comes soon: nothing wakes it */
   }
 
   set_link(OWLINK_LINK_DOWN);
@@ -661,7 +702,9 @@ static void status_reader(void)
         (first.cooling != (first.cooldown_left_ms != 0U)) || (first.cooldown_left_ms > 300U) ||
         ((second_result != OWLINK_OK) && (second_result != OWLINK_ERR_NO_ENTRY)) ||
         (second.cooldown_left_ms > 300U) || (st.history_capacity != 8U) ||
-        (st.history_count > st.history_capacity) || !history_ok)
+        (st.history_count > st.history_capacity) || !history_ok || !st.roam_on ||
+        (st.counters.roams > st.counters.roam_scans) ||
+        (st.counters.roams > st.counters.join_attempts))
     {
       s_status_bad++;
     }
@@ -724,14 +767,16 @@ static void requester(void)
 /* The driver's side: the link flips, and the port's hook wakes the poller each time. */
 static void flipper(void)
 {
-  /* FAILED: a join that fails counts towards a cooldown. */
-  static const owlink_link_t links[5] = {OWLINK_LINK_UP, OWLINK_LINK_NO_IP, OWLINK_LINK_DOWN,
+  /* FAILED: a join that fails counts towards a cooldown. UP twice: a connection lasts two
+   * flips, long enough for a roam scan and its decision. */
+  static const owlink_link_t links[6] = {OWLINK_LINK_UP,      OWLINK_LINK_UP,
+                                         OWLINK_LINK_NO_IP,   OWLINK_LINK_DOWN,
                                          OWLINK_LINK_JOINING, OWLINK_LINK_FAILED};
   unsigned int i = 0U;
 
   while (!stop_requested())
   {
-    set_link(links[i % 5U]);
+    set_link(links[i % 6U]);
     ext_wake();
     test_lock_take();
     s_flips++;
@@ -892,9 +937,10 @@ static void test_T02_stress(void)
   test_lock_give();
   CHECK(owlink_get_status(&s_wifi, &st) == OWLINK_OK);
   printf("  %d lock takes, %d polls, %d status reads, %d requests, %d flips, %d events, "
-         "%lu cooldowns\n",
+         "%lu cooldowns, %lu roam scans, %lu roams\n",
          takes, polls, status_reads, requests, flips, event_count(),
-         (unsigned long)st.counters.cooldowns);
+         (unsigned long)st.counters.cooldowns, (unsigned long)st.counters.roam_scans,
+         (unsigned long)st.counters.roams);
   /* Each thread worked through the manager: every request kind once, every link twice. */
   CHECK(polls > 10);
   CHECK(status_reads > 10);

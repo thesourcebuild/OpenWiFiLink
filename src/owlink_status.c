@@ -156,6 +156,12 @@ static void owlink_emit_status(const owlink_t *m, const owlink_status_t *st, owl
                    (unsigned int)st->networks_cooling, (unsigned long)st->counters.cooldowns);
     emit(ctx, line);
   }
+  if (st->roam_on)
+  {
+    (void)snprintf(line, sizeof(line), "Roaming     : %lu roams, %lu scans",
+                   (unsigned long)st->counters.roams, (unsigned long)st->counters.roam_scans);
+    emit(ctx, line);
+  }
   if (st->counters.lock_failures > 0U)
   {
     (void)snprintf(line, sizeof(line), "Lock        : %lu failures",

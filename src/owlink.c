@@ -18,6 +18,7 @@
 #include "owlink_history.h"
 #include "owlink_internal.h"
 #include "owlink_radio.h"
+#include "owlink_roam.h"
 #include "owlink_scan.h"
 #include "owlink_select.h"
 
@@ -29,6 +30,9 @@
 #define OWLINK_TRAFFIC_NONE 0U
 #define OWLINK_TRAFFIC_NO_TRAFFIC 1U
 #define OWLINK_TRAFFIC_OK 2U
+
+/* The roam scans that skip a failed roam's target. */
+#define OWLINK_ROAM_AVOID_SCANS 5U
 
 /*---------------------------------------------------------------------------------------
  * Helpers
@@ -105,6 +109,8 @@ bool owlink_poller_lock(owlink_t *m)
     m->probe_failures_unsaved = 0U;
     m->counters.probes_skipped += m->probes_skipped_unsaved;
     m->probes_skipped_unsaved = 0U;
+    m->counters.roam_scans += m->roam_scans_unsaved;
+    m->roam_scans_unsaved = 0U;
     if (m->cooldown_reset_unsaved)
     {
       owlink_select_reset(m, m->cooldown_reset_network, false);
@@ -269,18 +275,32 @@ static void owlink_account_locked(owlink_t *m, owlink_state_t from,
                                   owlink_event_id_t id, owlink_reason_t reason,
                                   int32_t raw, uint32_t retry_ms, uint64_t now)
 {
+  /* A roam's JOINING sets these; every other transition clears them. */
+  bool roam_failed = m->roam_join && (id == OWLINK_EVENT_FAILED);
+
+  m->roam_join = false;
+  m->roam_join_owed = false;
   if (from == OWLINK_STATE_CONNECTED)
   {
     m->counters.disconnects++;
     owlink_health_leave(m);
+    owlink_roam_leave(m);
   }
 
   switch (id)
   {
   case OWLINK_EVENT_JOINING:
     /* The network the join started on (the same one in list order), tried in this round; a
-     * plain retry is used up. */
+     * plain retry is used up. A roam's (reason ROAMING, also on a retried commit) remembers
+     * the network it left, and owes its join_bssid() until the old association has gone. */
     m->counters.join_attempts++;
+    if (reason == OWLINK_REASON_ROAMING)
+    {
+      m->counters.roams++;
+      m->roam_join = true;
+      m->roam_join_owed = true;
+      m->roam_from = m->network_index;
+    }
     m->network_index = m->join_index;
     owlink_select_mark(m, m->join_index);
     m->plain_retry = false;
@@ -296,8 +316,10 @@ static void owlink_account_locked(owlink_t *m, owlink_state_t from,
       m->restartable_failures = 0U;
     }
     m->connection = (m->connection == UINT32_MAX) ? 1U : (m->connection + 1U);
-    /* A new round, this network tried in it; the first health probe a period from now. */
+    /* A new round, this network tried in it; the first health probe a period from now, and
+     * roaming's first checks. */
     owlink_health_enter(m, now);
+    owlink_roam_enter(m, now);
     owlink_select_new_round(m);
     owlink_select_mark(m, m->network_index);
     owlink_select_reset(m, m->network_index, true);
@@ -333,11 +355,26 @@ static void owlink_account_locked(owlink_t *m, owlink_state_t from,
     m->counters.failures_by_reason[reason]++;
     m->has_failure_network = true;
     m->failure_network = m->network_index;
-    if (owlink_select_count_failure(m, from, reason, owlink_radio_restartable(reason), now))
+    if (!roam_failed &&
+        owlink_select_count_failure(m, from, reason, owlink_radio_restartable(reason), now))
     {
       m->counters.cooldowns++;
     }
-    if (owlink_select_rounds(m))
+    if (roam_failed)
+    {
+      /* A failed roam, never counted towards a cooldown: its target is skipped by the next roam
+       * scans, and the next join is a plain retry of the network it left, by SSID (or its
+       * pin), as after a drop. */
+      (void)memcpy(m->roam_avoid_bssid, m->join_bssid, sizeof(m->roam_avoid_bssid));
+      m->roam_avoid_scans = OWLINK_ROAM_AVOID_SCANS;
+      m->network_index = m->roam_from;
+      if (owlink_select_rounds(m))
+      {
+        m->order_next = m->roam_from;
+        m->plain_retry = true;
+      }
+    }
+    else if (owlink_select_rounds(m))
     {
       /* In rounds the next join chooses (owlink_select.c): list order would go on from
        * order_next, and a failure after a connection (not NO_TRAFFIC) retries this network.
@@ -628,13 +665,51 @@ static bool owlink_step_starting(owlink_t *m, uint64_t now)
   return join_deferred;
 }
 
+/* Milliseconds a join has run at clock @p now: since JOINING was entered, or for a roam's join
+ * since its join_bssid() call. */
+static uint64_t owlink_join_elapsed(const owlink_t *m, uint64_t now)
+{
+  uint64_t since = m->roam_join ? m->roam_join_ms : m->state_ms;
+
+  return (now > since) ? (now - since) : 0U;
+}
+
+/* A roam's owed join: join_bssid() to the target owlink_select_roam() chose, the join's timeout
+ * timed from the call's return; one that can't start is a driver error, as any join's. */
+static void owlink_roam_join(owlink_t *m)
+{
+  const owlink_network_t *network = owlink_network(m, m->join_index);
+  bool started;
+
+  m->roam_join_owed = false;
+  started = m->port.join_bssid(m->port.ctx, network->ssid, network->password, m->join_bssid,
+                               m->join_channel);
+  m->roam_join_ms = owlink_clock_now(m, owlink_now(m));
+  if (!started)
+  {
+    owlink_leave(m);
+    owlink_fail(m, OWLINK_REASON_DRIVER_ERROR, 0);
+  }
+}
+
 static void owlink_step_joining(owlink_t *m, uint64_t now)
 {
   owlink_link_status_t link;
+  bool owed_waits;
 
   owlink_radio_read(m, &link);
+  /* A roam's owed join waits while the link reads LEAVING, at most leave_timeout_ms after the
+   * commit; no other row applies before its call. */
+  owed_waits = m->roam_join_owed && owlink_radio_join_waits(m, &link, owlink_in_state(m, now));
   owlink_radio_leaving_is_down(&link);
-  if (link.link == OWLINK_LINK_UP)
+  if (m->roam_join_owed)
+  {
+    if (!owed_waits)
+    {
+      owlink_roam_join(m);
+    }
+  }
+  else if (link.link == OWLINK_LINK_UP)
   {
     (void)owlink_transition(m, OWLINK_EVENT_CONNECTED, OWLINK_REASON_NONE, 0, 0U);
   }
@@ -643,7 +718,7 @@ static void owlink_step_joining(owlink_t *m, uint64_t now)
     owlink_leave(m);
     owlink_fail(m, owlink_radio_failed_reason(&link, true), link.raw);
   }
-  else if (owlink_in_state(m, now) >= m->cfg.join_timeout_ms)
+  else if (owlink_join_elapsed(m, now) >= m->cfg.join_timeout_ms)
   {
     owlink_leave(m);
     owlink_fail(m, owlink_radio_timeout_reason(&link), link.raw);
@@ -752,10 +827,21 @@ static void owlink_step_connected(owlink_t *m, uint64_t now)
     owlink_leave(m);
     owlink_fail(m, OWLINK_REASON_NO_TRAFFIC, 0);
   }
+  else if (owlink_roam_step(m, now))
+  {
+    /* UP, and roaming chose a stronger access point (the join's target is set): leave, then
+     * JOINING with reason ROAMING, its join_bssid() owed until the old association has gone. */
+    owlink_leave(m);
+    (void)owlink_transition(m, OWLINK_EVENT_JOINING, OWLINK_REASON_ROAMING, 0, 0U);
+  }
+  else if (!owlink_roam_scanning(m))
+  {
+    /* UP, staying: the next health probe when it is due (never while a roam scan runs). */
+    owlink_health_start(m, now);
+  }
   else
   {
-    /* UP, staying: the next health probe when it is due. */
-    owlink_health_start(m, now);
+    /* UP, a roam scan running: the probe waits for its end. */
   }
 }
 
@@ -920,9 +1006,35 @@ static bool owlink_step(owlink_t *m, uint64_t now, bool run, bool change, bool *
   return !m->commit_pending;
 }
 
+/* The earliest of roaming's next deadline and the health probe's (held while a roam scan runs),
+ * into @p due; false when neither has one. */
+static bool owlink_connected_due(const owlink_t *m, uint64_t *due)
+{
+  uint64_t roam_due = 0U;
+  uint64_t health_due = 0U;
+  bool has_roam = owlink_roam_due(m, &roam_due);
+  bool has_health = !owlink_roam_scanning(m) && owlink_health_due(m, &health_due);
+
+  if (has_roam && (!has_health || (roam_due < health_due)))
+  {
+    *due = roam_due;
+  }
+  else if (has_health)
+  {
+    *due = health_due;
+  }
+  else
+  {
+    /* Neither: the poll period. */
+  }
+
+  return has_roam || has_health;
+}
+
 /* Use the state's deadline unless this step deferred a join: then the leave deadline
- * applies instead. A newly entered BACKOFF may already be due. In CONNECTED, the health
- * probe's (its timeout, or the next start). */
+ * applies instead. A newly entered BACKOFF may already be due. In JOINING after a roam, the
+ * owed join's leave deadline, then the join's from its call. In CONNECTED, roaming's and the
+ * health probe's (owlink_connected_due()). */
 static uint32_t owlink_next_wait(const owlink_t *m, uint64_t now, bool join_deferred)
 {
   uint32_t wait = m->cfg.poll_period_ms;
@@ -931,13 +1043,22 @@ static uint32_t owlink_next_wait(const owlink_t *m, uint64_t now, bool join_defe
   uint64_t elapsed;
   uint64_t due;
 
+  elapsed = owlink_in_state(m, now);
   switch (m->state)
   {
   case OWLINK_STATE_STARTING:
     timeout = join_deferred ? m->cfg.leave_timeout_ms : m->cfg.start_timeout_ms;
     break;
   case OWLINK_STATE_JOINING:
-    timeout = m->cfg.join_timeout_ms;
+    if (m->roam_join_owed)
+    {
+      timeout = m->cfg.leave_timeout_ms;
+    }
+    else
+    {
+      timeout = m->cfg.join_timeout_ms;
+      elapsed = owlink_join_elapsed(m, now);
+    }
     break;
   case OWLINK_STATE_RECOVERING:
     timeout = m->cfg.recovery_timeout_ms;
@@ -957,7 +1078,7 @@ static uint32_t owlink_next_wait(const owlink_t *m, uint64_t now, bool join_defe
     break;
   }
 
-  if ((m->state == OWLINK_STATE_CONNECTED) && owlink_health_due(m, &due))
+  if ((m->state == OWLINK_STATE_CONNECTED) && owlink_connected_due(m, &due))
   {
     if (now >= due)
     {
@@ -974,7 +1095,6 @@ static uint32_t owlink_next_wait(const owlink_t *m, uint64_t now, bool join_defe
   }
   else if (timed)
   {
-    elapsed = owlink_in_state(m, now);
     if (elapsed >= timeout)
     {
       wait = 0U;
@@ -1077,25 +1197,30 @@ static owlink_result_t owlink_check_port(const owlink_port_t *port)
 }
 
 /* No zero period, timeout or backoff base, a base at most the maximum, a jitter of at most
- * 100 %, a known policy, a scan timeout with a policy that scans, with health on a probe
- * timeout below the period and at least one failure, and with cooldowns on at least one
- * failure (else OWLINK_ERR_CONFIG). */
+ * 100 %, a known policy and roaming scope, a scan timeout with a policy that scans or with
+ * roaming on, with health on a probe timeout below the period and at least one failure, with
+ * cooldowns on at least one failure, and no positive roam_rssi_dbm, whose trigger needs a
+ * check period (else OWLINK_ERR_CONFIG). */
 static owlink_result_t owlink_check_config(const owlink_config_t *cfg)
 {
   owlink_result_t result = OWLINK_ERR_CONFIG;
   bool scans = (cfg->select == (uint8_t)OWLINK_SELECT_STRONGEST) ||
-               (cfg->select == (uint8_t)OWLINK_SELECT_SEEN);
+               (cfg->select == (uint8_t)OWLINK_SELECT_SEEN) || (cfg->roam_rssi_dbm != 0) ||
+               (cfg->roam_scan_ms != 0U);
   bool health_ok = (cfg->health_period_ms == 0U) ||
                    ((cfg->health_timeout_ms != 0U) &&
                     (cfg->health_timeout_ms < cfg->health_period_ms) &&
                     (cfg->health_failures != 0U));
+  bool roam_ok = (cfg->roam_rssi_dbm <= 0) &&
+                 ((cfg->roam_rssi_dbm == 0) || (cfg->roam_check_ms != 0U)) &&
+                 (cfg->roam_scope < (uint8_t)OWLINK_ROAM_COUNT);
 
   if ((cfg->poll_period_ms != 0U) && (cfg->start_timeout_ms != 0U) &&
       (cfg->join_timeout_ms != 0U) && (cfg->recovery_timeout_ms != 0U) &&
       (cfg->backoff_base_ms != 0U) && (cfg->backoff_base_ms <= cfg->backoff_max_ms) &&
       (cfg->jitter_pct <= 100U) && (cfg->select < (uint8_t)OWLINK_SELECT_COUNT) &&
       (!scans || (cfg->scan_timeout_ms != 0U)) && health_ok &&
-      ((cfg->cooldown_ms == 0U) || (cfg->cooldown_failures != 0U)))
+      ((cfg->cooldown_ms == 0U) || (cfg->cooldown_failures != 0U)) && roam_ok)
   {
     result = OWLINK_OK;
   }
@@ -1189,6 +1314,12 @@ owlink_result_t owlink_config_defaults(owlink_config_t *cfg)
     cfg->scan_bssid = false;
     cfg->cooldown_ms = 0U;
     cfg->cooldown_failures = 3U;
+    cfg->roam_rssi_dbm = 0;
+    cfg->roam_check_ms = 5000U;
+    cfg->roam_scan_ms = 0U;
+    cfg->roam_scan_min_ms = 60000U;
+    cfg->roam_margin_db = 8U;
+    cfg->roam_scope = (uint8_t)OWLINK_ROAM_SAME_SSID;
     result = OWLINK_OK;
   }
 
@@ -1196,9 +1327,10 @@ owlink_result_t owlink_config_defaults(owlink_config_t *cfg)
 }
 
 /* The common part of owlink_init() and owlink_init_networks(). It checks, in order: the
- * manager, the port, the configuration (@p cfg NULL: the defaults), health probes on a port
- * without them (OWLINK_ERR_UNSUPPORTED), then owlink_init()'s network @p single, or (@p single
- * NULL) the list @p networks of @p count. *m is written only when every check passed. */
+ * manager, the port, the configuration (@p cfg NULL: the defaults), health probes, scan_bssid
+ * or roaming on a port without them (OWLINK_ERR_UNSUPPORTED), then owlink_init()'s network
+ * @p single, or (@p single NULL) the list @p networks of @p count. *m is written only when
+ * every check passed. */
 static owlink_result_t owlink_init_manager(owlink_t *m, const owlink_port_t *port,
                                            const owlink_config_t *cfg,
                                            const owlink_network_t *single,
@@ -1220,9 +1352,11 @@ static owlink_result_t owlink_init_manager(owlink_t *m, const owlink_port_t *por
   }
   if ((result == OWLINK_OK) &&
       (((config.health_period_ms != 0U) && (port->probe_start == NULL)) ||
-       (config.scan_bssid && (port->join_bssid == NULL))))
+       (config.scan_bssid && (port->join_bssid == NULL)) ||
+       (((config.roam_rssi_dbm != 0) || (config.roam_scan_ms != 0U)) &&
+        ((port->scan_start == NULL) || (port->join_bssid == NULL)))))
   {
-    result = OWLINK_ERR_UNSUPPORTED; /* health probes, or scan_bssid, the port can't do */
+    result = OWLINK_ERR_UNSUPPORTED; /* health probes, scan_bssid or roaming the port can't do */
   }
   if (result == OWLINK_OK)
   {
@@ -1564,6 +1698,7 @@ owlink_result_t owlink_get_status(const owlink_t *m, owlink_status_t *out)
       out->cooldown_on = (m->cfg.cooldown_ms != 0U);
       out->history_capacity = m->history_capacity;
       out->history_count = m->history_count;
+      out->roam_on = owlink_roam_on(m);
       for (s = 0U; s < OWLINK_COOLDOWN_SLOTS; s++)
       {
         cooling_until[s] = m->cooldown[s].cooling ? m->cooldown[s].until_ms : 0U;
@@ -1766,7 +1901,7 @@ const char *owlink_reason_name(owlink_reason_t reason)
   static const char *const names[OWLINK_REASON_COUNT] = {
       "NONE", "AUTH_FAILED", "AP_NOT_FOUND", "ASSOC_FAILED",
       "CONNECT_FAILED", "DHCP_TIMEOUT", "JOIN_TIMEOUT", "LINK_LOST",
-      "IP_LOST", "RECOVERY_TIMEOUT", "DRIVER_ERROR", "NO_TRAFFIC"};
+      "IP_LOST", "RECOVERY_TIMEOUT", "DRIVER_ERROR", "NO_TRAFFIC", "ROAMING"};
   const char *name = "?";
 
   if ((unsigned int)reason < (unsigned int)OWLINK_REASON_COUNT) /* a negative value too */

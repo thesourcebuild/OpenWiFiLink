@@ -69,6 +69,7 @@ typedef enum
   OWLINK_REASON_DRIVER_ERROR,     /**< the driver refused a call or the interface went off */
   OWLINK_REASON_NO_TRAFFIC,       /**< the application saw no traffic on the connection
                                        (owlink_report_no_traffic()) */
+  OWLINK_REASON_ROAMING,          /**< a move to a stronger access point: never a failure */
   OWLINK_REASON_COUNT
 } owlink_reason_t;
 
@@ -144,6 +145,14 @@ typedef enum
   OWLINK_SELECT_SEEN,      /**< a scan first: the networks seen, in list order */
   OWLINK_SELECT_COUNT
 } owlink_select_t;
+
+/** Where roaming may move (owlink_config_t.roam_scope). docs/api.md#roaming */
+typedef enum
+{
+  OWLINK_ROAM_SAME_SSID = 0, /**< another access point of the network in use (the default) */
+  OWLINK_ROAM_LIST,          /**< also another network of the list that isn't cooling */
+  OWLINK_ROAM_COUNT
+} owlink_roam_t;
 
 /** Connection details for display. */
 typedef struct
@@ -234,6 +243,12 @@ typedef struct
    *  the choice skips it while another network is available. docs/api.md#cooldown */
   uint32_t cooldown_ms;
   uint8_t cooldown_failures; /**< failed joins in a row before a cooldown (3; 1 or more) */
+  int16_t roam_rssi_dbm;     /**< weak-signal roaming: RSSI below this twice (0: off; negative) */
+  uint32_t roam_check_ms;    /**< how often the RSSI is read for it (5000; not 0 with it on) */
+  uint32_t roam_scan_ms;     /**< roaming's periodic trigger: a roam scan this often (0: off) */
+  uint32_t roam_scan_min_ms; /**< the least time between two roam scans (60000) */
+  uint8_t roam_margin_db;    /**< a candidate reads at least this much stronger (8) */
+  uint8_t roam_scope;        /**< an owlink_roam_t: where roaming may move (SAME_SSID) */
 } owlink_config_t;
 
 /** Counters since owlink_init(). */
@@ -255,6 +270,8 @@ typedef struct
   uint32_t probes_skipped;  /**< health probes that couldn't be sent (no gateway, no buffer) */
   uint32_t cooldowns;       /**< cooldowns started (a network's failed joins in a row) */
   uint32_t events;          /**< events raised: the latest event's number (wraps at 2^32) */
+  uint32_t roams;           /**< roams started (moves to a stronger access point) */
+  uint32_t roam_scans;      /**< roam scans started */
 } owlink_counters_t;
 
 /** A consistent copy of the manager's status. Durations are 64-bit: the manager's clock runs
@@ -287,6 +304,7 @@ typedef struct
   uint8_t networks_cooling; /**< networks in a cooldown now */
   uint16_t history_capacity; /**< the event history's entries (0: off) */
   uint16_t history_count;    /**< the events it keeps now */
+  bool roam_on;              /**< roaming is on (roam_rssi_dbm or roam_scan_ms not 0) */
 } owlink_status_t;
 
 /** One network's failures and cooldown (owlink_get_network_state()). */
@@ -322,7 +340,7 @@ typedef enum
 typedef struct
 {
   owlink_event_id_t id;
-  /** FAILED: the failure. LINK_INTERRUPTED: LINK_LOST (rejoin) or IP_LOST (DHCP renews).
+  /** FAILED: the failure. LINK_INTERRUPTED: LINK_LOST or IP_LOST. JOINING: ROAMING for a roam.
    *  DISCONNECTED: the reason of the event after it (NONE before STOPPED). Else NONE. */
   owlink_reason_t reason;
   int32_t raw;       /**< FAILED (and the DISCONNECTED before it): the platform's code, else 0 */
@@ -450,6 +468,25 @@ typedef struct
   uint16_t history_capacity;      /* its entries; 0: off */
   uint16_t history_count;         /* the events kept */
   uint16_t history_next;          /* the slot the next event goes to */
+  /* The poller's own: roaming in CONNECTED (owlink_roam.c). */
+  bool roam_scanning;            /* a roam scan runs */
+  bool roam_asked;               /* a roam scan asked for, not yet started */
+  uint8_t roam_weak;             /* weak RSSI reads in a row */
+  uint64_t roam_scan_start_ms;   /* the clock when that scan started */
+  uint64_t roam_check_due_ms;    /* the next RSSI read */
+  uint64_t roam_periodic_due_ms; /* the next periodic roam scan */
+  bool has_roam_retry;           /* a refused start is retried at roam_retry_ms */
+  uint64_t roam_retry_ms;
+  bool has_roam_scan;            /* a roam scan started since owlink_init() */
+  uint64_t roam_last_scan_ms;    /* the clock at the latest one's start */
+  uint8_t roam_avoid_bssid[6];   /* a failed roam's target, skipped by the next roam scans */
+  uint8_t roam_avoid_scans;      /* roam scans left that skip it */
+  uint32_t roam_scans_unsaved;   /* counters.roam_scans' delta, stored at the next good take */
+  /* Set by the poller's commits (owlink.c): a roam's JOINING, and its owed join. */
+  bool roam_join;                /* the JOINING in progress is a roam's */
+  bool roam_join_owed;           /* its join_bssid() waits for the old association to go */
+  uint8_t roam_from;             /* the network the roam left */
+  uint64_t roam_join_ms;         /* the clock at its join_bssid() call */
 } owlink_t;
 
 /** Fill @p cfg with the documented defaults. docs/api.md#owlink_config_defaults */
