@@ -195,15 +195,16 @@ static int32_t rp2040_link_code(void)
  * not start it (cyw43_wifi_join() failed: CYW43shim.cpp, WiFiClass.cpp). The manager never
  * passes an open network here (the port sets no_open_networks); the check keeps the core's
  * strlen(NULL) out of reach regardless. */
-static bool rp2040_join(void *ctx, const char *ssid, const char *password)
+/* join() and join_bssid(): @p bssid NULL for any access point (the core copies it); the core
+ * takes no channel hint. */
+static bool rp2040_join_ap(const char *ssid, const char *password, const uint8_t *bssid)
 {
   bool started = false;
 
-  (void)ctx;
   rp2040_scan_abandon();
   if (password != NULL)
   {
-    started = (WiFi.beginNoBlock(ssid, rp2040_keep_password(password)) != WL_IDLE_STATUS);
+    started = (WiFi.beginNoBlock(ssid, rp2040_keep_password(password), bssid) != WL_IDLE_STATUS);
   }
   if (started)
   {
@@ -215,6 +216,20 @@ static bool rp2040_join(void *ctx, const char *ssid, const char *password)
   }
 
   return started;
+}
+
+static bool rp2040_join(void *ctx, const char *ssid, const char *password)
+{
+  (void)ctx;
+  return rp2040_join_ap(ssid, password, NULL);
+}
+
+static bool rp2040_join_bssid(void *ctx, const char *ssid, const char *password,
+                              const uint8_t bssid[6], uint8_t channel)
+{
+  (void)ctx;
+  (void)channel;
+  return rp2040_join_ap(ssid, password, bssid);
 }
 
 /* Leaving an association (the chip's link code JOIN): its disassociation event resets the
@@ -290,6 +305,14 @@ static void rp2040_info(void *ctx, owlink_info_t *out)
     out->rssi_dbm = (int16_t)WiFi.RSSI();
     out->has_channel = true;
     out->channel = (uint8_t)WiFi.channel();
+    /* Zeroed first: the core ignores its ioctl's result (lwIP_CYW43.cpp). */
+    uint8_t bssid[6] = {0U, 0U, 0U, 0U, 0U, 0U};
+    (void)WiFi.BSSID(bssid);
+    if (owlink_bssid_set(bssid))
+    {
+      out->has_bssid = true;
+      (void)memcpy(out->bssid, bssid, sizeof(out->bssid));
+    }
   }
 }
 
@@ -372,6 +395,7 @@ owlink_result_t owlink_arduino_port(owlink_port_t *port)
     port->scan_start = rp2040_scan_start;
     port->scan_poll = rp2040_scan_poll;
     port->scan_entry = rp2040_scan_entry;
+    port->join_bssid = rp2040_join_bssid;
 #if OWLINK_LWIP_PING_ON
     port->probe_start = rp2040_probe_start;
     port->probe_read = rp2040_probe_read;

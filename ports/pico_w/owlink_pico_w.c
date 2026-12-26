@@ -98,12 +98,13 @@ static void pico_scan_abandon_locked(void)
   }
 }
 
-static bool pico_join(void *ctx, const char *ssid, const char *password)
+/* join() and join_bssid(): @p bssid NULL for any access point; @p channel 0 for no hint. */
+static bool pico_join_ap(const char *ssid, const char *password, const uint8_t *bssid,
+                         uint8_t channel)
 {
   struct netif *netif = &cyw43_state.netif[CYW43_ITF_STA];
   bool started;
 
-  (void)ctx;
   /* A link still flagged up (the event didn't come within the manager's leave_timeout_ms):
    * take it down as the driver does on the event (cyw43_cb_tcpip_set_link_down()), so only
    * this join's link-up counts. Until then cyw43_tcpip_link_status() would still show the old
@@ -118,8 +119,21 @@ static bool pico_join(void *ctx, const char *ssid, const char *password)
   }
   cyw43_arch_lwip_end();
   /* Only starts the join: its progress shows in the link status. WPA2 AES (open when the
-   * password is NULL: the SDK picks the auth then). */
-  started = (cyw43_arch_wifi_connect_async(ssid, password, CYW43_AUTH_WPA2_AES_PSK) == 0);
+   * password is NULL). By BSSID the driver's own call, which takes the channel hint the arch
+   * helper doesn't pass. */
+  if (bssid == NULL)
+  {
+    started = (cyw43_arch_wifi_connect_async(ssid, password, CYW43_AUTH_WPA2_AES_PSK) == 0);
+  }
+  else
+  {
+    uint32_t hint = (channel != 0U) ? (uint32_t)channel : CYW43_CHANNEL_NONE;
+    uint32_t auth = (password != NULL) ? CYW43_AUTH_WPA2_AES_PSK : CYW43_AUTH_OPEN;
+
+    started = (cyw43_wifi_join(&cyw43_state, strlen(ssid), (const uint8_t *)ssid,
+                               (password != NULL) ? strlen(password) : 0U,
+                               (const uint8_t *)password, auth, bssid, hint) == 0);
+  }
   if (!started)
   {
     cyw43_arch_lwip_begin();
@@ -128,6 +142,19 @@ static bool pico_join(void *ctx, const char *ssid, const char *password)
   }
 
   return started;
+}
+
+static bool pico_join(void *ctx, const char *ssid, const char *password)
+{
+  (void)ctx;
+  return pico_join_ap(ssid, password, NULL, 0U);
+}
+
+static bool pico_join_bssid(void *ctx, const char *ssid, const char *password,
+                            const uint8_t bssid[6], uint8_t channel)
+{
+  (void)ctx;
+  return pico_join_ap(ssid, password, bssid, channel);
 }
 
 static void pico_leave(void *ctx)
@@ -192,6 +219,7 @@ static uint32_t pico_rand32(void *ctx)
 
 static void pico_info(void *ctx, owlink_info_t *out)
 {
+  uint8_t bssid[6] = {0U, 0U, 0U, 0U, 0U, 0U};
   const ip4_addr_t *addr;
   int32_t rssi = 0;
   int32_t code;
@@ -212,13 +240,23 @@ static void pico_info(void *ctx, owlink_info_t *out)
     out->ip[2] = ip4_addr3(addr);
     out->ip[3] = ip4_addr4(addr);
   }
-  cyw43_arch_lwip_end();
-
-  if (out->has_ip && (cyw43_wifi_get_rssi(&cyw43_state, &rssi) == 0))
+  /* The RSSI and the access point: ioctls, read under this lock only while the station is up.
+   * cyw43_deinit() (a radio restart) takes the same lock, so it can't come between the check
+   * and the reads, and no ioctl goes to a chip it powered off. */
+  if (out->has_ip && ((cyw43_state.itf_state & (1U << CYW43_ITF_STA)) != 0U))
   {
-    out->has_rssi = true;
-    out->rssi_dbm = (int16_t)rssi;
+    if (cyw43_wifi_get_rssi(&cyw43_state, &rssi) == 0)
+    {
+      out->has_rssi = true;
+      out->rssi_dbm = (int16_t)rssi;
+    }
+    if ((cyw43_wifi_get_bssid(&cyw43_state, bssid) == 0) && owlink_bssid_set(bssid))
+    {
+      out->has_bssid = true;
+      (void)memcpy(out->bssid, bssid, sizeof(out->bssid));
+    }
   }
+  cyw43_arch_lwip_end();
 }
 
 #if OWLINK_PICO_W_WAKE
@@ -450,6 +488,7 @@ owlink_result_t owlink_pico_w_port(owlink_port_t *port)
     port->scan_start = pico_scan_start;
     port->scan_poll = pico_scan_poll;
     port->scan_entry = pico_scan_entry;
+    port->join_bssid = pico_join_bssid;
 #if OWLINK_LWIP_PING_ON
 #if OWLINK_PICO_W_WAKE
     owlink_lwip_ping_setup(pico_ping_lock, pico_ping_unlock, pico_ping_notify, NULL);

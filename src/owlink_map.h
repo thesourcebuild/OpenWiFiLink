@@ -150,6 +150,9 @@ void owlink_icmp_echo_build(uint8_t out[OWLINK_ICMP_ECHO_SIZE], uint16_t id, uin
  *  @p seq. The type, id and sequence are checked, not the checksum. */
 bool owlink_icmp_echo_match(const uint8_t *packet, size_t len, uint16_t id, uint16_t seq);
 
+/** Whether a BSSID a driver gave is set: not six zero bytes (a failed read the ports zeroed). */
+bool owlink_bssid_set(const uint8_t bssid[6]);
+
 /** The UNO R4 bridge firmware, as its +FWVERSION answer tells it. */
 typedef enum
 {

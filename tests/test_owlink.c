@@ -77,6 +77,8 @@ typedef struct
   uint32_t connection;
   char ssid[OWLINK_SSID_MAX_LEN + 1U]; /* a copy: the event's ssid is valid during the call */
   uint32_t at;                          /* the fake clock when it came */
+  bool has_bssid;
+  uint8_t bssid[6];
 } event_t;
 
 #define MAX_EVENTS 512
@@ -86,6 +88,11 @@ typedef struct
 static char s_join_ssid[MAX_JOINS][OWLINK_SSID_MAX_LEN + 1U];
 static char s_join_password[MAX_JOINS][OWLINK_PASSWORD_MAX_LEN + 1U];
 static bool s_join_open[MAX_JOINS]; /* the password was NULL */
+/* S44 on: whether each join went through join_bssid(), and its access point and channel. */
+static bool s_join_pinned[MAX_JOINS];
+static uint8_t s_join_bssid[MAX_JOINS][6];
+static uint8_t s_join_channel[MAX_JOINS];
+static bool s_info_bssid; /* fp_info() reports the BSSID 02:11:22:33:44:55 */
 
 static owlink_t s_mgr;
 static uint32_t s_clock;
@@ -168,6 +175,7 @@ static bool fp_join(void *ctx, const char *ssid, const char *password)
     (void)snprintf(s_join_password[s_calls_join], sizeof(s_join_password[0]), "%s",
                    (password != NULL) ? password : "");
     s_join_open[s_calls_join] = (password == NULL);
+    s_join_pinned[s_calls_join] = false;
   }
   s_calls_join++;
   log_add("join;");
@@ -178,6 +186,22 @@ static bool fp_join(void *ctx, const char *ssid, const char *password)
     s_set_network_in_join = NULL;
   }
   return s_join_ok;
+}
+
+/* join_bssid(): recorded as join() is, with its access point and channel. */
+static bool fp_join_bssid(void *ctx, const char *ssid, const char *password,
+                          const uint8_t bssid[6], uint8_t channel)
+{
+  int k = s_calls_join;
+  bool started = fp_join(ctx, ssid, password);
+
+  if (k < MAX_JOINS)
+  {
+    s_join_pinned[k] = true;
+    memcpy(s_join_bssid[k], bssid, 6U);
+    s_join_channel[k] = channel;
+  }
+  return started;
 }
 
 /* Join @p k (from 0) got @p ssid and @p password (NULL: an open network). */
@@ -399,6 +423,13 @@ static void fp_info(void *ctx, owlink_info_t *out)
   out->ip[3] = 23U;
   out->has_rssi = true;
   out->rssi_dbm = -54;
+  if (s_info_bssid)
+  {
+    static const uint8_t bssid[6] = {0x02U, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U};
+
+    out->has_bssid = true;
+    memcpy(out->bssid, bssid, 6U);
+  }
 }
 
 /* The status from inside a callback (status() comes later in this file). */
@@ -430,6 +461,8 @@ static void on_event(void *user, const owlink_event_t *event)
     (void)snprintf(s_events[s_event_count].ssid, sizeof(s_events[0].ssid), "%s",
                    (event->ssid != NULL) ? event->ssid : "(null)");
     s_events[s_event_count].at = s_clock;
+    s_events[s_event_count].has_bssid = event->has_bssid;
+    memcpy(s_events[s_event_count].bssid, event->bssid, 6U);
     s_event_count++;
   }
   if (event->id == OWLINK_EVENT_FAILED)
@@ -562,6 +595,7 @@ static void reset_at(const owlink_config_t *cfg, uint32_t clock)
   s_probe_at = 0U;
   s_probe_start_ms = 0U;
   s_probe_failures_at_failed = 0U;
+  s_info_bssid = false;
   ASSERT_EQ(owlink_init(&s_mgr, &port, cfg, "TestNet", "secret-pass"), OWLINK_OK);
   after_init();
 }
@@ -2191,6 +2225,7 @@ static void test_S20_init_and_config(void)
   ASSERT_EQ(cfg.health_target[0] | cfg.health_target[1] | cfg.health_target[2] |
                 cfg.health_target[3],
             0);
+  ASSERT_FALSE(cfg.scan_bssid);
 
   ASSERT_EQ(owlink_init(&m, &port, NULL, "TestNet", NULL), OWLINK_OK);
   ASSERT_EQ(m.cfg.poll_period_ms, cfg.poll_period_ms);
@@ -3106,15 +3141,18 @@ static bool is_pattern(const owlink_t *m)
 /* S33: every function's result codes, in the order it checks (docs/api.md); C only. */
 static void test_S33_result_codes(void)
 {
-  static const char *const names[15] = {
+  static const char *const names[16] = {
       "OK",         "ERR_NULL", "ERR_NOT_INIT", "ERR_SSID",         "ERR_PASSWORD",
       "ERR_NETWORKS", "ERR_CONFIG", "ERR_PORT",  "ERR_LOCK",         "ERR_UNLOCK",
-      "ERR_NOT_CONNECTED", "ERR_STALE", "ERR_UNSUPPORTED", "ERR_PLATFORM", "ERR_NO_ENTRY"};
-  static const owlink_result_t codes[15] = {
+      "ERR_NOT_CONNECTED", "ERR_STALE", "ERR_UNSUPPORTED", "ERR_PLATFORM", "ERR_NO_ENTRY",
+      "ERR_BSSID"};
+  static const owlink_result_t codes[16] = {
       OWLINK_OK,          OWLINK_ERR_NULL,     OWLINK_ERR_NOT_INIT, OWLINK_ERR_SSID,
       OWLINK_ERR_PASSWORD, OWLINK_ERR_NETWORKS, OWLINK_ERR_CONFIG,   OWLINK_ERR_PORT,
       OWLINK_ERR_LOCK,    OWLINK_ERR_UNLOCK,   OWLINK_ERR_NOT_CONNECTED, OWLINK_ERR_STALE,
-      OWLINK_ERR_UNSUPPORTED, OWLINK_ERR_PLATFORM, OWLINK_ERR_NO_ENTRY};
+      OWLINK_ERR_UNSUPPORTED, OWLINK_ERR_PLATFORM, OWLINK_ERR_NO_ENTRY, OWLINK_ERR_BSSID};
+  static const owlink_bssid_t group_pins[3] = {
+      {{0U, 0U, 0U, 0U, 0U, 0U}}, {{0x01U, 0U, 0U, 0U, 0U, 1U}}, {{0U, 0U, 0U, 0U, 0U, 0U}}};
   static const owlink_network_t two[2] = {{"NetA", "pass-a"}, {"NetB", "pass-b"}};
   /* A good entry, then a bad password, then a bad SSID: the first bad one counts. */
   static const owlink_network_t bad_entries[3] = {
@@ -3134,14 +3172,14 @@ static void test_S33_result_codes(void)
   int mode;
   int i;
 
-  /* owlink_result_name(): the numbers are fixed (OWLINK_OK 0, then 1 to 14 as listed); each
+  /* owlink_result_name(): the numbers are fixed (OWLINK_OK 0, then 1 to 15 as listed); each
    * name is the constant's without OWLINK_; "?" out of range, a negative value too. */
-  for (i = 0; i < 15; i++)
+  for (i = 0; i < 16; i++)
   {
     ASSERT_EQ(codes[i], i);
     ASSERT_TRUE(strcmp(owlink_result_name(codes[i]), names[i]) == 0);
   }
-  ASSERT_TRUE(strcmp(owlink_result_name((owlink_result_t)15), "?") == 0);
+  ASSERT_TRUE(strcmp(owlink_result_name((owlink_result_t)16), "?") == 0);
   ASSERT_TRUE(strcmp(owlink_result_name((owlink_result_t)-1), "?") == 0);
 
   /* owlink_config_defaults(). */
@@ -3199,12 +3237,36 @@ static void test_S33_result_codes(void)
   ASSERT_EQ(owlink_init_networks(&m, &port, NULL, bad_entries, 1U), OWLINK_OK);
   ASSERT_FALSE(is_pattern(&m));
 
+  /* owlink_init_networks_bssid(): as owlink_init_networks(), the pins checked with each entry
+   * after its SSID and password (a group pin: OWLINK_ERR_BSSID; a pin on a port without
+   * join_bssid: OWLINK_ERR_UNSUPPORTED). scan_bssid without join_bssid: with the health step. */
+  fill_pattern(&m);
+  ASSERT_EQ(owlink_init_networks_bssid(NULL, NULL, &bad, NULL, group_pins, 0U), OWLINK_ERR_NULL);
+  ASSERT_EQ(owlink_init_networks_bssid(&m, &no_info, &bad, NULL, group_pins, 0U), OWLINK_ERR_PORT);
+  ASSERT_EQ(owlink_init_networks_bssid(&m, &port, &bad, NULL, group_pins, 0U),
+            OWLINK_ERR_CONFIG);
+  health = cfg;
+  health.scan_bssid = true;
+  ASSERT_EQ(owlink_init_networks_bssid(&m, &port, &health, NULL, group_pins, 0U),
+            OWLINK_ERR_UNSUPPORTED);
+  ASSERT_EQ(owlink_init_networks_bssid(&m, &port, NULL, NULL, group_pins, 0U), OWLINK_ERR_NULL);
+  ASSERT_EQ(owlink_init_networks_bssid(&m, &port, NULL, two, group_pins, 0U),
+            OWLINK_ERR_NETWORKS);
+  ASSERT_EQ(owlink_init_networks_bssid(&m, &port, NULL, bad_entries, group_pins, 3U),
+            OWLINK_ERR_PASSWORD); /* entry 1: its password before its pin */
+  ASSERT_EQ(owlink_init_networks_bssid(&m, &port, NULL, two, group_pins, 2U), OWLINK_ERR_BSSID);
+  ASSERT_TRUE(is_pattern(&m));
+  ASSERT_EQ(owlink_init_networks_bssid(&m, &port, NULL, two, NULL, 2U), OWLINK_OK);
+  ASSERT_FALSE(is_pattern(&m));
+
   /* A NULL manager, then a zero-filled one: NULL, then NOT_INIT, before any other check; the
    * zero-filled manager stays as it is, and owlink_poll() returns the default period. */
   ASSERT_EQ(owlink_set_network(NULL, "", NULL), OWLINK_ERR_NULL);
   ASSERT_EQ(owlink_set_network(&blank, "", NULL), OWLINK_ERR_NOT_INIT);
   ASSERT_EQ(owlink_set_networks(NULL, NULL, 0U), OWLINK_ERR_NULL);
   ASSERT_EQ(owlink_set_networks(&blank, NULL, 0U), OWLINK_ERR_NOT_INIT);
+  ASSERT_EQ(owlink_set_networks_bssid(NULL, NULL, group_pins, 0U), OWLINK_ERR_NULL);
+  ASSERT_EQ(owlink_set_networks_bssid(&blank, NULL, group_pins, 0U), OWLINK_ERR_NOT_INIT);
   ASSERT_EQ(owlink_set_event_cb(NULL, on_event, NULL), OWLINK_ERR_NULL);
   ASSERT_EQ(owlink_set_event_cb(&blank, on_event, NULL), OWLINK_ERR_NOT_INIT);
   ASSERT_EQ(owlink_set_lock(NULL, NULL, NULL), OWLINK_ERR_NULL);
@@ -4687,6 +4749,330 @@ static void test_C06_status_health(void)
   ASSERT_LOCKING();
 }
 
+/*=======================================================================================
+ * BSSID joins
+ *=======================================================================================*/
+
+/* The access point {02:00:00:00:00:id}, as a pin. */
+static owlink_bssid_t ap(uint8_t id)
+{
+  owlink_bssid_t pin;
+
+  memset(&pin, 0, sizeof(pin));
+  pin.addr[0] = 0x02U;
+  pin.addr[5] = id;
+  return pin;
+}
+
+/* A scan result with its own BSSID, security and channel. */
+static void scan_add_raw(const char *ssid, int16_t rssi, const uint8_t bssid[6], bool open,
+                         uint8_t channel)
+{
+  if (s_scan_count < MAX_SCAN)
+  {
+    memset(&s_scan[s_scan_count], 0, sizeof(s_scan[0]));
+    (void)snprintf(s_scan[s_scan_count].ssid, sizeof(s_scan[0].ssid), "%s", ssid);
+    memcpy(s_scan[s_scan_count].bssid, bssid, 6U);
+    s_scan[s_scan_count].rssi_dbm = rssi;
+    s_scan[s_scan_count].channel = channel;
+    s_scan[s_scan_count].open = open;
+    s_scan_count++;
+  }
+}
+
+/* The access point ap(@p id) of @p ssid in the scan. */
+static void scan_add_ap(const char *ssid, int16_t rssi, uint8_t id, bool open, uint8_t channel)
+{
+  owlink_bssid_t pin = ap(id);
+
+  scan_add_raw(ssid, rssi, pin.addr, open, channel);
+}
+
+/* Join @p k went to @p ssid through join_bssid(), to ap(@p id) with @p channel. */
+static void check_join_ap(int k, const char *ssid, uint8_t id, uint8_t channel)
+{
+  owlink_bssid_t pin = ap(id);
+
+  ASSERT_TRUE(joined(k, ssid));
+  if ((k >= 0) && (k < s_calls_join) && (k < MAX_JOINS))
+  {
+    ASSERT_TRUE(s_join_pinned[k]);
+    ASSERT_TRUE(memcmp(s_join_bssid[k], pin.addr, 6U) == 0);
+    ASSERT_EQ(s_join_channel[k], channel);
+  }
+}
+
+/* Join @p k went to @p ssid through join(), by its SSID. */
+static void check_join_ssid(int k, const char *ssid)
+{
+  ASSERT_TRUE(joined(k, ssid));
+  if ((k >= 0) && (k < s_calls_join) && (k < MAX_JOINS))
+  {
+    ASSERT_FALSE(s_join_pinned[k]);
+  }
+}
+
+static owlink_port_t pin_port(void)
+{
+  owlink_port_t port = fake_port();
+
+  port.join_bssid = fp_join_bssid;
+  return port;
+}
+
+static owlink_port_t pin_scan_port(void)
+{
+  owlink_port_t port = scan_port();
+
+  port.join_bssid = fp_join_bssid;
+  return port;
+}
+
+/* A fresh manager on @p port with a list and its pins (the fake state as reset() leaves it). */
+static void reset_pins(const owlink_config_t *cfg, owlink_port_t port,
+                       const owlink_network_t *networks, const owlink_bssid_t *pins, uint8_t count)
+{
+  reset(NULL);
+  ASSERT_EQ(owlink_init_networks_bssid(&s_mgr, &port, cfg, networks, pins, count), OWLINK_OK);
+  after_init();
+}
+
+/* STRONGEST with scan_bssid. */
+static owlink_config_t scan_bssid_cfg(owlink_select_t select, bool prefer_last)
+{
+  owlink_config_t cfg = policy(select, prefer_last);
+
+  cfg.scan_bssid = true;
+  return cfg;
+}
+
+static void test_S44_bssid_pin(void)
+{
+  owlink_bssid_t pins[3];
+  owlink_bssid_t group[3];
+  owlink_port_t port;
+  owlink_t m;
+  const event_t *ev;
+  static const owlink_network_t bad_ssid[1] = {{"", "pass-a"}};
+  static const owlink_network_t bad_password[1] = {{"NetA", S33_LONG_PASSWORD}};
+
+  pins[0] = ap(0xA1U);
+  memset(&pins[1], 0, sizeof(pins[1])); /* all zero: no pin */
+  pins[2] = ap(0xC3U);
+
+  /* List order: a pinned network joins through join_bssid() with channel 0, its JOINING event
+   * names the access point and the FAILED after it none; the unpinned one through join(). */
+  reset_pins(NULL, pin_port(), s_three, pins, 3U);
+  join_now();
+  check_join_ap(0, "NetA", 0xA1U, 0U);
+  check_join(0, "NetA", "pass-a");
+  ev = latest_event(OWLINK_EVENT_JOINING);
+  ASSERT_TRUE(ev->has_bssid);
+  ASSERT_TRUE(memcmp(ev->bssid, pins[0].addr, 6U) == 0);
+  fail_and_rejoin();
+  ASSERT_FALSE(must_first(OWLINK_EVENT_FAILED)->has_bssid);
+  check_join_ssid(1, "NetB");
+  ASSERT_FALSE(latest_event(OWLINK_EVENT_JOINING)->has_bssid);
+  fail_and_rejoin();
+  check_join_ap(2, "NetC", 0xC3U, 0U);
+  check_join(2, "NetC", NULL);
+
+  /* After a connection, a drop: the plain retry goes through join_bssid() again; the
+   * DISCONNECTED and FAILED events carry no BSSID. */
+  reset_pins(NULL, pin_port(), s_three, pins, 3U);
+  connect_now();
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_FALSE(latest_event(OWLINK_EVENT_DISCONNECTED)->has_bssid);
+  ASSERT_FALSE(latest_event(OWLINK_EVENT_FAILED)->has_bssid);
+  run_until_join();
+  check_join_ap(1, "NetA", 0xA1U, 0U);
+
+  /* owlink_init_networks() (no pins) on the same port: join(). */
+  reset_networks(NULL, s_three, 3U);
+  port = pin_port();
+  ASSERT_EQ(owlink_init_networks(&s_mgr, &port, NULL, s_three, 3U), OWLINK_OK);
+  after_init();
+  join_now();
+  check_join_ssid(0, "NetA");
+
+  /* A pending change swaps its pins with its list: pins on, then off again. */
+  reset_pins(NULL, pin_port(), s_three, NULL, 3U);
+  connect_now();
+  ASSERT_EQ(owlink_set_networks_bssid(&s_mgr, s_three, pins, 3U), OWLINK_OK);
+  run_until_join();
+  check_join_ap(1, "NetA", 0xA1U, 0U);
+  ASSERT_EQ(owlink_set_networks(&s_mgr, s_three, 3U), OWLINK_OK);
+  run_until_join();
+  check_join_ssid(2, "NetA");
+
+  /* The checks: a group address (broadcast, multicast) → OWLINK_ERR_BSSID; a pin on a port
+   * without join_bssid → OWLINK_ERR_UNSUPPORTED (an all-zero one is no pin: accepted); both
+   * after the SSID and the password's length. */
+  memset(group, 0, sizeof(group));
+  group[1].addr[0] = 0x01U;
+  group[1].addr[5] = 0x01U;
+  port = pin_port();
+  ASSERT_EQ(owlink_init_networks_bssid(&m, &port, NULL, s_three, group, 3U), OWLINK_ERR_BSSID);
+  ASSERT_EQ(owlink_init_networks_bssid(&m, &port, NULL, bad_ssid, group, 1U), OWLINK_ERR_SSID);
+  ASSERT_EQ(owlink_init_networks_bssid(&m, &port, NULL, bad_password, &pins[0], 1U),
+            OWLINK_ERR_PASSWORD);
+  port = fake_port();
+  ASSERT_EQ(owlink_init_networks_bssid(&m, &port, NULL, s_three, pins, 3U),
+            OWLINK_ERR_UNSUPPORTED);
+  ASSERT_EQ(owlink_init_networks_bssid(&m, &port, NULL, s_three, group, 3U), OWLINK_ERR_BSSID);
+  memset(group, 0, sizeof(group));
+  ASSERT_EQ(owlink_init_networks_bssid(&m, &port, NULL, s_three, group, 3U), OWLINK_OK);
+  reset(NULL);
+  ASSERT_EQ(owlink_set_networks_bssid(&s_mgr, s_three, pins, 3U), OWLINK_ERR_UNSUPPORTED);
+  ASSERT_FALSE(status().network_change_pending);
+  ASSERT_LOCKING();
+}
+
+static void test_S45_scan_chosen_ap(void)
+{
+  static const owlink_network_t one[1] = {{"NetB", "pass-b"}};
+  static const owlink_network_t empty_pw[2] = {{"NetD", ""}, {"NetE", "pass-e"}};
+  static const uint8_t zero[6] = {0U, 0U, 0U, 0U, 0U, 0U};
+  static const uint8_t group[6] = {0x03U, 0U, 0U, 0U, 0U, 0x07U};
+  owlink_config_t cfg = scan_bssid_cfg(OWLINK_SELECT_STRONGEST, false);
+  owlink_bssid_t pins[3];
+  owlink_port_t port;
+  owlink_t m;
+  int scans;
+
+  /* The chosen network's strongest access point, by BSSID and channel. */
+  reset_pins(&cfg, pin_scan_port(), s_three, NULL, 3U);
+  scan_add_ap("NetB", -70, 1U, false, 1U);
+  scan_add_ap("NetB", -50, 2U, false, 11U);
+  scan_add_ap("NetC", -60, 3U, true, 6U);
+  join_now();
+  check_join_ap(0, "NetB", 2U, 11U);
+  ASSERT_TRUE(latest_event(OWLINK_EVENT_JOINING)->has_bssid);
+
+  /* Only eligible entries count: an open access point of a secured network ranks nothing and
+   * is never a target; the unseen network joins by SSID. */
+  reset_pins(&cfg, pin_scan_port(), s_three, NULL, 3U);
+  scan_add_ap("NetB", -70, 1U, false, 1U);
+  scan_add_ap("NetC", -60, 3U, true, 6U);
+  scan_add_ap("NetB", -50, 2U, true, 11U);
+  join_now();
+  check_join_ap(0, "NetC", 3U, 6U);
+  fail_and_rejoin();
+  check_join_ap(1, "NetB", 1U, 1U);
+  fail_and_rejoin();
+  check_join_ssid(2, "NetA");
+
+  /* A "" password matches open and secured entries alike; a zero or group BSSID is never a
+   * target. */
+  reset_pins(&cfg, pin_scan_port(), empty_pw, NULL, 2U);
+  scan_add_ap("NetD", -60, 5U, false, 4U);
+  scan_add_ap("NetD", -40, 4U, true, 3U);
+  join_now();
+  check_join_ap(0, "NetD", 4U, 3U);
+  reset_pins(&cfg, pin_scan_port(), s_three, NULL, 3U);
+  scan_add_raw("NetB", -40, zero, false, 2U);
+  scan_add_raw("NetB", -45, group, false, 2U);
+  scan_add_ap("NetB", -70, 1U, false, 1U);
+  join_now();
+  check_join_ap(0, "NetB", 1U, 1U);
+
+  /* SEEN: the earliest network seen, its strongest eligible entry. */
+  cfg = scan_bssid_cfg(OWLINK_SELECT_SEEN, false);
+  reset_pins(&cfg, pin_scan_port(), s_three, NULL, 3U);
+  scan_add_ap("NetC", -40, 3U, true, 6U);
+  scan_add_ap("NetB", -70, 1U, false, 1U);
+  scan_add_ap("NetB", -50, 2U, false, 11U);
+  join_now();
+  check_join_ap(0, "NetB", 2U, 11U);
+
+  /* Without scan_bssid: ranked by SSID as before, joined by SSID. */
+  cfg = policy(OWLINK_SELECT_STRONGEST, false);
+  reset_pins(&cfg, pin_scan_port(), s_three, NULL, 3U);
+  scan_add_ap("NetB", -70, 1U, false, 1U);
+  scan_add_ap("NetB", -50, 2U, true, 11U);
+  scan_add_ap("NetC", -60, 3U, true, 6U);
+  join_now();
+  check_join_ssid(0, "NetB");
+
+  /* A pinned network, also without scan_bssid: seen only through its pinned entry (or a hidden
+   * one with the pin), which ranks it and gives the channel. */
+  memset(pins, 0, sizeof(pins));
+  pins[1] = ap(1U);
+  reset_pins(&cfg, pin_scan_port(), s_three, pins, 3U);
+  scan_add_ap("NetB", -40, 2U, false, 11U);
+  scan_add_ap("NetB", -80, 1U, false, 9U);
+  scan_add_ap("NetC", -60, 3U, true, 6U);
+  join_now();
+  check_join_ssid(0, "NetC");
+  fail_and_rejoin();
+  check_join_ap(1, "NetB", 1U, 9U);
+  reset_pins(&cfg, pin_scan_port(), s_three, pins, 3U);
+  scan_add_ap("", -30, 1U, false, 9U);
+  scan_add_ap("NetC", -60, 3U, true, 6U);
+  join_now();
+  check_join_ap(0, "NetB", 1U, 9U);
+
+  /* One network with two access points: a scan before every join, the first included. */
+  cfg = scan_bssid_cfg(OWLINK_SELECT_STRONGEST, false);
+  reset_pins(&cfg, pin_scan_port(), one, NULL, 1U);
+  scan_add_ap("NetB", -70, 1U, false, 1U);
+  scan_add_ap("NetB", -50, 2U, false, 11U);
+  join_now();
+  ASSERT_EQ(s_calls_scan_start, 1);
+  check_join_ap(0, "NetB", 2U, 11U);
+  fail_and_rejoin();
+  ASSERT_EQ(s_calls_scan_start, 2);
+  check_join_ap(1, "NetB", 2U, 11U);
+
+  /* prefer_last with scan_bssid still scans, and targets the last network's entry. */
+  cfg = scan_bssid_cfg(OWLINK_SELECT_STRONGEST, true);
+  reset_pins(&cfg, pin_scan_port(), s_three, NULL, 3U);
+  scan_add_ap("NetB", -70, 1U, false, 1U);
+  scan_add_ap("NetC", -50, 3U, true, 6U);
+  join_now();
+  check_join_ap(0, "NetC", 3U, 6U);
+  fail_and_rejoin();
+  check_join_ap(1, "NetB", 1U, 1U);
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(owlink_stop(&s_mgr), OWLINK_OK);
+  advance(60U);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  scans = s_calls_scan_start;
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  run_until_join();
+  ASSERT_EQ(s_calls_scan_start, scans + 1);
+  check_join_ap(2, "NetB", 1U, 1U);
+
+  /* scan_bssid on a port without join_bssid: OWLINK_ERR_UNSUPPORTED (also with ORDER). */
+  port = scan_port();
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "NetA", "pass-a"), OWLINK_ERR_UNSUPPORTED);
+  cfg = policy(OWLINK_SELECT_ORDER, false);
+  cfg.scan_bssid = true;
+  port = fake_port();
+  ASSERT_EQ(owlink_init_networks(&m, &port, &cfg, s_three, 3U), OWLINK_ERR_UNSUPPORTED);
+  port = pin_port();
+  ASSERT_EQ(owlink_init_networks(&m, &port, &cfg, s_three, 3U), OWLINK_OK);
+  ASSERT_LOCKING();
+}
+
+static void test_C07_status_bssid(void)
+{
+  /* The BSSID line where the port reports one, after Channel. */
+  reset(NULL);
+  s_info_bssid = true;
+  connect_now();
+  ASSERT_EQ(status_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_OUT("BSSID       : 02:11:22:33:44:55\n");
+  s_info_bssid = false;
+  ASSERT_EQ(status_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_NOT_OUT("BSSID");
+  ASSERT_LOCKING();
+}
+
 int main(void)
 {
   printf("OpenWiFiLink host tests\n");
@@ -4733,6 +5119,8 @@ int main(void)
   RUN(test_S41_health_probes);
   RUN(test_S42_health_rejoins);
   RUN(test_S43_health_config_and_wait);
+  RUN(test_S44_bssid_pin);
+  RUN(test_S45_scan_chosen_ap);
   RUN(test_M01_esp_reasons);
   RUN(test_M02_esp_record);
   RUN(test_M03_arduino_esp32_one_time_retry);
@@ -4752,6 +5140,7 @@ int main(void)
   RUN(test_C04_status_null_arguments);
   RUN(test_C05_status_several_networks);
   RUN(test_C06_status_health);
+  RUN(test_C07_status_bssid);
   printf("%d tests, %d asserts, %d failures\n", s_tests_run, s_asserts, s_tests_fail);
   return (s_tests_fail == 0) ? 0 : 1;
 }

@@ -266,9 +266,10 @@ static void esp32_scan_abandon(void)
 
 /* WiFi.STA.connect() reports whether the join started. WiFi.begin() can't: on success it
  * returns the stored status, which can still be WL_CONNECT_FAILED from the last attempt. */
-static bool esp32_join(void *ctx, const char *ssid, const char *password)
+/* join() and join_bssid(): @p bssid NULL for any access point; @p channel 0 for no hint. */
+static bool esp32_join_ap(const char *ssid, const char *password, const uint8_t *bssid,
+                          uint8_t channel)
 {
-  (void)ctx;
   esp32_scan_abandon();
   /* Not associated, no kept failure, no leave pending, and this SSID joined, before the
    * core's call: the previous association (or the core's own retry) and late events never
@@ -278,7 +279,20 @@ static bool esp32_join(void *ctx, const char *ssid, const char *password)
   owlink_esp_on_join(&s_rec, ssid);
   portEXIT_CRITICAL(&s_mux);
 
-  return WiFi.STA.connect(ssid, password);
+  return WiFi.STA.connect(ssid, password, (int32_t)channel, bssid);
+}
+
+static bool esp32_join(void *ctx, const char *ssid, const char *password)
+{
+  (void)ctx;
+  return esp32_join_ap(ssid, password, NULL, 0U);
+}
+
+static bool esp32_join_bssid(void *ctx, const char *ssid, const char *password,
+                             const uint8_t bssid[6], uint8_t channel)
+{
+  (void)ctx;
+  return esp32_join_ap(ssid, password, bssid, channel);
 }
 
 static void esp32_leave(void *ctx)
@@ -457,6 +471,14 @@ static void esp32_info(void *ctx, owlink_info_t *out)
     out->rssi_dbm = (int16_t)WiFi.RSSI();
     out->has_channel = true;
     out->channel = (uint8_t)WiFi.channel();
+    /* Zeroed first: the core writes nothing when the station isn't started. */
+    uint8_t bssid[6] = {0U, 0U, 0U, 0U, 0U, 0U};
+    (void)WiFi.BSSID(bssid);
+    if (owlink_bssid_set(bssid))
+    {
+      out->has_bssid = true;
+      (void)memcpy(out->bssid, bssid, sizeof(out->bssid));
+    }
   }
 }
 
@@ -501,6 +523,7 @@ owlink_result_t owlink_arduino_port(owlink_port_t *port)
       port->scan_entry = esp32_scan_entry;
       port->probe_start = esp32_probe_start;
       port->probe_read = esp32_probe_read;
+      port->join_bssid = esp32_join_bssid;
       result = OWLINK_OK;
     }
     else

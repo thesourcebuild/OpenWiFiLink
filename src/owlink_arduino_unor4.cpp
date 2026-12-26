@@ -200,6 +200,15 @@ static void unor4_info(void *ctx, owlink_info_t *out)
     out->ip[3] = ip[3];
     out->has_rssi = true;
     out->rssi_dbm = (int16_t)WiFi.RSSI();
+    /* One more serial exchange. Zeroed first: the core returns the buffer even when it
+     * couldn't read the answer. */
+    uint8_t bssid[6] = {0U, 0U, 0U, 0U, 0U, 0U};
+    (void)WiFi.BSSID(bssid);
+    if (owlink_bssid_set(bssid))
+    {
+      out->has_bssid = true;
+      (void)memcpy(out->bssid, bssid, sizeof(out->bssid));
+    }
   }
 }
 

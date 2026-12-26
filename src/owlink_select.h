@@ -42,9 +42,9 @@ void owlink_select_prepare(owlink_t *m);
 /** True when the next choice needs a scan first (owlink_select_prepare() called before). */
 bool owlink_select_wants_scan(const owlink_t *m);
 
-/** The network to join next (owlink_select_prepare() called before); reads the port's scan
- *  results when this round's scan counts. */
-uint8_t owlink_select_next(const owlink_t *m);
+/** The network to join next (owlink_select_prepare() called before), and its target in
+ *  join_has_bssid / join_bssid / join_channel (a pin, or with scan_bssid the scan's). */
+uint8_t owlink_select_next(owlink_t *m);
 
 #ifdef __cplusplus
 }

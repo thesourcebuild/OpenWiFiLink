@@ -455,6 +455,19 @@ bool owlink_icmp_echo_match(const uint8_t *packet, size_t len, uint16_t id, uint
   return match;
 }
 
+bool owlink_bssid_set(const uint8_t bssid[6])
+{
+  uint8_t any = 0U;
+  uint8_t i;
+
+  for (i = 0U; i < 6U; i++)
+  {
+    any |= bssid[i];
+  }
+
+  return any != 0U;
+}
+
 /* A decimal number of 1 to 5 digits at text[*pos] into *value, *pos moved past it. */
 static bool fw_number(const char *text, size_t *pos, uint32_t *value)
 {

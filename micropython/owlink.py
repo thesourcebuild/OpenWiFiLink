@@ -108,15 +108,18 @@ class Event:
       JOINING the one joined; every other event the network the manager was on when the
       transition began (FAILED the one that failed, STOPPED and a DISCONNECTED the one it
       left)
+    - bssid: JOINING: the access point the join targets (6 bytes), when it targets one
     """
 
-    def __init__(self, event_id, reason=NONE, raw=0, retry_ms=0, connection=0, ssid=None):
+    def __init__(self, event_id, reason=NONE, raw=0, retry_ms=0, connection=0, ssid=None,
+                 bssid=None):
         self.id = event_id
         self.reason = reason
         self.raw = raw
         self.retry_ms = retry_ms
         self.connection = connection
         self.ssid = ssid
+        self.bssid = bssid
 
 
 # Failures a radio restart can help with; the others never escalate
@@ -239,9 +242,25 @@ def _check_credentials(ssid, password):
         raise ValueError("the password must be None or a str of at most 64 bytes, without NUL")
 
 
+def _freeze_pin(pin):
+    """A network's access point: None, or 6 bytes (all zero: None). A group address
+    (broadcast, multicast) raises ValueError, as the C OWLINK_ERR_BSSID."""
+    if pin is None:
+        return None
+    if not isinstance(pin, (bytes, bytearray)) or len(pin) != 6:
+        raise ValueError("a BSSID is 6 bytes")
+    pin = bytes(pin)
+    if not any(pin):
+        return None
+    if pin[0] & 1:
+        raise ValueError("a BSSID can't be a group (broadcast or multicast) address")
+    return pin
+
+
 def _freeze_networks(networks):
-    """A list of 1 to 255 (ssid, password) pairs, validated, as a tuple of tuples: later
-    changes to the caller's list (or its entries) don't reach the manager."""
+    """A list of 1 to 255 (ssid, password) pairs or (ssid, password, bssid) triples,
+    validated, as a tuple of (ssid, password, bssid or None): later changes to the caller's
+    list (or its entries) don't reach the manager."""
     try:
         entries = tuple(networks)
     except TypeError:
@@ -250,11 +269,16 @@ def _freeze_networks(networks):
         raise ValueError("a list of 1 to 255 networks")
     frozen = []
     for entry in entries:
-        if not isinstance(entry, (tuple, list)) or len(entry) != 2:
-            raise ValueError("each network must be an (ssid, password) pair")
+        if not isinstance(entry, (tuple, list)) or len(entry) not in (2, 3):
+            raise ValueError("each network must be an (ssid, password[, bssid]) entry")
         _check_credentials(entry[0], entry[1])
-        frozen.append((entry[0], entry[1]))
+        frozen.append((entry[0], entry[1], _freeze_pin(entry[2]) if len(entry) == 3 else None))
     return tuple(frozen)
+
+
+def _bssid_usable(bssid):
+    """A BSSID a join can target: 6 bytes, not all zero, not a group address."""
+    return bssid is not None and len(bssid) == 6 and any(bssid) and not bssid[0] & 1
 
 
 def _urandom32():
@@ -263,7 +287,7 @@ def _urandom32():
 
 def _ip_info(wlan, connected):
     """The address, RSSI and channel while connected (None where unknown or refused)."""
-    info = {"ip": None, "rssi": None, "channel": None}
+    info = {"ip": None, "rssi": None, "channel": None, "bssid": None}
     if connected:
         info["ip"] = wlan.ifconfig()[0]
         try:
@@ -477,11 +501,23 @@ class Cyw43Link:
             self.probe_read = None
 
     def join(self, ssid, password):
+        return self._join(ssid, password, None, 0)
+
+    def join_bssid(self, ssid, password, bssid, channel):
+        """As join(), to the access point bssid; channel a hint (0: none)."""
+        return self._join(ssid, password, bssid, channel)
+
+    def _join(self, ssid, password, bssid, channel):
         self._leave_pending = False  # the join supersedes a leave still pending
         old_link_up = self._wlan.status() in _CYW43_ASSOCIATED
         try:
-            self._wlan.connect(ssid, password)
-        except OSError:
+            if bssid is None:
+                self._wlan.connect(ssid, password)
+            elif channel:
+                self._wlan.connect(ssid, password, bssid=bssid, channel=channel)
+            else:
+                self._wlan.connect(ssid, password, bssid=bssid)
+        except (OSError, ValueError):
             self._armed = False
             return False
         self._armed = True
@@ -591,11 +627,22 @@ class Esp32Link:
             self.probe_read = None
 
     def join(self, ssid, password):
+        return self._join(ssid, password, None)
+
+    def join_bssid(self, ssid, password, bssid, channel):
+        """As join(), to the access point bssid (MicroPython's ESP32 connect() takes no
+        channel)."""
+        return self._join(ssid, password, bssid)
+
+    def _join(self, ssid, password, bssid):
         self._leaving = False  # the join supersedes a leave still pending
         before = self._wlan.status()
         try:
-            self._wlan.connect(ssid, password)
-        except _ESP32_ERRORS:
+            if bssid is None:
+                self._wlan.connect(ssid, password)
+            else:
+                self._wlan.connect(ssid, password, bssid=bssid)
+        except _ESP32_ERRORS + (ValueError,):
             return False
         status = self._wlan.status()
         # A code that changed during connect() is a new disconnect: this attempt's
@@ -691,7 +738,7 @@ class HostLink:
         pass
 
     def info(self):
-        return {"ip": None, "rssi": None, "channel": None}
+        return {"ip": None, "rssi": None, "channel": None, "bssid": None}
 
 
 def _is_esp_reason(status):
@@ -736,10 +783,10 @@ class OWLink:
                  now_ms=None, ticks_diff=None, rand32=None, networks=None,
                  leave_timeout_ms=300, select=SELECT_ORDER, prefer_last=False,
                  scan_timeout_ms=10000, health_period_ms=0, health_timeout_ms=5000,
-                 health_failures=2, health_target=(0, 0, 0, 0)):
+                 health_failures=2, health_target=(0, 0, 0, 0), scan_bssid=False):
         if networks is None:
             _check_credentials(ssid, password)
-            networks = ((ssid, password),)
+            networks = ((ssid, password, None),)
         elif ssid is not None or password is not None:
             raise ValueError("give either ssid (and password) or networks")
         else:
@@ -785,8 +832,12 @@ class OWLink:
                              "health_failures from 1 to 255")
         if health_period_ms and not probe_methods:
             raise ValueError("health_period_ms with a link that can't probe")
+        self._can_join_bssid = getattr(link, "join_bssid", None) is not None
+        if scan_bssid and not self._can_join_bssid:
+            raise ValueError("scan_bssid with a link that can't join a BSSID")
+        self._check_pins(networks)
         self.link = link
-        self._networks = networks       # (ssid, password) pairs, validated and frozen
+        self._networks = networks       # (ssid, password, bssid or None), validated, frozen
         self._network_index = 0         # the network in use or tried next
         self._failure_network = None    # the latest failure's network, in this list
         self._pending_networks = None   # a change of networks not yet carried out
@@ -803,6 +854,9 @@ class OWLink:
         self.prefer_last = prefer_last
         self.scan_timeout_ms = scan_timeout_ms
         self._can_scan = scan_methods != 0
+        self.scan_bssid = scan_bssid
+        self._join_bssid = None  # the latest join's access point (a pin, or the scan's)
+        self._join_channel = 0
         self.health_period_ms = health_period_ms
         self.health_timeout_ms = health_timeout_ms
         self.health_failures = health_failures
@@ -883,14 +937,21 @@ class OWLink:
         ValueError for an invalid network (an earlier pending request then stays); returns
         True. Call it from the task that polls (MicroPython has no lock)."""
         _check_credentials(ssid, password)
-        self._pending_networks = ((ssid, password),)
+        self._pending_networks = ((ssid, password, None),)
         return True
 
     def set_networks(self, networks):
-        """Change the list of networks: (ssid, password) pairs, as the constructor's networks;
-        otherwise as set_network(). The list is copied: later changes to it don't count."""
-        self._pending_networks = _freeze_networks(networks)
+        """Change the list of networks: (ssid, password[, bssid]) entries, as the
+        constructor's networks; otherwise as set_network(). The list is copied: later changes
+        to it don't count. A pin on a link that can't join a BSSID raises ValueError."""
+        networks = _freeze_networks(networks)
+        self._check_pins(networks)
+        self._pending_networks = networks
         return True
+
+    def _check_pins(self, networks):
+        if not self._can_join_bssid and any(entry[2] is not None for entry in networks):
+            raise ValueError("a BSSID pin on a link that can't join a BSSID")
 
     def wake(self):
         """Something changed: the next poll() runs the state machine at once instead of
@@ -1103,7 +1164,8 @@ class OWLink:
                      self._connection if event_id == EVENT_CONNECTED else 0,
                      self.ssid if event_id in (EVENT_STARTED, EVENT_NETWORK_CHANGED,
                                                EVENT_JOINING)
-                     else ssid_before))
+                     else ssid_before,
+                     self._join_bssid if event_id == EVENT_JOINING else None))
 
     def _swap_networks(self):
         """Carry out a pending change of networks: the latest request becomes the list, from
@@ -1156,9 +1218,51 @@ class OWLink:
             n += 1
         return index
 
+    def _entry_is(self, entry, index):
+        """Whether scan entry is an eligible access point of network index: its pinned BSSID
+        (the SSID the network's, or hidden); with scan_bssid one a join can target, open or
+        secured as the network is ("" either); else the same SSID."""
+        ssid, password, pin = self._networks[index]
+        same_ssid = entry["ssid"] == ssid
+        if pin is not None:
+            return bytes(entry["bssid"]) == pin and (same_ssid or entry["ssid"] == "")
+        if self.scan_bssid:
+            if password is None:
+                open_ok = entry["open"]
+            elif password == "":
+                open_ok = True
+            else:
+                open_ok = not entry["open"]
+            return same_ssid and _bssid_usable(entry["bssid"]) and open_ok
+        return same_ssid
+
+    def _target(self, index, use_scan):
+        """The join's target for network index: its pin, or with scan_bssid its strongest
+        eligible entry; the channel from that entry when use_scan and it was seen."""
+        pin = self._networks[index][2]
+        best = None
+        if use_scan and (pin is not None or self.scan_bssid):
+            i = 0
+            while i < _SELECT_ENTRIES_MAX:
+                entry = self.link.scan_entry(i)
+                if entry is None:
+                    break
+                if self._entry_is(entry, index) and (best is None or
+                                                     entry["rssi_dbm"] > best["rssi_dbm"]):
+                    best = entry
+                i += 1
+        self._join_channel = best["channel"] if best is not None else 0
+        if pin is not None:
+            self._join_bssid = pin
+        elif best is not None:
+            self._join_bssid = bytes(best["bssid"])
+        else:
+            self._join_bssid = None
+
     def _from_scan(self, by_signal):
-        """Over the scan's results, each read once: among the untried networks seen, the
-        strongest (ties: the earlier) or the earliest; none seen: the first untried."""
+        """Over the scan's results, each read once: among the untried networks seen (through
+        their eligible entries), the strongest (ties: the earlier) or the earliest; none seen:
+        the first untried."""
         best = None
         best_rssi = 0
         i = 0
@@ -1167,7 +1271,7 @@ class OWLink:
             if entry is None:
                 break
             for n in range(len(self._networks)):
-                if self._is_tried(n) or entry["ssid"] != self._networks[n][0]:
+                if self._is_tried(n) or not self._entry_is(entry, n):
                     continue
                 if best is None:
                     better = True
@@ -1188,18 +1292,28 @@ class OWLink:
             self._new_round()
 
     def _wants_scan(self):
+        # With scan_bssid even one network is worth a scan (its strongest access point), and
+        # a prefer_last pick still takes its target from it
+        if self.scan_bssid:
+            worth = self._untried_count() >= 1
+        else:
+            worth = not self._last_applies() and self._untried_count() >= 2
         return (self._rounds() and not self._plain_retry and self._scan_policy() and
-                self._can_scan and self._round_scan == _ROUND_SCAN_NONE and
-                not self._last_applies() and self._untried_count() >= 2)
+                self._can_scan and self._round_scan == _ROUND_SCAN_NONE and worth)
 
     def _next_network(self):
-        if not self._rounds() or self._plain_retry:
-            return self._network_index
-        if self._last_applies():
-            return self._last_connected
-        if self._scan_policy() and self._round_scan == _ROUND_SCAN_DONE:
-            return self._from_scan(self.select == SELECT_STRONGEST)
-        return self._first_untried(self._order_next)
+        """The network to join next, and its target in _join_bssid / _join_channel."""
+        chooses = self._rounds() and not self._plain_retry
+        if not chooses:
+            index = self._network_index
+        elif self._last_applies():
+            index = self._last_connected
+        elif self._scan_policy() and self._round_scan == _ROUND_SCAN_DONE:
+            index = self._from_scan(self.select == SELECT_STRONGEST)
+        else:
+            index = self._first_untried(self._order_next)
+        self._target(index, chooses and self._round_scan == _ROUND_SCAN_DONE)
+        return index
 
     def _backoff_delay(self):
         """nominal = min(max, base << n), drawn from nominal +/- jitter."""
@@ -1231,8 +1345,11 @@ class OWLink:
 
     def _begin_join(self):
         self._join_index = self._next_network()
-        ssid, password = self._networks[self._join_index]
-        started = self.link.join(ssid, password)
+        ssid, password, _ = self._networks[self._join_index]
+        if self._join_bssid is not None:
+            started = self.link.join_bssid(ssid, password, self._join_bssid, self._join_channel)
+        else:
+            started = self.link.join(ssid, password)
         self._transition(EVENT_JOINING)
         if not started:
             self.link.leave()
@@ -1558,6 +1675,9 @@ def status_lines(wifi):
         lines.append("RSSI        : %d dBm" % info["rssi"])
     if info["channel"] is not None:
         lines.append("Channel     : %d" % info["channel"])
+    bssid = info.get("bssid")
+    if bssid:
+        lines.append("BSSID       : " + ":".join("%02x" % b for b in bssid))
     if st["has_failure"]:
         if several and st["failure_ssid"]:
             # With several networks, the one that failed: not always the one tried next

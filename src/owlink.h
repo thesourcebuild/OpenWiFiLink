@@ -100,6 +100,13 @@ typedef struct
   const char *password;
 } owlink_network_t;
 
+/** A network's access point, by its MAC address (owlink_init_networks_bssid()); all zero: any
+ *  access point. */
+typedef struct
+{
+  uint8_t addr[6];
+} owlink_bssid_t;
+
 /** One result of a scan, from the port's buffer (owlink_get_scan_entry()). */
 typedef struct
 {
@@ -144,6 +151,8 @@ typedef struct
   int16_t rssi_dbm;
   bool has_channel;
   uint8_t channel;
+  bool has_bssid;
+  uint8_t bssid[6]; /**< the access point the station is joined to */
 } owlink_info_t;
 
 /** The lock hook (owlink_set_lock()): @p lock true takes it (waiting), false gives it back;
@@ -190,6 +199,10 @@ typedef struct
   bool (*probe_start)(void *ctx, const uint8_t target[4], uint32_t timeout_ms);
   /** The latest probe's state. Any task. */
   owlink_probe_read_t (*probe_read)(void *ctx);
+  /** Optional: as join(), to the access point @p bssid, with a channel hint (0: unknown). NULL:
+   *  pins and scan_bssid are refused. docs/ports.md#bssid-joins */
+  bool (*join_bssid)(void *ctx, const char *ssid, const char *password, const uint8_t bssid[6],
+                     uint8_t channel);
 } owlink_port_t;
 
 /** Configuration; owlink_config_defaults() gives the defaults. docs/api.md#owlink_config_t */
@@ -212,6 +225,8 @@ typedef struct
   uint32_t health_timeout_ms; /**< a probe's longest wait (5000; below the period) */
   uint8_t health_failures;    /**< failed probes in a row before a NO_TRAFFIC rejoin (2) */
   uint8_t health_target[4];   /**< the address probed (0.0.0.0: the gateway, the default) */
+  /** After a scan, join the chosen network's strongest access point by its BSSID (false). */
+  bool scan_bssid;
 } owlink_config_t;
 
 /** Counters since owlink_init(). */
@@ -296,6 +311,8 @@ typedef struct
   /** The network concerned, never NULL: STARTED and NETWORK_CHANGED the list's first, JOINING
    *  the one joined, others the one the transition began on. A copy, valid during the call. */
   const char *ssid;
+  bool has_bssid;   /**< JOINING: the join targets an access point (bssid); else false */
+  uint8_t bssid[6]; /**< that access point, else zero */
 } owlink_event_t;
 
 /** Event callback: once per event, from owlink_poll() (its task, without the lock, after the
@@ -309,6 +326,7 @@ typedef struct
   owlink_config_t cfg;
   owlink_network_t single;          /* owlink_init()'s network */
   const owlink_network_t *networks; /* owlink_init_networks()'s list; NULL: single */
+  const owlink_bssid_t *bssids;     /* the list's pins (owlink_init_networks_bssid()); NULL: none */
   uint8_t network_count;
   uint8_t network_index;            /* the network in use, or tried next / latest tried */
   bool has_failure_network;
@@ -316,6 +334,7 @@ typedef struct
   bool change_pending;              /* a change of networks requested, not yet carried out */
   owlink_network_t pending_single;  /* owlink_set_network()'s network */
   const owlink_network_t *pending_networks; /* owlink_set_networks()'s list; NULL: single */
+  const owlink_bssid_t *pending_bssids;     /* its pins; NULL: none */
   uint8_t pending_count;
   owlink_event_cb_t event_cb;
   void *event_user;
@@ -359,6 +378,9 @@ typedef struct
   bool has_last;          /* last_connected is set (forgotten on a change of networks) */
   uint8_t last_connected; /* the network that last connected */
   uint8_t join_index;     /* the network the latest join started on; JOINING's commit stores it */
+  bool join_has_bssid;    /* that join targets an access point (a pin, or the scan's) */
+  uint8_t join_bssid[6];
+  uint8_t join_channel;   /* its channel hint (0: unknown) */
   /* The poller's own: the health probes in CONNECTED (owlink_health.c). */
   bool probing;              /* a probe in flight */
   uint64_t probe_ms;         /* the clock when it started */
@@ -384,6 +406,13 @@ owlink_result_t owlink_init_networks(owlink_t *m, const owlink_port_t *port,
                                      const owlink_config_t *cfg, const owlink_network_t *networks,
                                      size_t count);
 
+/** As owlink_init_networks(), with @p bssids (NULL: none) pinning each network to an access
+ *  point, kept as a pointer. docs/api.md#owlink_init_networks_bssid */
+owlink_result_t owlink_init_networks_bssid(owlink_t *m, const owlink_port_t *port,
+                                           const owlink_config_t *cfg,
+                                           const owlink_network_t *networks,
+                                           const owlink_bssid_t *bssids, size_t count);
+
 /** Change the network: recorded, carried out by the next due owlink_poll(); the strings stay
  *  borrowed. Any task, a port call, the callback. docs/api.md#owlink_set_network */
 owlink_result_t owlink_set_network(owlink_t *m, const char *ssid, const char *password);
@@ -391,6 +420,11 @@ owlink_result_t owlink_set_network(owlink_t *m, const char *ssid, const char *pa
 /** Change the list of networks, as owlink_init_networks() gives it; otherwise as
  *  owlink_set_network(). docs/api.md#owlink_set_networks */
 owlink_result_t owlink_set_networks(owlink_t *m, const owlink_network_t *networks, size_t count);
+
+/** As owlink_set_networks(), with the list's pins (owlink_init_networks_bssid()).
+ *  docs/api.md#owlink_set_networks_bssid */
+owlink_result_t owlink_set_networks_bssid(owlink_t *m, const owlink_network_t *networks,
+                                          const owlink_bssid_t *bssids, size_t count);
 
 /** Set the event callback (NULL for none). docs/api.md#owlink_set_event_cb */
 owlink_result_t owlink_set_event_cb(owlink_t *m, owlink_event_cb_t cb, void *user);

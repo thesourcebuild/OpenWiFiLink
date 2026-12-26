@@ -669,9 +669,9 @@ def test_S20_init_and_config():
             m.backoff_base_ms, m.backoff_max_ms, m.jitter_pct,
             m.restart_after_failures, m.leave_timeout_ms, m.select, m.prefer_last,
             m.scan_timeout_ms, m.health_period_ms, m.health_timeout_ms, m.health_failures,
-            m.health_target) == \
+            m.health_target, m.scan_bssid) == \
         (50, 5000, 20000, 20000, 1000, 30000, 50, 5, 300, w.SELECT_ORDER, False, 10000, 0,
-         5000, 2, (0, 0, 0, 0))
+         5000, 2, (0, 0, 0, 0), False)
     assert not rejects(leave_timeout_ms=0)        # no wait
     assert rejects(leave_timeout_ms=-1)
     assert rejects(leave_timeout_ms=(1 << 28) + 1)
@@ -741,6 +741,8 @@ def test_S20_init_and_config():
     assert rejects_networks(["ab"])                 # a string is not a pair
     assert rejects_networks([("NetA",)])
     assert rejects_networks([("NetA", None, "x")])
+    assert rejects_networks([("NetA", None, None, None)])     # 4 items
+    assert rejects_networks([("NetA", None, bytes([2, 0, 0, 0, 0, 1]))])  # no join_bssid
     assert rejects_networks([(None, None)])
     assert rejects_networks([("a" * 33, None)])
     assert rejects_networks([("NetA", "p" * 65)])
@@ -1566,8 +1568,9 @@ class FakeRp2Wlan:
             return None
         return self.is_active
 
-    def connect(self, ssid, key):
+    def connect(self, ssid, key, **kwargs):
         self.calls.append("connect")
+        self.connect_kwargs = kwargs  # bssid=, channel=
         self.code = 1  # cyw43_wifi_join() sets the join state before it returns
 
     def disconnect(self):
@@ -1673,8 +1676,9 @@ class FakeEsp32Wlan:
         self.configured.update(kwargs)
         return 6 if args else None  # 'channel'
 
-    def connect(self, ssid, key):
+    def connect(self, ssid, key, **kwargs):
         self.calls.append("connect")
+        self.connect_kwargs = kwargs  # bssid=
         self._refuse()
         self.reconnects = 0
         self.requested = True
@@ -1826,7 +1830,7 @@ def test_P05_esp32_driver_refuses():
         assert wlan.calls == ["connect", "disconnect", "active(False)"], wlan.calls
         wlan.associated = True
         assert link.read()[0] == w.LINK_DOWN  # status('rssi') refused: not associated
-        assert link.info() == {"ip": None, "rssi": None, "channel": None}
+        assert link.info() == {"ip": None, "rssi": None, "channel": None, "bssid": None}
         wlan.is_active = False
         assert link.read()[0] == w.LINK_OFF
 
@@ -3344,6 +3348,343 @@ def test_P14_probe_offered():
     r.advance(100)
     assert r.counter("probes") == 1 and r.counter("probe_failures") == 0
     assert mod.sockets[0].closed and r.state() == w.CONNECTED
+
+
+# ---- BSSID joins ----
+
+def ap(ident):
+    """The access point 02:00:00:00:00:ident, as 6 bytes."""
+    return bytes([2, 0, 0, 0, 0, ident])
+
+
+class FakePinLink(FakeScanLink):
+    """FakeScanLink with join_bssid(): each join's target in targets (None: by SSID)."""
+
+    def __init__(self, log):
+        super().__init__(log)
+        self.targets = []
+
+    def join(self, ssid, password):
+        self.targets.append(None)
+        return super().join(ssid, password)
+
+    def join_bssid(self, ssid, password, bssid, channel):
+        started = self.join(ssid, password)
+        self.targets[-1] = (bytes(bssid), channel)
+        return started
+
+    def add_raw(self, ssid, rssi, bssid, is_open, channel):
+        self.scan_results.append({"ssid": ssid, "bssid": bytes(bssid), "rssi_dbm": rssi,
+                                  "channel": channel, "open": is_open})
+
+    def add_ap(self, ssid, rssi, ident, is_open, channel):
+        self.add_raw(ssid, rssi, ap(ident), is_open, channel)
+
+
+def pin_rig(networks=None, **config):
+    r = Rig(link=FakePinLink([]), networks=THREE if networks is None else networks, **config)
+    r.link.log = r.log
+    r.link.on_read = r._on_read
+    r.link.on_leave = r._on_leave
+    r.link.on_join = r._on_join
+    return r
+
+
+def fail_and_rejoin(r):
+    """The join in progress fails (AP_NOT_FOUND), then the next join."""
+    joins = r.link.joins
+    r.set_link(w.LINK_FAILED, w.AP_NOT_FOUND, 201)
+    r.advance(60)
+    assert r.last_event().id == w.EVENT_FAILED
+    r.set_link(w.LINK_DOWN)
+    guard = 0
+    while r.link.joins == joins and guard < 2000:
+        r.advance(50)
+        guard += 1
+    assert r.link.joins > joins
+
+
+def joined_ap(r, k, ssid, ident, channel):
+    assert r.link.joined[k][0] == ssid, r.link.joined
+    assert r.link.targets[k] == (ap(ident), channel), r.link.targets
+
+
+def joined_ssid(r, k, ssid):
+    assert r.link.joined[k][0] == ssid, r.link.joined
+    assert r.link.targets[k] is None, r.link.targets
+
+
+def latest(r, event_id):
+    found = None
+    for event in r.events:
+        if event.id == event_id:
+            found = event
+    return found
+
+
+def test_S44_bssid_pin():
+    pinned = [("NetA", "pass-a", ap(0xA1)), ("NetB", "pass-b", bytes(6)),
+              ("NetC", None, ap(0xC3))]
+
+    # List order: a pinned network joins through join_bssid() with channel 0, its JOINING
+    # event names the access point and the FAILED after it none; the unpinned one by SSID
+    r = pin_rig(pinned)
+    r.join_now()
+    joined_ap(r, 0, "NetA", 0xA1, 0)
+    assert latest(r, w.EVENT_JOINING).bssid == ap(0xA1)
+    fail_and_rejoin(r)
+    assert r.first_event(w.EVENT_FAILED).bssid is None
+    joined_ssid(r, 1, "NetB")
+    assert latest(r, w.EVENT_JOINING).bssid is None
+    fail_and_rejoin(r)
+    joined_ap(r, 2, "NetC", 0xC3, 0)
+
+    # After a connection, a drop: the plain retry goes through join_bssid() again
+    r = pin_rig(pinned)
+    r.connect_now()
+    assert r.state() == w.CONNECTED
+    r.set_link(w.LINK_DOWN)
+    r.advance(60)
+    assert latest(r, w.EVENT_DISCONNECTED).bssid is None
+    assert latest(r, w.EVENT_FAILED).bssid is None
+    guard = 0
+    while r.link.joins < 2 and guard < 2000:
+        r.advance(50)
+        guard += 1
+    joined_ap(r, 1, "NetA", 0xA1, 0)
+
+    # A pending change swaps its pins with its list: on, then off again
+    r = pin_rig()
+    r.connect_now()
+    assert r.mgr.set_networks(pinned)
+    guard = 0
+    while r.link.joins < 2 and guard < 2000:
+        r.advance(50)
+        guard += 1
+    joined_ap(r, 1, "NetA", 0xA1, 0)
+    assert r.mgr.set_networks(THREE)
+    while r.link.joins < 3 and guard < 4000:
+        r.advance(50)
+        guard += 1
+    joined_ssid(r, 2, "NetA")
+
+    # The checks: a group address → ValueError (the C OWLINK_ERR_BSSID), a wrong length too; a
+    # pin on a link without join_bssid → ValueError (an all-zero one is no pin: accepted)
+    def rejects(link, networks):
+        try:
+            w.OWLink(link, now_ms=lambda: 0, ticks_diff=fake_ticks_diff, networks=networks)
+        except ValueError:
+            return True
+        return False
+
+    group = [("NetA", "pass-a", bytes([1, 0, 0, 0, 0, 1]))]
+    assert rejects(FakePinLink([]), group)
+    assert rejects(FakePinLink([]), [("NetA", "pass-a", b"\x02\x00")])
+    assert rejects(FakeLink([]), pinned)
+    assert not rejects(FakeLink([]), [("NetA", "pass-a", bytes(6))])
+    m = w.OWLink(FakeLink([]), "NetA", "pass-a", now_ms=lambda: 0, ticks_diff=fake_ticks_diff)
+    try:
+        m.set_networks(pinned)
+        assert False, "accepted a pin on a link without join_bssid"
+    except ValueError:
+        pass
+    assert m.status()["network_change_pending"] is False
+
+
+def test_S45_scan_chosen_ap():
+    # The chosen network's strongest access point, by BSSID and channel
+    r = pin_rig(select=w.SELECT_STRONGEST, scan_bssid=True)
+    r.link.add_ap("NetB", -70, 1, False, 1)
+    r.link.add_ap("NetB", -50, 2, False, 11)
+    r.link.add_ap("NetC", -60, 3, True, 6)
+    r.join_now()
+    joined_ap(r, 0, "NetB", 2, 11)
+    assert latest(r, w.EVENT_JOINING).bssid == ap(2)
+
+    # Only eligible entries count; the unseen network joins by SSID
+    r = pin_rig(select=w.SELECT_STRONGEST, scan_bssid=True)
+    r.link.add_ap("NetB", -70, 1, False, 1)
+    r.link.add_ap("NetC", -60, 3, True, 6)
+    r.link.add_ap("NetB", -50, 2, True, 11)
+    r.join_now()
+    joined_ap(r, 0, "NetC", 3, 6)
+    fail_and_rejoin(r)
+    joined_ap(r, 1, "NetB", 1, 1)
+    fail_and_rejoin(r)
+    joined_ssid(r, 2, "NetA")
+
+    # A "" password matches open and secured entries alike; a zero or group BSSID is never a
+    # target
+    r = pin_rig([("NetD", ""), ("NetE", "pass-e")], select=w.SELECT_STRONGEST, scan_bssid=True)
+    r.link.add_ap("NetD", -60, 5, False, 4)
+    r.link.add_ap("NetD", -40, 4, True, 3)
+    r.join_now()
+    joined_ap(r, 0, "NetD", 4, 3)
+    r = pin_rig(select=w.SELECT_STRONGEST, scan_bssid=True)
+    r.link.add_raw("NetB", -40, bytes(6), False, 2)
+    r.link.add_raw("NetB", -45, bytes([3, 0, 0, 0, 0, 7]), False, 2)
+    r.link.add_ap("NetB", -70, 1, False, 1)
+    r.join_now()
+    joined_ap(r, 0, "NetB", 1, 1)
+
+    # SEEN: the earliest network seen, its strongest eligible entry
+    r = pin_rig(select=w.SELECT_SEEN, scan_bssid=True)
+    r.link.add_ap("NetC", -40, 3, True, 6)
+    r.link.add_ap("NetB", -70, 1, False, 1)
+    r.link.add_ap("NetB", -50, 2, False, 11)
+    r.join_now()
+    joined_ap(r, 0, "NetB", 2, 11)
+
+    # Without scan_bssid: ranked by SSID as before, joined by SSID
+    r = pin_rig(select=w.SELECT_STRONGEST)
+    r.link.add_ap("NetB", -70, 1, False, 1)
+    r.link.add_ap("NetB", -50, 2, True, 11)
+    r.link.add_ap("NetC", -60, 3, True, 6)
+    r.join_now()
+    joined_ssid(r, 0, "NetB")
+
+    # A pinned network, also without scan_bssid: seen only through its pinned entry (or a
+    # hidden one with the pin), which ranks it and gives the channel
+    pinned_b = [("NetA", "pass-a"), ("NetB", "pass-b", ap(1)), ("NetC", None)]
+    r = pin_rig(pinned_b, select=w.SELECT_STRONGEST)
+    r.link.add_ap("NetB", -40, 2, False, 11)
+    r.link.add_ap("NetB", -80, 1, False, 9)
+    r.link.add_ap("NetC", -60, 3, True, 6)
+    r.join_now()
+    joined_ssid(r, 0, "NetC")
+    fail_and_rejoin(r)
+    joined_ap(r, 1, "NetB", 1, 9)
+    r = pin_rig(pinned_b, select=w.SELECT_STRONGEST)
+    r.link.add_ap("", -30, 1, False, 9)
+    r.link.add_ap("NetC", -60, 3, True, 6)
+    r.join_now()
+    joined_ap(r, 0, "NetB", 1, 9)
+
+    # One network with two access points: a scan before every join, the first included
+    r = pin_rig([("NetB", "pass-b")], select=w.SELECT_STRONGEST, scan_bssid=True)
+    r.link.add_ap("NetB", -70, 1, False, 1)
+    r.link.add_ap("NetB", -50, 2, False, 11)
+    r.join_now()
+    assert r.link.scan_starts == 1
+    joined_ap(r, 0, "NetB", 2, 11)
+    fail_and_rejoin(r)
+    assert r.link.scan_starts == 2
+    joined_ap(r, 1, "NetB", 2, 11)
+
+    # prefer_last with scan_bssid still scans, and targets the last network's entry
+    r = pin_rig(select=w.SELECT_STRONGEST, prefer_last=True, scan_bssid=True)
+    r.link.add_ap("NetB", -70, 1, False, 1)
+    r.link.add_ap("NetC", -50, 3, True, 6)
+    r.join_now()
+    joined_ap(r, 0, "NetC", 3, 6)
+    fail_and_rejoin(r)
+    joined_ap(r, 1, "NetB", 1, 1)
+    r.set_link(w.LINK_UP)
+    r.advance(60)
+    assert r.state() == w.CONNECTED
+    r.mgr.stop()
+    r.advance(60)
+    r.set_link(w.LINK_DOWN)
+    scans = r.link.scan_starts
+    r.mgr.start()
+    guard = 0
+    while r.link.joins < 3 and guard < 2000:
+        r.advance(50)
+        guard += 1
+    assert r.link.scan_starts == scans + 1
+    joined_ap(r, 2, "NetB", 1, 1)
+
+    # scan_bssid on a link without join_bssid: ValueError (also with ORDER)
+    for link in (FakeScanLink([]), FakeLink([])):
+        try:
+            w.OWLink(link, "NetA", "pass-a", now_ms=lambda: 0, ticks_diff=fake_ticks_diff,
+                     scan_bssid=True)
+            assert False, "accepted scan_bssid without join_bssid"
+        except ValueError:
+            pass
+
+
+def test_C07_status_bssid():
+    # The BSSID line where the link reports one, after Channel; a link whose info() has no
+    # "bssid" key (FakeLink's) shows none
+    r = pin_rig()
+    r.connect_now()
+    r.link.info = lambda: {"ip": "192.168.1.23", "rssi": -54, "channel": None,
+                           "bssid": bytes([2, 0x11, 0x22, 0x33, 0x44, 0x55])}
+    assert "BSSID       : 02:11:22:33:44:55" in w.status_lines(r.mgr)
+    r = Rig()
+    r.connect_now()
+    assert not any(line.startswith("BSSID") for line in w.status_lines(r.mgr))
+
+
+def test_P15_link_join_bssid():
+    # rp2: connect() with bssid= and, when not 0, channel=; the join's bookkeeping as join()'s
+    wlan = FakeRp2Wlan()
+    link = w.Cyw43Link(wlan)
+    assert link.join_bssid("NetA", "pass-a", ap(1), 6)
+    assert wlan.connect_kwargs == {"bssid": ap(1), "channel": 6}
+    assert link.join_bssid("NetA", "pass-a", ap(1), 0)
+    assert wlan.connect_kwargs == {"bssid": ap(1)}
+    wlan.code = 0
+    assert link.read() == (w.LINK_FAILED, w.CONNECT_FAILED, 0)  # armed, as join() arms
+
+    # An old link still up at the join: JOINING until it is seen gone (as P09)
+    wlan = FakeRp2Wlan()
+    link = w.Cyw43Link(wlan)
+    wlan.code = 3
+    wlan.connect = lambda ssid, key, **kw: wlan.calls.append("connect")
+    assert link.join_bssid("NetB", "pass-b", ap(2), 0)
+    assert link.read()[0] == w.LINK_JOINING
+    wlan.code = 1
+    assert link.read()[0] == w.LINK_JOINING
+    wlan.code = 3
+    assert link.read()[0] == w.LINK_UP
+
+    # A leave pending: the join supersedes it
+    wlan = FakeRp2Wlan()
+    link = w.Cyw43Link(wlan)
+    assert link.join("NetA", "pass-a")
+    wlan.code = 3
+    assert link.read()[0] == w.LINK_UP
+    wlan.disconnect = lambda: wlan.calls.append("disconnect")  # the link stays up
+    link.leave()
+    assert link.read()[0] == w.LINK_LEAVING
+    assert link.join_bssid("NetB", "pass-b", ap(2), 0)
+    assert link.read()[0] != w.LINK_LEAVING
+
+    # rp2 refusing: False, not armed
+    wlan = FakeRp2Wlan()
+    link = w.Cyw43Link(wlan)
+
+    def refuse(ssid, key, **kw):
+        raise OSError(1)
+
+    wlan.connect = refuse
+    assert not link.join_bssid("NetA", "pass-a", ap(1), 0)
+    wlan.code = 0
+    assert link.read()[0] == w.LINK_DOWN
+
+    # ESP32: connect() with bssid= (no channel); a stale code reads as no news, as join()'s
+    for mp in ((1, 21), (1, 24)):
+        wlan = FakeEsp32Wlan(mp)
+        link = w.Esp32Link(wlan)
+        assert link.join_bssid("NetA", "pass-a", ap(1), 6)
+        assert wlan.connect_kwargs == {"bssid": ap(1)}
+        wlan = FakeEsp32Wlan(mp)
+        link = w.Esp32Link(wlan)
+        assert link.join("NetA", "pass-a")
+        wlan.code = 201
+        assert link.read()[1] == w.AP_NOT_FOUND
+        assert link.join_bssid("NetA", "pass-a", ap(1), 0)
+        assert link.read()[1] == w.NONE  # the previous attempt's code: no news
+        for error in (OSError, RuntimeError):
+            wlan = FakeEsp32Wlan(mp)
+            link = w.Esp32Link(wlan)
+            wlan.fails = error
+            assert not link.join_bssid("NetA", "pass-a", ap(1), 0)
+
+    # Both links offer it; the host link doesn't
+    assert getattr(w.HostLink(), "join_bssid", None) is None
 
 
 def main():

@@ -32,9 +32,10 @@ typedef enum
   OWLINK_ERR_UNLOCK,        /**< the lock wasn't given back; the call itself ran */
   OWLINK_ERR_NOT_CONNECTED, /**< a traffic report outside CONNECTED */
   OWLINK_ERR_STALE,         /**< a traffic report about a connection that isn't current */
-  OWLINK_ERR_UNSUPPORTED,   /**< not in this build or port (an open network it can't join) */
+  OWLINK_ERR_UNSUPPORTED,   /**< not in this build or port (an open network, a pin it can't join) */
   OWLINK_ERR_PLATFORM,      /**< the SDK refused a step of the port's setup */
-  OWLINK_ERR_NO_ENTRY       /**< owlink_get_scan_entry(): past the last result */
+  OWLINK_ERR_NO_ENTRY,      /**< no entry at that index (owlink_get_scan_entry()) */
+  OWLINK_ERR_BSSID          /**< a pinned BSSID that is a group (broadcast, multicast) address */
 } owlink_result_t;
 
 /** The code's name without OWLINK_ ("OK", "ERR_LOCK", ...); "?" for a value out of range.

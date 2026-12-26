@@ -332,14 +332,15 @@ void owlink_esp_idf_set_wake(owlink_wake_fn_t fn, void *arg)
   portEXIT_CRITICAL(&s_mux);
 }
 
-static bool esp_join(void *ctx, const char *ssid, const char *password)
+/* join() and join_bssid(): @p bssid NULL for any access point; @p channel 0 for no hint. */
+static bool esp_join_ap(const char *ssid, const char *password, const uint8_t *bssid,
+                        uint8_t channel)
 {
   wifi_config_t config;
   size_t ssid_len = strlen(ssid);
   size_t password_len = (password != NULL) ? strlen(password) : 0U;
   bool started = false;
 
-  (void)ctx;
   esp_scan_abandon();
   /* Not associated, no kept failure, no leave pending, and this SSID joined, before the
    * driver call: the previous association and its late events never count as this join's.
@@ -358,11 +359,30 @@ static bool esp_join(void *ctx, const char *ssid, const char *password)
     {
       (void)memcpy(config.sta.password, password, password_len);
     }
+    if (bssid != NULL)
+    {
+      config.sta.bssid_set = true;
+      (void)memcpy(config.sta.bssid, bssid, sizeof(config.sta.bssid));
+    }
+    config.sta.channel = channel; /* 0: no hint */
     /* In RAM only (the port's init set the storage): no NVS write. */
     started = (esp_wifi_set_config(WIFI_IF_STA, &config) == ESP_OK) && (esp_wifi_connect() == ESP_OK);
   }
 
   return started;
+}
+
+static bool esp_join(void *ctx, const char *ssid, const char *password)
+{
+  (void)ctx;
+  return esp_join_ap(ssid, password, NULL, 0U);
+}
+
+static bool esp_join_bssid(void *ctx, const char *ssid, const char *password,
+                           const uint8_t bssid[6], uint8_t channel)
+{
+  (void)ctx;
+  return esp_join_ap(ssid, password, bssid, channel);
 }
 
 static void esp_leave(void *ctx)
@@ -604,6 +624,8 @@ static void esp_info(void *ctx, owlink_info_t *out)
     out->rssi_dbm = (int16_t)ap.rssi;
     out->has_channel = true;
     out->channel = ap.primary;
+    out->has_bssid = true;
+    (void)memcpy(out->bssid, ap.bssid, sizeof(out->bssid));
   }
 }
 
@@ -688,6 +710,7 @@ owlink_result_t owlink_esp_idf_port(owlink_port_t *port)
       port->scan_entry = esp_scan_entry;
       port->probe_start = esp_probe_start;
       port->probe_read = esp_probe_read;
+      port->join_bssid = esp_join_bssid;
     }
   }
 

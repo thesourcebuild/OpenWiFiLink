@@ -89,6 +89,14 @@ static void owlink_emit_status(const owlink_t *m, const owlink_status_t *st, owl
     (void)snprintf(line, sizeof(line), "Channel     : %u", (unsigned int)info.channel);
     emit(ctx, line);
   }
+  if (info.has_bssid)
+  {
+    (void)snprintf(line, sizeof(line), "BSSID       : %02x:%02x:%02x:%02x:%02x:%02x",
+                   (unsigned int)info.bssid[0], (unsigned int)info.bssid[1],
+                   (unsigned int)info.bssid[2], (unsigned int)info.bssid[3],
+                   (unsigned int)info.bssid[4], (unsigned int)info.bssid[5]);
+    emit(ctx, line);
+  }
 
   if (st->has_failure)
   {
