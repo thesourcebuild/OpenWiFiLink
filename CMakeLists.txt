@@ -134,7 +134,10 @@ endif()
 add_library(owlink STATIC
   src/owlink.c
   src/owlink_health.c
+  src/owlink_history.c
   src/owlink_map.c
+  src/owlink_radio.c
+  src/owlink_scan.c
   src/owlink_select.c
   src/owlink_status.c)
 add_library(OpenWiFiLink::owlink ALIAS owlink)

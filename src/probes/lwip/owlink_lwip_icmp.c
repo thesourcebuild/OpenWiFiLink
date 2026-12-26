@@ -1,6 +1,6 @@
 /**
- * @file owlink_lwip_ping.c
- * @brief One ICMP echo at a time over an lwIP raw PCB (see owlink_lwip_ping.h).
+ * @file owlink_lwip_icmp.c
+ * @brief One ICMP echo at a time over an lwIP raw PCB (see owlink_lwip_icmp.h).
  *
  * The PCB is made on the first probe and kept. Its receive callback copies each ICMP packet
  * outside the lock, matches the copy under it, and eats only the reply to the current probe:
@@ -10,9 +10,9 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include "owlink_lwip_ping.h"
+#include "owlink_lwip_icmp.h"
 
-#if OWLINK_LWIP_PING_ON
+#if OWLINK_LWIP_ICMP_ON
 
 #include <string.h>
 #include "lwip/ip_addr.h"
@@ -29,11 +29,11 @@
 /* The echo's id ("OW"); the sequence number tells the probes apart. */
 #define PING_ID 0x4F57U
 
-static owlink_lwip_ping_hook_t s_lock = NULL;
-static owlink_lwip_ping_hook_t s_unlock = NULL;
-static owlink_lwip_ping_hook_t s_notify = NULL;
+static owlink_lwip_icmp_hook_t s_lock = NULL;
+static owlink_lwip_icmp_hook_t s_unlock = NULL;
+static owlink_lwip_icmp_hook_t s_notify = NULL;
 static void *s_arg = NULL;
-/* Made by the poller (owlink_lwip_ping_start()) and kept. */
+/* Made by the poller (owlink_lwip_icmp_start()) and kept. */
 static struct raw_pcb *s_pcb = NULL;
 /* Under the hooks: the latest probe's state and sequence number. */
 static uint8_t s_state = PING_IDLE;
@@ -86,8 +86,8 @@ static u8_t ping_recv(void *arg, struct raw_pcb *pcb, struct pbuf *p, const ip_a
   return match ? 1U : 0U;
 }
 
-void owlink_lwip_ping_setup(owlink_lwip_ping_hook_t lock, owlink_lwip_ping_hook_t unlock,
-                            owlink_lwip_ping_hook_t notify, void *arg)
+void owlink_lwip_icmp_setup(owlink_lwip_icmp_hook_t lock, owlink_lwip_icmp_hook_t unlock,
+                            owlink_lwip_icmp_hook_t notify, void *arg)
 {
   s_lock = lock;
   s_unlock = unlock;
@@ -95,7 +95,7 @@ void owlink_lwip_ping_setup(owlink_lwip_ping_hook_t lock, owlink_lwip_ping_hook_
   s_arg = arg;
 }
 
-bool owlink_lwip_ping_start(const uint8_t target[4])
+bool owlink_lwip_icmp_start(const uint8_t target[4])
 {
   struct pbuf *p = NULL;
   bool sent = false;
@@ -142,7 +142,7 @@ bool owlink_lwip_ping_start(const uint8_t target[4])
   return sent;
 }
 
-owlink_probe_read_t owlink_lwip_ping_read(void)
+owlink_probe_read_t owlink_lwip_icmp_read(void)
 {
   owlink_probe_read_t result = OWLINK_PROBE_RUNNING;
 
@@ -164,7 +164,7 @@ owlink_probe_read_t owlink_lwip_ping_read(void)
   return result;
 }
 
-void owlink_lwip_ping_abandon(void)
+void owlink_lwip_icmp_abandon(void)
 {
   ping_lock();
   s_seq++;
@@ -175,6 +175,6 @@ void owlink_lwip_ping_abandon(void)
 #else
 
 /* ISO C forbids an empty translation unit. */
-typedef int owlink_lwip_ping_unused_t;
+typedef int owlink_lwip_icmp_unused_t;
 
-#endif /* OWLINK_LWIP_PING_ON */
+#endif /* OWLINK_LWIP_ICMP_ON */

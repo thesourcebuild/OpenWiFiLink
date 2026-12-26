@@ -7,10 +7,16 @@
 # out of it.
 idf_component_register(SRCS "../../../src/owlink.c"
                             "../../../src/owlink_health.c"
+                            "../../../src/owlink_history.c"
                             "../../../src/owlink_map.c"
+                            "../../../src/owlink_radio.c"
+                            "../../../src/owlink_scan.c"
                             "../../../src/owlink_select.c"
                             "../../../src/owlink_status.c"
+                            "../../../src/probes/esp_idf/owlink_esp_idf_ping.c"
                             "../owlink_esp_idf.c"
+                            "../owlink_esp_idf_radio.c"
+                            "../owlink_esp_idf_scan.c"
                        INCLUDE_DIRS "../../../src" ".."
                        REQUIRES esp_wifi esp_netif esp_event
                        # esp_timer_get_time(): only a private requirement of esp_wifi;
