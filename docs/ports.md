@@ -17,6 +17,19 @@ Choose your platform below. For the manager's functions and return codes, see th
 If you're adding a driver, start with [Writing a port](#writing-a-port).
 [Port rules](#port-rules) explains how the supplied ports interpret driver events.
 
+Two port features are optional: a [scan](#scanning) before joining, for the `STRONGEST` and
+`SEEN` policies, and a [health probe](#probes), a ping of the gateway. A port offers them only
+where its SDK can do them without blocking, with one exception: the UNO R4's probe.
+
+| Port | Scan before joining | Health probe |
+| --- | --- | --- |
+| Pico W (Pico SDK) | Yes | Yes, when `lwipopts.h` sets `LWIP_RAW` |
+| ESP-IDF | Yes | Yes, with `esp_ping` |
+| Arduino ESP32 | Yes | Yes, with `esp_ping` |
+| arduino-pico | Yes | Yes |
+| UNO R4 WiFi | No: its scan holds `loop()` for seconds | Yes, but it holds `loop()` about 1 s per probe |
+| MicroPython | No: `wlan.scan()` blocks | Yes, where the build has `socket.SOCK_RAW` ([README](../README.md#micropython)) |
+
 **Check setup errors.** Compare each `owlink_result_t` with `OWLINK_OK` (zero).
 Use `owlink_result_name(result)` to log failures. Two ESP-IDF functions differ.
 `owlink_esp_idf_create_sta_netif()` returns a network interface pointer or `NULL`,
@@ -77,6 +90,9 @@ else
 After startup, keep calling `owlink_poll(&wifi)`. The only blocking driver operation
 in this port is `radio_restart()`, while the chip powers up and loads firmware.
 
+For the [health probe](#pico-w-scan-and-probe), `lwipopts.h` needs `LWIP_RAW 1` (and
+`LWIP_ICMP`, on by default), as the examples set it. Without it the port offers no probe.
+
 ### Pico W link and radio
 
 **Joining.** The port calls `cyw43_arch_wifi_connect_async()` with WPA2 AES or
@@ -124,6 +140,24 @@ assert. Reset the board to recover. See [cyw43-driver issue 181](https://github.
 `info()` checks the address under the lwIP lock and reports a valid address
 with RSSI from `cyw43_wifi_get_rssi()`. It doesn't report the channel.
 
+### Pico W scan and probe
+
+**Scanning.** The port calls `cyw43_wifi_scan()` and keeps up to 16 results, one per
+access point, under the lwIP lock. The driver reports each access point in its own
+context and can't cancel a scan. Its end shows only as `cyw43_wifi_scan_active()`
+turning false, so the manager sees it at the next poll. `join()`, `leave()` and
+`radio_restart()` abandon a scan still running: its late results are dropped. A new
+scan waits while an abandoned one may still run, for at most 10 s; that round then
+goes in list order. After a `scan_timeout_ms`, the join starts while the driver may
+still be scanning.
+
+**Probing.** With `LWIP_RAW`, the port pings over an lwIP raw socket
+(`src/owlink_lwip_ping.c`). The gateway is the station interface's own, never the
+default netif, which can be the access point's. A gateway of 0.0.0.0 skips the
+probe. The reply ends the probe and calls the wake hook. Other ICMP packets go on
+to lwIP, so the board still answers pings. `leave()` abandons a probe in flight.
+A send error, such as a hung driver's, is a failed probe.
+
 ### Pico W under an RTOS
 
 Follow the [FreeRTOS example](../examples/pico/freertos) in the task that will poll.
@@ -158,10 +192,11 @@ if (self != NULL)
 
 `owlink_result_t owlink_pico_w_port(owlink_port_t *port)`
 
-The function clears `*port`, installs all seven callbacks, sets `ctx` to `NULL`
-and resets the [join tracker](#cyw43-join-tracker). Call it after `cyw43_arch_init()`
-and before `owlink_init()`. The tracker reset runs without the cyw43 lock, so
-finish setup before polling.
+The function clears `*port`, installs the seven required callbacks and the scan
+functions, sets `ctx` to `NULL` and resets the [join tracker](#cyw43-join-tracker).
+When lwIP has `LWIP_RAW` and `LWIP_ICMP`, it installs the probe too. Call it
+after `cyw43_arch_init()` and before `owlink_init()`. The tracker reset runs
+without the cyw43 lock, so finish setup before polling.
 
 A `NULL` port returns `OWLINK_ERR_NULL`. Otherwise the function returns `OWLINK_OK`.
 
@@ -179,8 +214,9 @@ to remove the hook and its argument. Both operations return `OWLINK_OK`.
 
 **What triggers a wake?** The station interface signals a link change, a DHCP
 bind (even to the same address), or interface removal and creation during a
-restart. A join failure that leaves the interface unchanged, such as a wrong
-password, is detected on the next poll.
+restart. A probe's reply wakes the task too. A join failure that leaves the
+interface unchanged, such as a wrong password, and the end of a scan are
+detected on the next poll.
 
 The port listens for `LWIP_NSC_LINK_CHANGED`, `LWIP_NSC_STATUS_CHANGED`,
 `LWIP_NSC_IPV4_ADDRESS_CHANGED`, `LWIP_NSC_IPV4_SETTINGS_CHANGED`,
@@ -205,7 +241,8 @@ One task runs the manager. It waits until the next poll or until the
 
 - **Sharing the manager.** Install a mutex with
   `owlink_set_lock(&wifi, rtosal_freertos_lock, mutex)` before other tasks use it.
-  The port's own `portMUX_TYPE` spinlock protects only the link record and wake hook.
+  The port's own `portMUX_TYPE` spinlock protects only its own data: the link record,
+  the wake hook, the scan's results and the probe's state.
 - **Flash storage.** The port selects `WIFI_STORAGE_RAM` so joins don't write to flash.
   Keep `nvs_flash_init()` in your application because the default driver uses NVS.
 - **Blocking calls.** During a radio restart, `esp_wifi_stop()` and `esp_wifi_start()`
@@ -288,7 +325,8 @@ Without a task handle, polling still runs on schedule. The example also checks
 status lines and ESP-IDF port. Its directory contains only `CMakeLists.txt` so
 ESP-IDF doesn't include other ports, tests or examples. Add `lib/OpenRTOSAL` as
 a separate component with `REQUIRES OpenRTOSAL` for the lock and wake adapters.
-OpenRTOSAL uses `PRIV_REQUIRES esp_timer`.
+OpenRTOSAL uses `PRIV_REQUIRES esp_timer`. The `owlink` component also needs
+`lwip` privately, for `esp_ping`.
 
 ### ESP-IDF events and link
 
@@ -302,6 +340,7 @@ between those operations could incorrectly report `IP_LOST`.
 | `WIFI_EVENT_STA_START` or `WIFI_EVENT_STA_STOP` | Record whether the station is running. |
 | `WIFI_EVENT_STA_CONNECTED` or `WIFI_EVENT_STA_DISCONNECTED` | Update the [ESP32 link record](#esp32-link-record), including the disconnect reason. |
 | `IP_EVENT_STA_GOT_IP` or `IP_EVENT_STA_LOST_IP` | Wake the polling task to read the current address. |
+| `WIFI_EVENT_SCAN_DONE` | Copy the scan's results into the port's buffer, then wake the polling task. An abandoned scan's results are only freed. |
 
 Wi-Fi handlers release the spinlock before signalling the polling task.
 The IP handler only signals the task. ESP-IDF can delay the lost-IP event until
@@ -324,6 +363,30 @@ for the rules on missing SSIDs and reason 8.
 | Clock | `esp_timer_get_time() / 1000` avoids a discontinuity when the RTOS tick counter wraps with a tick other than 1 ms. |
 | Random value | `esp_random()` |
 | RSSI and channel | `esp_wifi_sta_get_ap_info()` while associated |
+| Scan | `esp_wifi_scan_start(NULL, false)`; the results through `esp_wifi_scan_get_ap_record()` at `SCAN_DONE`. `join()` and `leave()` call `esp_wifi_scan_stop()` on a scan still running. |
+| Probe | An `esp_ping` session per probe. See below. |
+
+### ESP-IDF probe
+
+Each probe creates an `esp_ping` session with a count of 1 and the probe's timeout.
+The gateway comes from `esp_netif_get_ip_info()` on the station interface, and 0.0.0.0
+skips the probe. Each session has its own task and raw socket. It is deleted in its end
+callback, and ESP-IDF frees it about 1 s later. The end of the current probe wakes the
+polling task. `leave()` and the next probe stop the stored session, and only that one:
+a session that ended by itself is already deleted.
+
+- **At most two sessions alive.** A stopped session ends only when its `recvfrom()`
+  times out, and every ICMP packet that reaches the board starts that timeout again,
+  the board's own incoming pings included. With two unanswered sessions still open
+  while ICMP arrives at least once per `health_timeout_ms`, each further probe reads
+  as skipped until that traffic stops. A dead link stops it too, so the limit can't
+  hide one. On a busy LAN it can hide a dead gateway, though.
+- **The timeout is the manager's.** `esp_ping` restarts its own timeout on each foreign
+  packet, so a session can outlive `health_timeout_ms`; the manager's own timeout decides.
+- **Late replies.** A result counts only from the stored session. `esp_ping`'s echo id
+  is its task handle's low 16 bits and its sequence restarts at 1, so an abandoned
+  session's very late reply could, rarely, match a new probe.
+- **Logs.** On a dead link, `esp_ping` logs `send error` with `ESP_LOGE` once per probe.
 
 ### `owlink_esp_idf_create_sta_netif`
 
@@ -346,7 +409,8 @@ under the `owlink` tag. The example checks for this failure later when
 Call this after creating the station interface and initialising Wi-Fi, but
 before setting the mode or starting the driver. This keeps the mode in RAM too.
 Only a successful call writes to `*port`. It clears the structure, installs
-seven callbacks and sets `ctx` to `NULL`.
+the seven required callbacks, the scan functions and the probe, and sets `ctx`
+to `NULL`.
 
 | Result | Cause |
 | --- | --- |
@@ -365,8 +429,9 @@ Check the `owlink` error log for `ESP_ERR_INVALID_ARG` (null pointer),
 Register `fn(arg)` from any task. Pass `NULL` to remove the hook and its argument.
 The function updates the hook under the spinlock and returns no value.
 
-The port calls the hook for the six station events [listed above](#esp-idf-events-and-link).
-It runs in the ESP-IDF event-loop task after the spinlock is released. Signal the
+The port calls the hook for the station and scan events [listed above](#esp-idf-events-and-link),
+in the ESP-IDF event-loop task, and at the end of a probe, in that probe's `esp_ping`
+task. It always runs after the spinlock is released. Signal the
 polling task with `rtosal_freertos_wake`, a semaphore or an event group, then return
 immediately. Leave `owlink_wake()` to the polling task because it can take a mutex.
 
@@ -378,7 +443,7 @@ The library selects a file in `src/owlink_arduino*` based on your board.
 | --- | --- | --- |
 | [ESP32 core](#esp32-core) 3.0 or later | `ARDUINO_ARCH_ESP32` | Disconnecting while associated can take up to 100 ms. |
 | [Pico W or Pico 2 W](#arduino-pico) | `ARDUINO_ARCH_RP2040` without mbed | Starting a join can take one attempt. Restarting reloads firmware. |
-| [UNO R4 WiFi](#uno-r4-wifi) | `ARDUINO_UNOWIFIR4` with WiFiS3 | Each serial call can take 10 seconds if the module stops responding. |
+| [UNO R4 WiFi](#uno-r4-wifi) | `ARDUINO_UNOWIFIR4` with WiFiS3 | Each serial call can take 10 seconds if the module stops responding. With the health probes on, each probe takes about 1 s, or 2 s without a reply. |
 
 In `setup()`, call [`owlink_arduino_port()`](#owlink_arduino_port) before
 `owlink_init()` and before enabling station mode. On the UNO R4, omit
@@ -436,6 +501,15 @@ late events and pending disconnects.
 | Restart | Switch from `WIFI_OFF` to `WIFI_STA` with `WiFi.mode()`. A failed disconnect can prevent `WiFi.disconnect(true)` from powering off the radio. |
 | Status | Read `WiFi.localIP()`, RSSI and channel while associated. |
 | Timing and jitter | `millis()` and `esp_random()` |
+| Scan | `WiFi.scanNetworks(true)`, then `WiFi.scanComplete()` from the polling task, which copies the results into the port's buffer at the end. |
+| Probe | An `esp_ping` session per probe, as the [ESP-IDF probe](#esp-idf-probe), to `WiFi.gatewayIP()`. Nothing wakes `loop()`: the next poll sees the end. |
+
+**Scanning.** The core's results live in a list that its event task frees and
+reallocates when a scan ends, so only the polling task reads them, and the port never
+calls `scanDelete()`. `join()` and `leave()` stop a scan still running with
+`esp_wifi_scan_stop()`. While the core still runs a scan, a new one doesn't start and
+that round goes in list order. Just as a scan ends, `scanNetworks(true)` can report a
+start that didn't happen; the scan that just ended then counts, its results seconds old.
 
 ### arduino-pico
 
@@ -469,6 +543,17 @@ your sketch uses it.
 `info()` provides the address, RSSI and channel. The clock uses `millis()`
 and jitter uses `rp2040.hwrand32()`.
 
+**Scanning.** The port calls `cyw43_wifi_scan()` itself, as the Pico SDK port does,
+rather than `WiFi.scanNetworks()`: the core keeps its results in a `std::map` that the
+driver's callback writes while `scanNetworks()` may clear it. The port's buffer is
+guarded by a `critical_section_t`, since under FreeRTOS the callback runs in the core's
+lwIP task. The rules are the [Pico W's](#pico-w-scan-and-probe), stale scan included.
+
+**Probing.** The probe is the Pico W's lwIP raw socket, to `WiFi.gatewayIP()`. The port
+takes no lwIP lock around it: the core wraps every `raw_*` and `pbuf_*` call, and
+holding a lock there would deadlock. The probe's own state uses the same
+`critical_section_t`. Nothing wakes `loop()`: the next poll sees the reply.
+
 ### UNO R4 WiFi
 
 WiFiS3 communicates over serial with the onboard ESP32-S3. These notes cover
@@ -497,18 +582,44 @@ until a write fails.
 `random(n)` uses the RA4M1 hardware random generator unless `randomSeed()`
 switches it to `rand()`.
 
+**No scan.** `WiFi.scanNetworks()` holds `loop()` for the whole scan, seconds every
+round, so the port offers none. `STRONGEST` and `SEEN` go in list order.
+
+**The health probe is synchronous.** It is the one probe of all ports that holds
+`loop()`. The port sends `+PING` as `WiFi.ping()` does, through the WiFiS3 modem
+transport. The bridge firmware's ping waits out its 1 s interval before it answers.
+
+| Cost | |
+| --- | --- |
+| Time per probe | about 1 s when answered, about 2 s when not, up to 12 s if the module hangs |
+| Serial exchanges per probe | two with the gateway (`WiFi.gatewayIP()`, then `+PING`), one with a set `health_target`, plus `+FWVERSION` until the firmware version is known |
+| `health_timeout_ms` | can't shorten any of it |
+
+- **Bridge firmware 0.5.0 or later.** Older firmware answers `ERROR` to `+PING`, so the
+  port asks for the version first and skips every probe below 0.5.0. A known version is
+  kept. A module that doesn't answer `+FWVERSION` stays unknown and its probe is skipped;
+  that costs 10 s per probe, though such a module normally reads `DOWN` first.
+- **WiFiS3:** the port needs `ModemClass::timeout()`, in Arduino UNO R4 Boards 1.0.4
+  and later (1.0.0 to 1.0.2 lack it). Built with 1.6.0.
+- **A long period.** Use a `health_period_ms` of a few minutes on this board, such as
+  300000 (5 minutes).
+- A module that stops answering reads `DOWN` first, and the manager fails with
+  `LINK_LOST` before any probe. The probe's value is the case where the module still
+  answers but traffic doesn't pass.
+
 ### `owlink_arduino_port`
 
 `owlink_result_t owlink_arduino_port(owlink_port_t *port)`
 
 Call this in `setup()` before enabling Wi-Fi so the ESP32 handler sees the
 first `STA_START` event. On success, the function clears `*port`, sets `ctx`
-to `NULL` and installs all seven callbacks.
+to `NULL` and installs the seven required callbacks, the board's scan
+functions where it has them, and its probe.
 
 | Board | Setup |
 | --- | --- |
 | ESP32 | Reset the link record to `OFF`, disable automatic reconnects and persistence, call `Network.begin()` and register the handler once with `esp_event_handler_instance_register()`. |
-| arduino-pico | Reset the join tracker and call `WiFi.setTimeout(0)`. |
+| arduino-pico | Set up the port's critical section once, give it to the probe, reset the join tracker and call `WiFi.setTimeout(0)`. |
 | UNO R4 WiFi | Call `WiFi.setTimeout(0UL)`. |
 
 A null pointer returns `OWLINK_ERR_NULL` without changing anything. Otherwise
@@ -531,6 +642,18 @@ the same logic as the boards. See the M rows in [SCENARIOS.md](../SCENARIOS.md).
 | `OWLINK_ESP_REASON_*` | `wifi_err_reason_t` | ESP-IDF and Arduino ESP32 |
 | `OWLINK_CYW43_LINK_*` | `CYW43_LINK_*` | Pico SDK and arduino-pico |
 | `OWLINK_WL_*` | `wl_status_t` | UNO R4 |
+
+The scan buffer, the ICMP echo and the UNO R4's firmware check are shared rules too.
+
+| Function | What it does | Ports |
+| --- | --- | --- |
+| `owlink_scan_keep()` | Keep a result in a port's buffer: one per BSSID, the stronger reading; a full buffer swaps its weakest result for a stronger one. | every scanning port |
+| `owlink_scan_set_ssid()` | Copy an SSID by its length (cyw43 gives 32 bytes without a terminator) and terminate it. | every scanning port |
+| `owlink_cyw43_scan_may_start()` | Whether a scan may start while an abandoned one may still run, for at most a stale time. | Pico SDK, arduino-pico |
+| `owlink_icmp_echo_build()` | Build an echo request: 8 bytes of header with its checksum, then 8 of payload. | Pico SDK, arduino-pico |
+| `owlink_icmp_echo_match()` | Whether a packet, from its IPv4 header on, is the reply to an id and a sequence. The header's length is read from it; the checksum isn't checked. | Pico SDK, arduino-pico |
+| `owlink_unor4_fw_has_ping()` | Read the bridge firmware's version: `PING` from 0.5.0, `NO_PING` below, `UNKNOWN` for no answer or not a version. | UNO R4 |
+| `owlink_unor4_ping_ok()` | A `+PING` answer of 0 or more is a reply; `WL_PING_*` (-1 to -4) is not. | UNO R4 |
 
 Each port checks these numbers at compile time with `_Static_assert` in C or
 `static_assert` in C++. An SDK that changes a value will fail the build.
@@ -612,8 +735,10 @@ protect driver data separately, as the ESP-IDF port does with its spinlock.
 
 ### The port's functions
 
-All seven callbacks are required. A missing callback causes `owlink_init()`
-to return `OWLINK_ERR_PORT`.
+Seven callbacks are required. A missing callback causes `owlink_init()`
+to return `OWLINK_ERR_PORT`. The [scan](#scanning) and the [probe](#probes)
+are optional sets: leave a set's fields `NULL` when the driver can't do it
+without blocking. Part of a set also returns `OWLINK_ERR_PORT`.
 
 | Callback | Implementation |
 | --- | --- |
@@ -711,9 +836,59 @@ Document whether the hook runs in a task, interrupt or driver call. This determi
 which signalling mechanism is safe. OpenRTOSAL's `rtosal_wake_fn_t` matches the
 hook signature. A semaphore or event group can also work.
 
+### Scanning
+
+`OWLINK_SELECT_STRONGEST` and `OWLINK_SELECT_SEEN` scan before choosing a network.
+A port offers a scan with three callbacks, all of them or none.
+
+| Callback | Implementation |
+| --- | --- |
+| `scan_start(ctx)` | Start a scan without waiting for it, and clear the port's results. Return `false` if it couldn't start; that round then goes in list order. |
+| `scan_poll(ctx)` | Return `OWLINK_SCAN_RUNNING`, `OWLINK_SCAN_DONE` or `OWLINK_SCAN_FAILED`. Called from the polling task only, so the port may copy the driver's results here. |
+| `scan_entry(ctx, index, &out)` | Copy result `index` of the port's buffer into `out`. Return `false` past the last one. Any task may call it. |
+
+- **The buffer.** Keep up to 16 results under the port's own lock, one per access
+  point, with `owlink_scan_keep()`. Copy each SSID by its length with
+  `owlink_scan_set_ssid()`, since some drivers don't terminate it. `scan_entry()`
+  reads only this buffer, never the driver's own list.
+- **Results last until the next scan.** `leave()` and `join()` keep them, unlike
+  what the port keeps for an attempt. `scan_start()` clears them.
+- **Abandoning.** `join()`, `leave()` and a new `scan_start()` abandon a scan still
+  running. Number each scan, and drop results that come from an abandoned one.
+  Stop the driver's scan where it can: some drivers can't join while scanning.
+- **Never block.** A driver whose scan waits for its results, such as the UNO R4's
+  or MicroPython's, offers no scan.
+- **Waking.** A port with a wake hook may call it when a scan ends. Otherwise the
+  manager sees the end at its next poll.
+
+### Probes
+
+A health probe is one ICMP echo, a ping, to the gateway or to `health_target`. A port
+offers it with two callbacks, both or none.
+
+| Callback | Implementation |
+| --- | --- |
+| `probe_start(ctx, target, timeout_ms)` | Send one echo to `target`. A target of 0.0.0.0 is the station interface's gateway: resolve it before sending, and return `false` for 0.0.0.0. Return `false` when no probe could be sent: no gateway, no buffer, the port's own limit. `timeout_ms` is for SDKs that need one; the manager times the probe itself. |
+| `probe_read(ctx)` | Return `OWLINK_PROBE_RUNNING`, `OWLINK_PROBE_OK` or `OWLINK_PROBE_FAILED` for the latest probe. Any task may call it. |
+
+- **A send error is a failed probe, not a skipped one.** Once the packet is built,
+  return `true` and let `probe_read()` report `FAILED`. A hung driver fails its sends,
+  and that is the failure the probes are there to catch.
+- **Abandoning.** `leave()` and the next `probe_start()` abandon a probe. Give each
+  probe its own id and sequence number, or session, so a late reply never counts.
+  An abandoned probe reads `RUNNING`.
+- **Other packets.** A raw receive callback consumes only its own reply. Pass every
+  other packet on, so the device still answers pings.
+- **Never block.** The UNO R4's synchronous `+PING` is the one documented exception.
+- **Waking.** A port with a wake hook calls it when a probe ends.
+- **Helpers.** `owlink_icmp_echo_build()` and `owlink_icmp_echo_match()` build and
+  match the echo ([Port rules](#port-rules)). On lwIP, `src/owlink_lwip_ping.{h,c}`
+  is the whole probe: the port supplies the lock and unlock hooks and resolves the
+  gateway. The lwIP calls run in whatever context the port makes legal.
+
 ### Adding a port
 
-1. Implement the callbacks and configure `no_open_networks`.
+1. Implement the callbacks, the optional scan and probe, and configure `no_open_networks`.
 2. Add the SDK mappings to `owlink_map.c` as pure functions. Add a host test
    and a row in [SCENARIOS.md](../SCENARIOS.md).
 3. Verify numeric codes against the SDK constants at compile time. See the

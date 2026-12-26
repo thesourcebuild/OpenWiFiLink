@@ -5,20 +5,22 @@ a failure, waits for the driver's own recovery, and restarts the radio after rep
 failures that a restart can help with. It never reboots the board. Nothing else in the
 firmware reconnects, so there is one owner.
 
-With a list of networks it moves to the next one when a join fails. When the application's
-own check sees no traffic on a link that still reports connected, it rejoins, and a hung
-driver that keeps "connecting" still reaches the radio restart. The network can be changed
-while it runs.
+With a list of networks it moves to the next one when a join fails, or scans first and joins
+the strongest one in range. When its own ping of the gateway, or the application's own check,
+sees no traffic on a link that still reports connected, it rejoins, and a hung driver that
+keeps "connecting" still reaches the radio restart. The network can be changed while it runs.
 
-- **Core:** `src/owlink.{h,c}` and `src/owlink_result.h` (the result codes), plain C99 with
-  static memory (MISRA C:2012 rules 15.5 and 17.2: one `return` per function, no
-  recursion). Runs from a bare-metal superloop or an RTOS task.
+- **Core:** `src/owlink.{h,c}` and `src/owlink_result.h` (the result codes), with
+  `src/owlink_select.{h,c}` (choosing the network) and `src/owlink_health.{h,c}` (the health
+  probes) inside it; plain C99 with static memory (MISRA C:2012 rules 15.5 and 17.2: one
+  `return` per function, no recursion). Runs from a bare-metal superloop or an RTOS task.
 - **Port rules:** `src/owlink_map.{h,c}`, the platforms' codes and the ports' rules
   as pure functions.
 - **Status lines:** `src/owlink_status.{h,c}`, the status as text lines for a
   console, a log or a CLI command.
 - **Ports:** `ports/pico_w` (Pico SDK), `ports/esp_idf` (ESP-IDF), and the Arduino port in
-  `src/` (the Arduino ESP32 core, arduino-pico and the UNO R4 WiFi).
+  `src/` (the Arduino ESP32 core, arduino-pico and the UNO R4 WiFi); `src/owlink_lwip_ping.{h,c}`
+  is the health probe of the two cyw43 ports.
 - **MicroPython twin:** `micropython/owlink.py`, for the cyw43 (Pico W, Pico 2 W) and
   ESP32 drivers: the same states, transitions, reasons, backoff, escalation and status lines.
 - **Tests:** `tests/test_owlink.c` and `tests/test_owlink.py` implement every
@@ -93,7 +95,9 @@ git -C OpenWiFiLink submodule update --init lib/OpenRTOSAL lib/FreeRTOS-Kernel
 ## Examples
 
 Each one joins your network, logs every event (`WIFI FAILED reason=AUTH_FAILED code=202
-retry_ms=1430 ssid=MyNetwork`), and prints the status lines every 30 s.
+retry_ms=1430 ssid=MyNetwork`), and prints the status lines every 30 s. The Pico SDK and
+ESP-IDF examples also take an optional second network: they scan before joining, join the
+stronger one, print the scan's results, and ping the gateway every 30 s while connected.
 
 | Example | Board | Build |
 |---|---|---|
@@ -104,7 +108,8 @@ retry_ms=1430 ssid=MyNetwork`), and prints the status lines every 30 s.
 | [examples/micropython/asyncio_basic.py](examples/micropython/asyncio_basic.py) | MicroPython on Pico W / Pico 2 W, ESP32 | copy `micropython/owlink.py` and your `wifi_credentials.py` to the board, then `mpremote run asyncio_basic.py` (or save the example there as `main.py`); it also checks traffic with an HTTP `HEAD` to a LAN server |
 
 The Pico SDK and ESP-IDF examples take the network from `wifi_credentials.h`: copy
-`wifi_credentials.example.h` to `wifi_credentials.h` next to it and set your network there.
+`wifi_credentials.example.h` to `wifi_credentials.h` next to it and set your network there,
+and a second one in `WIFI_SSID2` and `WIFI_PASSWORD2` if you like (left empty, one network).
 git ignores that file; without it the build stops with an `#error` saying so. The
 MicroPython example does the same with `wifi_credentials.example.py` and
 `wifi_credentials.py`.
@@ -182,11 +187,13 @@ Presets of one machine go in `CMakeUserPresets.json`, which git ignores.
 | `CONNECTED` | joined with an address |
 | `RECOVERING` | link interrupted; the driver rejoins or renews the address by itself |
 | `BACKOFF` | waiting before the next attempt |
+| `SCANNING` | scanning before choosing the network to join (the `STRONGEST` and `SEEN` policies) |
 
 The reason (why a state was left) is kept apart from the state, with the platform's raw
 code: `AUTH_FAILED` (a wrong password or a weak signal), `AP_NOT_FOUND`, `ASSOC_FAILED`,
 `CONNECT_FAILED` (unclassified), `DHCP_TIMEOUT`, `JOIN_TIMEOUT`, `LINK_LOST`, `IP_LOST`,
-`RECOVERY_TIMEOUT`, `DRIVER_ERROR`, `NO_TRAFFIC` (the application's check saw no traffic).
+`RECOVERY_TIMEOUT`, `DRIVER_ERROR`, `NO_TRAFFIC` (the health probes or the application's check
+saw no traffic).
 
 ## Transitions
 
@@ -214,24 +221,29 @@ produces `DISCONNECTED` followed by `STOPPED`. See [Handle Wi-Fi events](#handle
 | `IDLE` | change of networks requested | `IDLE` (the change made) | — | — |
 | any but `IDLE` | change of networks requested | `STARTING`, `leave()` (the change made) | `NETWORK_CHANGED` | — |
 | `STARTING` | `LEAVING`, less than `leave_timeout_ms` in the state | (stays: the join waits) | — | — |
-| `STARTING` | not `OFF` | `JOINING`, `join()` | `JOINING` | — |
+| `STARTING` | not `OFF`, the choice needs a scan and `scan_start()` returned true | `SCANNING` | `SCANNING` | — |
+| `STARTING` | not `OFF` | `JOINING`, `join()` of the network chosen | `JOINING` | — |
 | `STARTING` | `start_timeout_ms` over | `BACKOFF` | `FAILED` | `DRIVER_ERROR` |
+| `SCANNING` | `OFF` | `BACKOFF` (no `leave()`: the interface is off) | `FAILED` | `DRIVER_ERROR` |
+| `SCANNING` | the scan ended or failed, or `scan_timeout_ms` over | `JOINING`, `join()` of the network chosen | `JOINING` | — |
 | `JOINING` | `join()` returned false | `BACKOFF`, `leave()` | `FAILED` | `DRIVER_ERROR` |
 | `JOINING` | `UP` | `CONNECTED` | `CONNECTED` | — |
 | `JOINING` | `FAILED` | `BACKOFF`, `leave()` | `FAILED` | the port's reason; `LINK_LOST` becomes `CONNECT_FAILED` |
 | `JOINING` | `join_timeout_ms` over | `BACKOFF`, `leave()` | `FAILED` | `DHCP_TIMEOUT` if `NO_IP`; else the reason a `JOINING` reading carries (a failure this attempt met while the platform retries by itself); else `JOIN_TIMEOUT` |
-| `CONNECTED` | traffic reported OK for this connection | (taken before the link is read; after a `NO_TRAFFIC` failure the escalation count starts over) | — | — |
+| `CONNECTED` | traffic reported OK for this connection, or a health probe answered | (taken right after the link is read, whatever it reads; after a `NO_TRAFFIC` failure the escalation count starts over) | — | — |
 | `CONNECTED` | `JOINING` / `NO_IP` | `RECOVERING` | `LINK_INTERRUPTED` | `LINK_LOST` / `IP_LOST` (a disconnect, not a failure) |
 | `CONNECTED`, `RECOVERING` | `DOWN` | `BACKOFF`, `leave()` | `FAILED` | `LINK_LOST` |
 | `CONNECTED`, `RECOVERING` | `FAILED` | `BACKOFF`, `leave()` | `FAILED` | the port's reason |
 | `JOINING`, `CONNECTED`, `RECOVERING` | `OFF` | `BACKOFF` | `FAILED` | `DRIVER_ERROR` |
 | `CONNECTED` | `UP`, no traffic reported for this connection | `BACKOFF`, `leave()` | `FAILED` | `NO_TRAFFIC` |
+| `CONNECTED` | `UP`, `health_failures` health probes failed in a row | `BACKOFF`, `leave()` | `FAILED` | `NO_TRAFFIC` |
 | `RECOVERING` | `UP` | `CONNECTED` | `CONNECTED` | — |
 | `RECOVERING` | `recovery_timeout_ms` over | `BACKOFF`, `leave()` | `FAILED` | `RECOVERY_TIMEOUT` |
 | `BACKOFF` | delay over, restart due | `STARTING`, `radio_restart()` | `RADIO_RESTARTED` | — |
 | `BACKOFF` | delay over, `OFF` | `STARTING` | `INTERFACE_OFF` | — |
 | `BACKOFF` | delay over, `LEAVING`, less than `leave_timeout_ms` since | (stays: the join waits) | — | — |
-| `BACKOFF` | delay over | `JOINING`, `join()` | `JOINING` | — |
+| `BACKOFF` | delay over, the choice needs a scan and `scan_start()` returned true | `SCANNING` | `SCANNING` | — |
+| `BACKOFF` | delay over | `JOINING`, `join()` of the network chosen | `JOINING` | — |
 
 ### Why a join can be delayed
 
@@ -259,6 +271,13 @@ this in `BACKOFF`, `STARTING` and `IDLE` and doesn't count another failure.
 | A join failed or the application reported `NO_TRAFFIC` | Try the next network in the list. After the last one, start again at the first. |
 | An established connection failed for any other reason | Retry the same network first. |
 | You stopped the manager or replaced the network list | Start with the first network. |
+
+That is list order, the default. With `select` set to `OWLINK_SELECT_STRONGEST`, the manager
+scans before it chooses and joins the strongest network the scan saw; `OWLINK_SELECT_SEEN`
+joins the networks the scan saw in list order. Networks the scan didn't see, hidden ones
+included, come after. With `prefer_last`, the network that last connected goes first. Each
+network is tried at most once per round, and the scan runs once per round, only when two or
+more networks are left to try. See [Choosing the network](docs/api.md#choosing-the-network).
 
 ### How long does the manager wait before retrying?
 
@@ -382,7 +401,8 @@ Keep it short. If another task owns a socket, notify that task to open or close 
 | Event | What happened |
 | --- | --- |
 | `STARTED` | The manager is waiting for the interface to come up. |
-| `JOINING` | The driver started a connection attempt. |
+| `SCANNING` | The manager is scanning before it chooses the network to join. |
+| `JOINING` | The driver started a connection attempt on the network chosen. |
 | `CONNECTED` | Wi-Fi has an IP address. You can send traffic. |
 | `DISCONNECTED` | The connection went down. Stop sending traffic. |
 | `LINK_INTERRUPTED` | The link or IP address was lost. The driver has time to recover. |
@@ -396,7 +416,9 @@ When the manager leaves `CONNECTED`, it sends `DISCONNECTED` first. The next eve
 explains why. If recovery later fails, you get `FAILED` without a second `DISCONNECTED`.
 
 Copy `ev->ssid` before returning if you need it later. On `DISCONNECTED` it names the
-network you left. On `STARTED` and `NETWORK_CHANGED` it names the network to try first.
+network you left. On `STARTED` and `NETWORK_CHANGED` it names the list's first network,
+though a policy that chooses may join another first. On `JOINING` it names the network
+being joined.
 
 ### Read or print the status
 
@@ -425,7 +447,8 @@ Next retry  : in 1.4 s
 ```
 
 With several networks, the output shows the current position in the list and names
-the network that failed when known. See [status lines](docs/api.md#owlink_status_lines)
+the network that failed when known. With the health probes on, a `Health` line counts the
+probes sent, failed and skipped. See [status lines](docs/api.md#owlink_status_lines)
 for optional fields and error messages.
 
 ### Configure timeouts and retries
@@ -445,17 +468,47 @@ field, then pass `&cfg` instead.
 | `jitter_pct` | 50% | Random variation around the nominal delay |
 | `restart_after_failures` | 5 | Failures that count toward a radio restart. Set to 0 to disable. |
 | `leave_timeout_ms` | 300 ms | Time to let the previous connection close. Set to 0 to skip. |
+| `select` | list order | How each join chooses its network: `OWLINK_SELECT_ORDER`, `OWLINK_SELECT_STRONGEST` or `OWLINK_SELECT_SEEN` |
+| `prefer_last` | off | Try the network that last connected first |
+| `scan_timeout_ms` | 10 s | The longest scan before a join |
+| `health_period_ms` | 0 (off) | Time between [health probes](#checking-traffic) while connected |
+| `health_timeout_ms` | 5 s | How long a probe waits for its reply |
+| `health_failures` | 2 | Failed probes in a row before a rejoin |
+| `health_target` | 0.0.0.0 | The address to ping. 0.0.0.0 means the gateway. |
 
 Use positive timeouts except where the table allows zero. Keep the base delay at or
-below the maximum and jitter at or below 100%. Invalid settings return
-`OWLINK_ERR_CONFIG`. SSIDs must be 1 to 32 bytes and passwords at most 64 bytes.
+below the maximum and jitter at or below 100%. With the health probes on, keep their
+timeout below their period and `health_failures` at 1 or more. Invalid settings return
+`OWLINK_ERR_CONFIG`; health probes on a port that can't ping return
+`OWLINK_ERR_UNSUPPORTED`. SSIDs must be 1 to 32 bytes and passwords at most 64 bytes.
 
 ### Checking traffic
 
-Wi-Fi can stay connected even when packets stop getting through. If your application
-already sends requests to a local device, use the replies to check the connection.
-Otherwise, send a DNS query or an HTTP request to a reliable local service. Give each
-request a timeout. A writable socket alone doesn't tell you whether you got a reply.
+Wi-Fi can stay connected even when packets stop getting through. The manager can check
+for that itself, and your application can add its own checks.
+
+**Let the manager ping the gateway.** Set `health_period_ms`, for example to 30000, and
+while connected the manager pings the router every 30 s through the port. Two failed pings
+in a row (`health_failures`) make it disconnect and rejoin with `NO_TRAFFIC`, which counts
+toward a radio restart. A reply resets that count, as a traffic OK report does.
+
+```c
+owlink_config_t cfg;
+(void)owlink_config_defaults(&cfg);
+cfg.health_period_ms = 30000U;          /* ping the gateway every 30 s */
+owlink_result_t result = owlink_init(&wifi, &port, &cfg, WIFI_SSID, WIFI_PASSWORD);
+```
+
+Every port can ping, with conditions. On the Pico SDK it needs `LWIP_RAW` in `lwipopts.h`.
+On the UNO R4 it needs bridge firmware 0.5.0 or later (below that every ping is skipped), and
+each ping holds `loop()` for about a second. MicroPython needs a build with `socket.SOCK_RAW`.
+See [the ports](docs/ports.md) and [health probes](docs/api.md#health-probes).
+
+**Check a service yourself.** A ping shows that the link to the router carries traffic.
+To check a service the device needs, use your application's own requests. If it already
+sends requests to a local device, use the replies. Otherwise, send a DNS query or an HTTP
+request to a reliable local service. Give each request a timeout. A writable socket alone
+doesn't tell you whether you got a reply.
 
 OpenWiFiLink leaves the request and its timeout to your application. **Keep polling
 while you wait.** Use a separate task for a blocking request, or start the request
@@ -511,6 +564,21 @@ owlink_result_t result = owlink_init_networks(&wifi, &port, NULL, networks, 2U);
 The manager tries Home first. If joining fails or you report no traffic, it tries
 Phone next, then wraps back to Home. After an ordinary link loss, it retries the
 same network first. Stopping the manager resets the list to the first entry.
+
+To join the strongest network in range instead, choose a policy in the configuration.
+The manager then scans before it chooses, on the ports that can scan
+([docs/ports.md](docs/ports.md)).
+
+```c
+owlink_config_t cfg;
+(void)owlink_config_defaults(&cfg);
+cfg.select = (uint8_t)OWLINK_SELECT_STRONGEST;   /* scan, then the strongest network seen */
+owlink_result_t result = owlink_init_networks(&wifi, &port, &cfg, networks, 2U);
+```
+
+`owlink_get_scan_entry()` reads the scan's results, for a log or a list of networks to
+show. See [Which network gets tried next?](#which-network-gets-tried-next) and
+[Choosing the network](docs/api.md#choosing-the-network).
 
 Keep the array and its strings alive and unchanged while the manager uses them.
 A static array works well. See [list validation](docs/api.md#owlink_init_networks)
@@ -581,6 +649,13 @@ because the MicroPython manager has no lock.
 - **To check status**, use `wifi.status()` or print each line from
   `owlink.status_lines(wifi)`. Report traffic with `wifi.report_traffic_ok(connection)`
   or `wifi.report_no_traffic(connection)`.
+- **For health probes**, pass `health_period_ms=30000` (and `health_timeout_ms`,
+  `health_failures`, `health_target=(a, b, c, d)` as in C). The board links ping over a
+  raw socket, where the MicroPython build has `socket.SOCK_RAW`; on a link without one,
+  `health_period_ms` raises `ValueError`.
+- **Choosing the network**: `select=owlink.SELECT_STRONGEST` and `SELECT_SEEN` need a link
+  that can scan. The board links can't, because `wlan.scan()` blocks, so those policies go in
+  list order there. `prefer_last=True` works on every link.
 
 #### Board-specific behavior
 
@@ -593,6 +668,13 @@ when you change only the password. If it never disappears, the join times out.
 during a new connection attempt. The driver can't distinguish a repeated failure
 from that old code. For example, entering the same wrong password twice can produce
 `JOIN_TIMEOUT (code 202)` on the second attempt.
+
+**Health probes.** On the Pico W, while a probe waits for its reply, the board doesn't
+answer pings: MicroPython's raw socket takes every ICMP packet, for at most
+`health_timeout_ms` per period. A ping that arrives first takes the socket's one slot, and
+the probe then fails; the default `health_failures` of 2 absorbs that. When `sendto()`
+raises `ENOMEM`, the probe counts as skipped, even where lwIP's send failed for memory. The
+ESP32 keeps answering pings during a probe.
 
 **Pico W.** Use MicroPython 1.24 or later so the driver can verify that DHCP assigned
 an address after each join. Earlier versions can report `CONNECTED` with an old
@@ -739,7 +821,7 @@ timeouts and retries. The port starts driver operations and reports what happene
 
 ### Required callbacks
 
-Implement all seven callbacks. If any is missing, `owlink_init()` returns
+Implement the seven required callbacks. If any is missing, `owlink_init()` returns
 `OWLINK_ERR_PORT`. The manager passes `port.ctx` as the first argument to each one.
 
 | Callback | What to do |
@@ -759,6 +841,16 @@ can then reuse the original buffers.
 **Open networks.** A `NULL` password means an open network. If your driver can't
 join one, set `port.no_open_networks = true`. The manager will reject that configuration
 with `OWLINK_ERR_UNSUPPORTED` before calling `join()`.
+
+### Optional callbacks
+
+Two sets are optional. Leave a set's fields `NULL` if the driver can't do it without
+blocking. Supplying part of a set returns `OWLINK_ERR_PORT`.
+
+| Set | Callbacks | Used for |
+| --- | --- | --- |
+| [Scan](docs/ports.md#scanning) | `scan_start(ctx)`, `scan_poll(ctx)`, `scan_entry(ctx, index, &out)` | The `STRONGEST` and `SEEN` policies, and `owlink_get_scan_entry()` |
+| [Probe](docs/ports.md#probes) | `probe_start(ctx, target, timeout_ms)`, `probe_read(ctx)` | The health probes |
 
 ### What should `link_status()` report?
 
@@ -813,9 +905,9 @@ ESP-IDF includes the SSID in its connection events.
 | `src/owlink_arduino*` | the Arduino ESP32 core 3.0 or later, arduino-pico (Pico W / Pico 2 W), the UNO R4 WiFi | `owlink_arduino_port()` | [Arduino](docs/ports.md#arduino) |
 
 Each port's page gives its setup and the order of its calls, which of its SDK's calls block,
-where its wake hook runs, and what it can't tell apart. The setup calls return
-`owlink_result_t`, except `owlink_esp_idf_create_sta_netif()` (the netif, or NULL) and
-`owlink_esp_idf_set_wake()` (which can't fail). The rules the ports share
+where its wake hook runs, what it can't tell apart, and whether it can scan and ping. The
+setup calls return `owlink_result_t`, except `owlink_esp_idf_create_sta_netif()` (the netif,
+or NULL) and `owlink_esp_idf_set_wake()` (which can't fail). The rules the ports share
 (`src/owlink_map.{h,c}`) are under [Port rules](docs/ports.md#port-rules).
 
 ## Code mapping
@@ -852,7 +944,7 @@ The C tests without CMake (this builds `test_owlink` only, not the threaded test
 
 ```sh
 mkdir -p build && gcc -std=gnu99 -Wall -Wextra -Wundef -Werror -Isrc tests/test_owlink.c \
-    src/owlink.c src/owlink_map.c src/owlink_status.c \
+    src/owlink.c src/owlink_select.c src/owlink_health.c src/owlink_map.c src/owlink_status.c \
     -o build/test_owlink && build/test_owlink
 ```
 

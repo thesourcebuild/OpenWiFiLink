@@ -4,9 +4,9 @@
  *        every health_period_ms, and a NO_TRAFFIC rejoin after health_failures in a row.
  *
  * The first probe goes a period after CONNECTED is entered, each next one a period after the
- * previous one ended (or couldn't be sent). The port's result is read before the timeout is
- * applied, so a probe that finished keeps its result. A probe's start is stamped after the
- * port's call returns.
+ * poll that read the previous one's result (or found it couldn't be sent). The port's result
+ * is read before the timeout is applied, so a probe that finished keeps its result. A probe's
+ * start is stamped after the port's call returns.
  *
  * SPDX-License-Identifier: MIT
  */

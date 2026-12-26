@@ -21,13 +21,15 @@ behaviour in [SCENARIOS.md](../SCENARIOS.md). The MicroPython twin has the same 
 - Networks: [`owlink_set_network()`](#owlink_set_network),
   [`owlink_set_networks()`](#owlink_set_networks)
 - Reading: [`owlink_get_status()`](#owlink_get_status), [`owlink_get_info()`](#owlink_get_info),
+  [`owlink_get_scan_entry()`](#owlink_get_scan_entry),
   [`owlink_is_connected()`](#owlink_is_connected), [`owlink_status_lines()`](#owlink_status_lines)
 - Traffic: [`owlink_report_no_traffic()`](#owlink_report_no_traffic),
-  [`owlink_report_traffic_ok()`](#owlink_report_traffic_ok)
+  [`owlink_report_traffic_ok()`](#owlink_report_traffic_ok), [health probes](#health-probes)
 - Names: [`owlink_result_name()`](#owlink_result_name), [`owlink_state_name()`](#owlink_state_name),
   [`owlink_reason_name()`](#owlink_reason_name), [`owlink_event_name()`](#owlink_event_name),
   [`owlink_reason_hint()`](#owlink_reason_hint)
-- [Types](#types): the macros, the configuration, the status, the events and reasons
+- [Types](#types): the macros, the configuration, [choosing the network](#choosing-the-network),
+  the status, the scan results, the events and reasons
 
 ## Results
 
@@ -47,13 +49,14 @@ logged; see [docs/ports.md](ports.md#owlink_esp_idf_create_sta_netif)). The name
 | `OWLINK_ERR_PASSWORD` | 4 | a password longer than `OWLINK_PASSWORD_MAX_LEN` (64) bytes | the same four |
 | `OWLINK_ERR_NETWORKS` | 5 | a list of 0 networks, or more than `OWLINK_NETWORKS_MAX` (255) | `owlink_init_networks()`, `owlink_set_networks()` |
 | `OWLINK_ERR_CONFIG` | 6 | an invalid configuration value ([limits](#owlink_config_t)) | `owlink_init()`, `owlink_init_networks()` |
-| `OWLINK_ERR_PORT` | 7 | the port lacks one of its seven functions | `owlink_init()`, `owlink_init_networks()` |
+| `OWLINK_ERR_PORT` | 7 | the port lacks one of its seven required functions, or has only part of the scan functions (`scan_start`, `scan_poll`, `scan_entry`) or of the probe functions (`probe_start`, `probe_read`) | `owlink_init()`, `owlink_init_networks()` |
 | `OWLINK_ERR_LOCK` | 8 | the lock hook's take failed: the call changed nothing; or `owlink_set_lock()`'s trial of a new hook failed: the hook isn't kept | the functions that take the lock ([the list](#a-failed-take-or-give)); `owlink_set_lock()` |
 | `OWLINK_ERR_UNLOCK` | 9 | the take worked and the call took effect, but the hook's give failed | the functions that take the lock (`owlink_set_lock()` takes none) |
 | `OWLINK_ERR_NOT_CONNECTED` | 10 | a traffic report outside `CONNECTED` | `owlink_report_no_traffic()`, `owlink_report_traffic_ok()` |
 | `OWLINK_ERR_STALE` | 11 | a traffic report about a connection that isn't the current one | the same two |
-| `OWLINK_ERR_UNSUPPORTED` | 12 | not in this build, or not on this port | `owlink_pico_w_set_wake()` without lwIP's netif callback ([docs/ports.md](ports.md#owlink_pico_w_set_wake)); an open network (a NULL password) on a port that can't join one (`owlink_port_t.no_open_networks`): `owlink_init()`, `owlink_init_networks()`, `owlink_set_network()`, `owlink_set_networks()` |
+| `OWLINK_ERR_UNSUPPORTED` | 12 | not in this build, or not on this port | `owlink_pico_w_set_wake()` without lwIP's netif callback ([docs/ports.md](ports.md#owlink_pico_w_set_wake)); an open network (a NULL password) on a port that can't join one (`owlink_port_t.no_open_networks`): `owlink_init()`, `owlink_init_networks()`, `owlink_set_network()`, `owlink_set_networks()`; [health probes](#health-probes) on a port without a probe: `owlink_init()`, `owlink_init_networks()`; `owlink_get_scan_entry()` on a port that can't scan |
 | `OWLINK_ERR_PLATFORM` | 13 | the SDK refused a step of the port's setup | `owlink_esp_idf_port()`, and `owlink_arduino_port()` on the ESP32 core ([docs/ports.md](ports.md#owlink_arduino_port)) |
+| `OWLINK_ERR_NO_ENTRY` | 14 | no scan result at that index: past the last one | `owlink_get_scan_entry()` |
 
 The values are fixed: a new code is added at the end, never inserted.
 [`owlink_result_name()`](#owlink_result_name) gives a code's name for a log.
@@ -101,15 +104,16 @@ bad SSID gives `OWLINK_ERR_NULL`, a port that lacks a function with a bad config
 `OWLINK_ERR_PORT`, and a bad SSID while the lock would fail `OWLINK_ERR_SSID`. The exceptions:
 
 - `owlink_init()` and `owlink_init_networks()` take no lock and need no initialised manager:
-  `m`, `port`, the port's functions, `cfg`, then the network or the list.
-- `owlink_get_status()` and `owlink_get_info()` check `out` first, so that they can zero it
-  before anything else.
+  `m`, `port`, the port's functions, `cfg`, health probes on a port without a probe, then the
+  network or the list.
+- `owlink_get_status()`, `owlink_get_info()` and `owlink_get_scan_entry()` check `out` first,
+  so that they can zero it before anything else.
 - `owlink_status_lines()` checks `m` and `emit` for NULL first.
 - `owlink_set_lock()` takes no lock: its trial of the new hook comes after the manager's checks.
 
 A call that fails before it takes the lock changes nothing and writes no output, except the
-zeroed `*out` of `owlink_get_status()` and `owlink_get_info()` and the one `not initialised` or
-`unavailable (lock)` line of `owlink_status_lines()`.
+zeroed `*out` of `owlink_get_status()`, `owlink_get_info()` and `owlink_get_scan_entry()` and the
+one `not initialised` or `unavailable (lock)` line of `owlink_status_lines()`.
 
 ### A failed take or give
 
@@ -161,6 +165,7 @@ or read under the lock, so other tasks can call them.
 | `owlink_set_network()`, `owlink_set_networks()`, `owlink_report_no_traffic()`, `owlink_report_traffic_ok()` | any task, a port call, the event callback |
 | `owlink_set_event_cb()`, `owlink_start()`, `owlink_stop()`, `owlink_wake()`, `owlink_get_status()`, `owlink_is_connected()` | any task, the event callback |
 | `owlink_get_info()`, `owlink_status_lines()` | any task the port's `info()` allows, the event callback |
+| `owlink_get_scan_entry()` | any task, the event callback (it takes no lock; a port's `scan_entry()` works from any task) |
 
 - **Never from an interrupt:** no function that takes a manager may be called from one. The
   lock is never taken from an interrupt, and on bare metal, with no lock, an interrupt would race
@@ -231,12 +236,15 @@ Prepares the manager `m` for one network, `ssid` with `password`, with the confi
 1. `m` NULL → `OWLINK_ERR_NULL`;
 2. `port` NULL → `OWLINK_ERR_NULL`;
 3. a port without one of its functions (`join`, `leave`, `link_status`, `radio_restart`,
-   `now_ms`, `rand32`, `info`) → `OWLINK_ERR_PORT`;
+   `now_ms`, `rand32`, `info`), or with only part of the scan functions or of the probe
+   functions → `OWLINK_ERR_PORT`;
 4. `cfg` not NULL and invalid → `OWLINK_ERR_CONFIG` ([the limits](#owlink_config_t));
-5. `ssid` NULL, empty or longer than `OWLINK_SSID_MAX_LEN` bytes → `OWLINK_ERR_SSID`;
-6. `password` longer than `OWLINK_PASSWORD_MAX_LEN` bytes → `OWLINK_ERR_PASSWORD`;
-7. `password` NULL on a port that can't join an open network → `OWLINK_ERR_UNSUPPORTED`;
-8. `OWLINK_OK`.
+5. health probes on (`health_period_ms` not 0) on a port without a probe →
+   `OWLINK_ERR_UNSUPPORTED`;
+6. `ssid` NULL, empty or longer than `OWLINK_SSID_MAX_LEN` bytes → `OWLINK_ERR_SSID`;
+7. `password` longer than `OWLINK_PASSWORD_MAX_LEN` bytes → `OWLINK_ERR_PASSWORD`;
+8. `password` NULL on a port that can't join an open network → `OWLINK_ERR_UNSUPPORTED`;
+9. `OWLINK_OK`.
 
 **Where:** setup, before any other task uses the manager and before `owlink_set_lock()`. It
 takes no lock.
@@ -264,24 +272,28 @@ result = owlink_init_networks(&wifi, &port, NULL, networks, 2U);
 - **`count`:** 1 to `OWLINK_NETWORKS_MAX` (255). It is a `size_t`, checked before it is
   narrowed: 256 and 257 are refused, not taken as 0 and 1. Each entry is checked as
   `owlink_init()` checks its network.
-- **Which network:** it starts with `networks[0]`. A failure in `JOINING` (a join that didn't
-  connect) and a `NO_TRAFFIC` failure move to the next network, round robin; any other failure
-  (after a connection: `LINK_LOST`, `RECOVERY_TIMEOUT`, a failure the port reported) retries the
-  same network first. `stop()` returns to `networks[0]`, and so does a change of networks. The
-  backoff and the escalation count run across the list.
+- **Which network:** in list order (the default `select`), it starts with `networks[0]`. A
+  failure in `JOINING` (a join that didn't connect) and a `NO_TRAFFIC` failure move to the next
+  network, round robin; any other failure (after a connection: `LINK_LOST`, `RECOVERY_TIMEOUT`, a
+  failure the port reported) retries the same network first. `stop()` returns to `networks[0]`,
+  and so does a change of networks. With `select` `STRONGEST` or `SEEN`, or `prefer_last`, each
+  join chooses instead, by a scan or the last connected
+  ([Choosing the network](#choosing-the-network)). The backoff and the escalation count run across
+  the list.
 
 **Results, in order:**
 
 1. `m` NULL → `OWLINK_ERR_NULL`;
 2. `port` NULL → `OWLINK_ERR_NULL`;
-3. a port without one of its functions → `OWLINK_ERR_PORT`;
+3. a port without one of its functions, or with part of a set → `OWLINK_ERR_PORT`;
 4. `cfg` not NULL and invalid → `OWLINK_ERR_CONFIG`;
-5. `networks` NULL → `OWLINK_ERR_NULL`;
-6. `count` 0 or above `OWLINK_NETWORKS_MAX` → `OWLINK_ERR_NETWORKS`;
-7. the first bad entry, in list order (its SSID, then its password's length, then an open
+5. health probes on, on a port without a probe → `OWLINK_ERR_UNSUPPORTED`;
+6. `networks` NULL → `OWLINK_ERR_NULL`;
+7. `count` 0 or above `OWLINK_NETWORKS_MAX` → `OWLINK_ERR_NETWORKS`;
+8. the first bad entry, in list order (its SSID, then its password's length, then an open
    network the port can't join) → `OWLINK_ERR_SSID`, `OWLINK_ERR_PASSWORD` or
    `OWLINK_ERR_UNSUPPORTED`;
-8. `OWLINK_OK`.
+9. `OWLINK_OK`.
 
 **Where:** as `owlink_init()`.
 
@@ -343,8 +355,8 @@ owlink_result_t owlink_set_networks(owlink_t *m, const owlink_network_t *network
 Changes the list of networks, given as [`owlink_init_networks()`](#owlink_init_networks) takes
 it (kept as a pointer, 1 to `OWLINK_NETWORKS_MAX` networks, each checked); otherwise as
 [`owlink_set_network()`](#owlink_set_network): recorded, carried out by the next due poll in the
-same way (running, it joins the new list's first network), the same storage rules for the list,
-its entries and their strings, the same contexts.
+same way (running, it starts on the new list: its first network, or the one the policy chooses),
+the same storage rules for the list, its entries and their strings, the same contexts.
 
 **Results, in order:**
 
@@ -495,10 +507,12 @@ waits: the caller waits that long, or calls it again sooner.
 
 - **A due poll:** the requests first (a stop, a start, a change of networks), then the state's
   step: the link is read once (the port's `link_status()`), the transition the table gives is
-  made with its port call (`join()`, `leave()`, `radio_restart()`), and its events are raised
-  ([Transitions](../README.md#transitions)).
-- **What it returns:** at most `poll_period_ms`, less when a state's timer (the start, join or
-  recovery timeout, the backoff) ends sooner; 0 when it is due again at once. A call before that
+  made with its port call (`join()`, `leave()`, `radio_restart()`, `scan_start()`), and its events
+  are raised ([Transitions](../README.md#transitions)). In `SCANNING` it asks the port's
+  `scan_poll()`; in `CONNECTED` it reads and starts the [health probes](#health-probes).
+- **What it returns:** at most `poll_period_ms`, less when a state's timer (the start, join, scan
+  or recovery timeout, the backoff) or the health probes (the next probe, or the timeout of the
+  one in flight) come sooner; 0 when it is due again at once. A call before that
   time only checks the wake flag and reads `now_ms()`, and returns the remaining time, so a
   superloop can call it on every pass. After `owlink_wake()` the next call runs at once.
 - **A NULL or uninitialised `m`:** `OWLINK_DEFAULT_POLL_PERIOD_MS` (50), so a loop that waits
@@ -628,6 +642,51 @@ It takes no lock, so it never returns `OWLINK_ERR_LOCK` or `OWLINK_ERR_UNLOCK`.
 **Where:** any task the port's `info()` allows ([Where to call what](#where-to-call-what)), the
 event callback; never an interrupt.
 
+## `owlink_get_scan_entry()`
+
+```c
+owlink_result_t owlink_get_scan_entry(const owlink_t *m, uint16_t index,
+                                      owlink_scan_entry_t *out);
+```
+
+Copies result `index` (from 0) of the port's latest scan into `*out`
+([`owlink_scan_entry_t`](#owlink_scan_entry_t)): the scan the manager made before choosing a
+network ([Choosing the network](#choosing-the-network)), or the one in progress. Like
+`owlink_get_info()`, it asks the port without the manager's lock. The application can't start a
+scan of its own.
+
+```c
+owlink_scan_entry_t entry;
+uint16_t i = 0U;
+
+while (owlink_get_scan_entry(&wifi, i, &entry) == OWLINK_OK)
+{
+  printf("%s %d dBm channel %u\n", (entry.ssid[0] != '\0') ? entry.ssid : "(hidden)",
+         (int)entry.rssi_dbm, (unsigned int)entry.channel);
+  i++;
+}
+```
+
+- **What the port keeps:** one result per access point (BSSID), the stronger reading when one is
+  seen twice, at most 16 (the strongest kept when there are more): the networks of the list and
+  any others in range.
+- **How long:** a scan's results stay until the next scan starts; `leave()`, `join()` and a
+  connection keep them. A new scan clears them, and while it runs the port holds none or some of
+  its results ([docs/ports.md](ports.md#scanning)).
+
+**Results, in order:**
+
+1. `out` NULL → `OWLINK_ERR_NULL`, nothing written;
+2. `*out` is zeroed, then: `m` NULL → `OWLINK_ERR_NULL`;
+3. not initialised → `OWLINK_ERR_NOT_INIT`;
+4. the port can't scan → `OWLINK_ERR_UNSUPPORTED`;
+5. no result at `index` → `OWLINK_ERR_NO_ENTRY`, `*out` zeroed;
+6. `OWLINK_OK`: `*out` filled, its SSID terminated.
+
+It takes no lock, so it never returns `OWLINK_ERR_LOCK` or `OWLINK_ERR_UNLOCK`.
+
+**Where:** any task, the event callback; never an interrupt.
+
 ## `owlink_is_connected()`
 
 ```c
@@ -651,6 +710,9 @@ connection `connection`. A link can report connected and carry no traffic (a hun
 access point that lost its own link): only the application's traffic shows it, so the
 application checks and reports, and the manager rejoins and, after repeated failures, restarts
 the radio. What to probe and how: the README's [Checking traffic](../README.md#checking-traffic).
+For a ping of the gateway the manager can check by itself: [Health probes](#health-probes); the
+reports are for the application's own checks, such as a DNS or HTTP request to a service on the
+LAN.
 
 **The connection's number:** `connection` names the connection the probe ran on: the `CONNECTED`
 event's `connection`, or `owlink_status_t.connection` taken when the probe started (0 outside
@@ -670,26 +732,37 @@ connection. `NO_TRAFFIC` counts towards a radio restart, and a connection made a
 reset that count until [`owlink_report_traffic_ok()`](#owlink_report_traffic_ok). The last
 report wins: a later report about the connection replaces one not yet carried out.
 
+The check must not hold up the polling task: start a request on one pass of the loop and look
+for its answer on later ones, as here, or run it in a task of its own. `probe_due()`,
+`probe_start()` and `probe_finished()` stand for the application's own request (a DNS query, an
+HTTP `HEAD`), each returning at once:
+
 ```c
-/* In the application's own task, every 30 s or so: */
+/* From the application's loop or task, each time round: */
+static bool probing = false;
+static uint32_t connection;
 owlink_status_t st;
 owlink_result_t result;
+bool ok;
 
-(void)owlink_get_status(&wifi, &st);           /* not read: zeroed, so connection 0 */
-uint32_t connection = st.connection;           /* taken when the probe starts */
-bool ok = probe_gateway(5000);                 /* a request and its reply, 5 s at most */
-
-if (ok)
+if (!probing && probe_due())                   /* every 30 s or so */
 {
-  result = owlink_report_traffic_ok(&wifi, connection);
+  (void)owlink_get_status(&wifi, &st);         /* not read: zeroed, so connection 0 */
+  connection = st.connection;                  /* taken when the probe starts */
+  if (connection != 0U)
+  {
+    probing = probe_start();                   /* sends a request, returns at once */
+  }
 }
-else
+else if (probing && probe_finished(&ok))       /* the reply came, or its 5 s timeout passed */
 {
-  result = owlink_report_no_traffic(&wifi, connection);
-}
-if ((result == OWLINK_ERR_NOT_CONNECTED) || (result == OWLINK_ERR_STALE))
-{
-  /* not connected, or a new connection since: probe the current one */
+  probing = false;
+  result = ok ? owlink_report_traffic_ok(&wifi, connection)
+              : owlink_report_no_traffic(&wifi, connection);
+  if ((result == OWLINK_ERR_NOT_CONNECTED) || (result == OWLINK_ERR_STALE))
+  {
+    /* not connected, or a new connection since: the next probe checks the current one */
+  }
 }
 ```
 
@@ -725,6 +798,57 @@ It is numbered, recorded and checked as
 [`owlink_report_no_traffic()`](#owlink_report_no_traffic): the same results in the same order,
 the same contexts, and the last report wins.
 
+## Health probes
+
+With `health_period_ms` set (0, the default, turns them off) the manager checks the connection
+itself. In `CONNECTED` it sends an ICMP echo (a ping) through the port every `health_period_ms` to
+`health_target`, by default 0.0.0.0, the station's gateway. `health_failures` failed probes in a
+row (2 by default) end the connection as a `NO_TRAFFIC` report does: `leave()`, `DISCONNECTED`,
+`FAILED` with `OWLINK_REASON_NO_TRAFFIC`, the backoff and a rejoin, counting towards a radio
+restart. An answered probe proves the connection, as `owlink_report_traffic_ok()` does.
+
+```c
+owlink_config_t cfg;
+
+(void)owlink_config_defaults(&cfg);
+cfg.health_period_ms = 30000U;                 /* a ping of the gateway every 30 s */
+result = owlink_init(&wifi, &port, &cfg, SSID, PASSWORD);  /* UNSUPPORTED: the port can't */
+```
+
+- **The probe** is the port's ([docs/ports.md](ports.md#probes)): lwIP's raw API on the Pico SDK
+  and arduino-pico (when lwIP has `LWIP_RAW`), `esp_ping` on ESP-IDF and Arduino ESP32, `+PING`
+  on the UNO R4 (which holds `loop()` about 1 s per probe), a raw socket in MicroPython. Health
+  on with a port that has none: `owlink_init()` and `owlink_init_networks()` return
+  `OWLINK_ERR_UNSUPPORTED`.
+- **When:** the first probe a period after `CONNECTED` is entered, each next one a period after
+  the poll that read the previous one's result (on a port without a wake hook, up to a poll
+  period after it ended). A probe starts only on a poll that reads the link `UP` and makes no
+  transition. `owlink_poll()` returns no more than the time to the next probe, or to the
+  timeout of the one in flight.
+- **The timeout:** each due poll reads the probe before it applies `health_timeout_ms`, so a probe
+  that ended keeps its result, even when read late; one still running past the timeout counts as
+  failed. The timeout runs from when the port's `probe_start()` returned.
+- **Skipped:** a probe the port couldn't send (no gateway, no buffer, the port's own limit) counts
+  in `probes_skipped`, not as a failure, and is tried again a period later. A send error is a
+  failed probe: that is the hung driver the probes are for.
+- **Leaving `CONNECTED`** (for `RECOVERING` too) abandons the probe in flight and starts the count
+  of failed probes over: a failure never carries into the next connection.
+- **One poll in `CONNECTED`, in this order:** the link is read; the application's OK report
+  proves the connection (and the count of failed probes starts over); then the probe's result: an
+  answer proves the connection too, a failure adds one to the count; then the driver's rows win
+  (a link that reads `JOINING`, `NO_IP`, `DOWN`, `FAILED` or `OFF`: the failure was counted, the
+  transition is the driver's). Only with the link `UP` do the application's `NO_TRAFFIC` report, or
+  the count reaching `health_failures`, rejoin with `NO_TRAFFIC`. So an OK report and a failed
+  probe in the same poll leave a count of 1. The probes never touch the application's reports.
+- **Counted** in `counters.probes` (sent, abandoned ones included), `probe_failures` (failed or
+  timed out) and `probes_skipped`. They are stored at the polling task's next successful take of
+  the lock, so a reading can lag one poll; at a `FAILED` event they are current.
+  `owlink_status_t.health_on` says whether the probes are on, and the status lines add a `Health`
+  line.
+- **What it shows:** the gateway's answer shows that the link to the router carries traffic. A
+  check of a service the device needs (DNS, a server on the LAN) stays the application's, through
+  the traffic reports.
+
 ## `owlink_status_lines()`
 
 ```c
@@ -756,7 +880,7 @@ Next retry  : in 1.4 s
 | Line | When |
 |---|---|
 | `State       : <state> for <n> s` | always: the state's name and the whole seconds in it |
-| `SSID        : <ssid>` | always: the network in use or tried next; with several networks `SSID        : <ssid> (<i> of <count>)`, its place in the list from 1 |
+| `SSID        : <ssid>` | always: the network in use or tried next (with a choosing policy, outside `JOINING`, `CONNECTED` and `RECOVERING` the latest tried); with several networks `SSID        : <ssid> (<i> of <count>)`, its place in the list from 1 |
 | `IP          : <a.b.c.d>`, or `IP          : none` | always, from the port's `info()` |
 | `RSSI        : <n> dBm` | where the port reports it |
 | `Channel     : <n>` | where the port reports it |
@@ -765,6 +889,7 @@ Next retry  : in 1.4 s
 | `Joins       : <a> attempts, <c> connected, <f> failures` | always |
 | `Disconnects : <n>` | always |
 | `Restarts    : <n> radio restarts` | always |
+| `Health      : <n> probes, <f> failed, <s> skipped` | with the [health probes](#health-probes) on: sent, failed or timed out, skipped |
 | `Lock        : <n> failures` | when the polling task's lock failed (`counters.lock_failures` above 0) |
 | `Next retry  : in <s>.<tenths> s` | in `BACKOFF` |
 
@@ -810,7 +935,7 @@ const char *owlink_result_name(owlink_result_t result);
 ```
 
 The code's name without its prefix: `"OK"` for `OWLINK_OK`, `"ERR_NULL"` for `OWLINK_ERR_NULL`,
-and so on to `"ERR_PLATFORM"`; `"?"` for a value out of range, a negative one included. A
+and so on to `"ERR_NO_ENTRY"`; `"?"` for a value out of range, a negative one included. A
 constant string. **Where:** anywhere.
 
 ## `owlink_state_name()`
@@ -868,6 +993,13 @@ The event's name without its prefix (`"STARTED"` for `OWLINK_EVENT_STARTED`, `"J
 | `jitter_pct` | 50 | each delay is drawn uniformly from the nominal ± this % | at most 100 |
 | `restart_after_failures` | 5 | restartable failures before a radio restart | any; 0 = never |
 | `leave_timeout_ms` | 300 | the longest a join waits while the port reads `LEAVING` | any; 0 = no wait |
+| `select` | `OWLINK_SELECT_ORDER` | how each join chooses its network: list order, or a scan first (`OWLINK_SELECT_STRONGEST`, `OWLINK_SELECT_SEEN`): [Choosing the network](#choosing-the-network) | an `owlink_select_t` |
+| `prefer_last` | false | the network that last connected first, while it is untried in the round | any |
+| `scan_timeout_ms` | 10000 | the longest time in `SCANNING`; then the join goes ahead in list order | not 0 with `STRONGEST` or `SEEN` |
+| `health_period_ms` | 0 | a [health probe](#health-probes) this often in `CONNECTED`; 0 = off | any; not 0 needs a port with a probe (else `OWLINK_ERR_UNSUPPORTED`) |
+| `health_timeout_ms` | 5000 | a probe's longest wait | with health on: not 0, below `health_period_ms` |
+| `health_failures` | 2 | failed probes in a row before a `NO_TRAFFIC` rejoin | with health on: at least 1 |
+| `health_target` | 0.0.0.0 | the address probed (`uint8_t[4]`, `health_target[0]` the first number); 0.0.0.0: the station's gateway | any |
 
 - **Backoff:** the delay before the next attempt is drawn from nominal ± `jitter_pct` %, with
   nominal = min(`backoff_max_ms`, `backoff_base_ms` × 2^n) and n the earlier failures since the
@@ -886,6 +1018,48 @@ The event's name without its prefix (`"STARTED"` for `OWLINK_EVENT_STARTED`, `"J
   the manager polls, never a delay. The port's next `join()` ends `LEAVING`; where no join is
   due, `LEAVING` reads as `DOWN`.
 
+Left at 0, the fields added in 0.9.0 (`select` to `health_target`) keep 0.8.0's behaviour: list
+order, no scan, no health probes.
+
+### Choosing the network
+
+With the default `select`, `OWLINK_SELECT_ORDER`, and no `prefer_last`, the manager goes through
+the list in order ([`owlink_init_networks()`](#owlink_init_networks)). With
+`OWLINK_SELECT_STRONGEST`, `OWLINK_SELECT_SEEN` or `prefer_last`, joins go in rounds: a round
+tries each network at most once, and each join chooses among the networks the round hasn't tried:
+
+1. with `prefer_last`, the network that last connected, if the round hasn't tried it (forgotten on
+   a change of networks);
+2. else by `select`:
+   - `OWLINK_SELECT_ORDER`: the next untried network in list order, from where list order would go
+     next; so `prefer_last` alone keeps list order whenever the last connected isn't picked;
+   - `OWLINK_SELECT_STRONGEST`: after a scan, the networks it saw, strongest first, then the unseen
+     ones in list order;
+   - `OWLINK_SELECT_SEEN`: after a scan, the networks it saw in list order, then the unseen ones in
+     list order.
+
+- **The scan** (the state `SCANNING`, the event `OWLINK_EVENT_SCANNING`) runs at most once per
+  round, just before a choice, and only with `STRONGEST` or `SEEN`, a port that can scan
+  ([docs/ports.md](ports.md#scanning)), no network picked by `prefer_last`, and at least two
+  networks left untried. It ends when the port reports it done or failed, or at
+  `scan_timeout_ms`; then the join starts. Only a scan that reported done counts. After a scan
+  that failed, timed out or couldn't start, and on a port that can't scan, the round goes in list
+  order. A hidden network never shows in a scan: it is tried with the unseen ones.
+- **A round starts** on `STARTED`, `NETWORK_CHANGED`, `RADIO_RESTARTED` and `INTERFACE_OFF`, when
+  every network has been tried, and on `CONNECTED`, with the connected network counted as tried.
+  So after a connection, a failure other than `NO_TRAFFIC` retries the same network, with no
+  choice and no scan, unless its backoff ends in a radio restart or with the interface off,
+  which start a new round; if that join fails, the next join chooses among the others. After
+  `NO_TRAFFIC` the round never picks the same network again.
+- **The interface going off in `SCANNING`** is a failure (`FAILED` with `DRIVER_ERROR`, no
+  `leave()`: the interface is off), with the backoff and the escalation; the next choice scans
+  again.
+- **What the status shows:** outside `JOINING`, `CONNECTED` and `RECOVERING`, the latest network
+  tried (the list's first before any join), since the next join chooses. `STARTED` and
+  `NETWORK_CHANGED` name the list's first network, though the first join may go to another;
+  `JOINING` names the network chosen.
+- [`owlink_get_scan_entry()`](#owlink_get_scan_entry) reads the scan's results.
+
 ### `owlink_status_t`
 
 What [`owlink_get_status()`](#owlink_get_status) copies.
@@ -899,12 +1073,13 @@ What [`owlink_get_status()`](#owlink_get_status) copies.
 | `failure_age_ms` | the time since the latest failure; 0 without one |
 | `next_retry_ms` | in `BACKOFF`, the time to the next attempt (0 once due); else 0 |
 | `counters` | [`owlink_counters_t`](#owlink_counters_t) |
-| `ssid` | a copy of the network in use or tried next |
+| `ssid` | a copy of the network in use or tried next; with a choosing policy, outside `JOINING`, `CONNECTED` and `RECOVERING` the latest tried ([Choosing the network](#choosing-the-network)) |
 | `network` | its index in the list, from 0 |
 | `network_count` | the networks in the list, 1 or more; 0 when the status wasn't read |
 | `failure_ssid` | a copy of the latest failure's network; "" when unknown (after a change of networks) or before any failure |
 | `network_change_pending` | a change of networks is recorded and not carried out yet ([storage](#owlink_set_network)) |
 | `connection` | in `CONNECTED`, the connection's number, which a traffic report names ([numbering](#owlink_report_no_traffic)); 0 in every other state |
+| `health_on` | the [health probes](#health-probes) are on (`health_period_ms` not 0) |
 
 The durations are 64-bit, on the manager's clock: milliseconds since `owlink_init()`, made by
 adding up the differences between `now_ms()` readings, so it runs on past `now_ms()`'s 2^32 wrap
@@ -928,6 +1103,9 @@ Counts since `owlink_init()`; `stop()` and changes of networks keep them.
 | `failures_by_reason` | failures by reason, indexed by `owlink_reason_t` (`OWLINK_REASON_COUNT` entries) |
 | `has_connected` | it has connected since `owlink_init()` |
 | `last_connect_ms` | the manager's clock at the latest entry to `CONNECTED` |
+| `probes` | [health probes](#health-probes) sent, abandoned ones included; stored at the polling task's next successful take, as the next two |
+| `probe_failures` | health probes that failed or timed out |
+| `probes_skipped` | health probes the port couldn't send (no gateway, no buffer) |
 
 ### `owlink_info_t`
 
@@ -939,6 +1117,18 @@ a flag left false means the port doesn't report that detail, or has none now.
 | `has_ip`, `ip[4]` | the address, in network order: `ip[0]` is the first number |
 | `has_rssi`, `rssi_dbm` | the signal, in dBm |
 | `has_channel`, `channel` | the channel |
+
+### `owlink_scan_entry_t`
+
+One scan result, from [`owlink_get_scan_entry()`](#owlink_get_scan_entry).
+
+| Field | Meaning |
+|---|---|
+| `ssid` | the network's name, terminated (`OWLINK_SSID_MAX_LEN + 1` bytes); "" for a hidden network |
+| `bssid[6]` | the access point's MAC address |
+| `rssi_dbm` | the signal, in dBm |
+| `channel` | the channel |
+| `open` | no password needed |
 
 ### `owlink_network_t`
 
@@ -956,6 +1146,7 @@ The strings are kept as pointers, so they must stay as they are while the manage
 | `OWLINK_STATE_CONNECTED` | joined with an address |
 | `OWLINK_STATE_RECOVERING` | the link was interrupted; the driver rejoins or renews the address by itself |
 | `OWLINK_STATE_BACKOFF` | waiting before the next attempt |
+| `OWLINK_STATE_SCANNING` | a scan before choosing the network to join ([Choosing the network](#choosing-the-network)) |
 
 `OWLINK_STATE_COUNT` is the number of states. The transitions:
 [Transitions](../README.md#transitions).
@@ -978,7 +1169,7 @@ beside it.
 | `OWLINK_REASON_IP_LOST` | the address went while the link stayed: `LINK_INTERRUPTED`'s reason, DHCP renews | no | no |
 | `OWLINK_REASON_RECOVERY_TIMEOUT` | the driver's own recovery didn't finish within `recovery_timeout_ms` | yes | no |
 | `OWLINK_REASON_DRIVER_ERROR` | the driver refused a call (`join()` couldn't start), or the interface didn't come up within `start_timeout_ms` or went off | yes | no |
-| `OWLINK_REASON_NO_TRAFFIC` | the application saw no traffic on the connection ([`owlink_report_no_traffic()`](#owlink_report_no_traffic)) | yes | yes |
+| `OWLINK_REASON_NO_TRAFFIC` | the application saw no traffic on the connection ([`owlink_report_no_traffic()`](#owlink_report_no_traffic)), or `health_failures` [health probes](#health-probes) failed in a row | yes | yes |
 
 `AUTH_FAILED`, `AP_NOT_FOUND` and `CONNECT_FAILED` never restart anything and leave the count as
 it is. `OWLINK_REASON_COUNT` is the number of reasons.
@@ -996,7 +1187,7 @@ event that means connected. The fields that don't apply to an event are `NONE` /
 | `raw` | `FAILED`, and the `DISCONNECTED` before it: the platform's code | 0 |
 | `retry_ms` | `FAILED`: the time until the next attempt | 0 |
 | `connection` | `CONNECTED`: the connection's number for the traffic reports, a new one on every entry | 0 |
-| `ssid` | every event, never NULL: `STARTED` and `NETWORK_CHANGED` the network they join first; every other event the network the manager was on when the transition began (`FAILED` the one that failed, `STOPPED` and a `DISCONNECTED` the one it left). A copy, valid only during the callback | |
+| `ssid` | every event, never NULL: `STARTED` and `NETWORK_CHANGED` the list's first network (with a choosing policy the first join may go to another); `JOINING` the network the join started on; every other event the network the manager was on when the transition began (`FAILED` the one that failed, `STOPPED` and a `DISCONNECTED` the one it left). A copy, valid only during the callback | |
 
 The events (`owlink_event_id_t`; `OWLINK_EVENT_COUNT` is their number):
 
@@ -1011,7 +1202,8 @@ The events (`owlink_event_id_t`; `OWLINK_EVENT_COUNT` is their number):
 | `OWLINK_EVENT_INTERFACE_OFF` | the backoff ended with the interface off | `STARTING` |
 | `OWLINK_EVENT_STOPPED` | `stop()` carried out | `IDLE` |
 | `OWLINK_EVENT_DISCONNECTED` | left `CONNECTED`, the "went offline" edge: raised just before the event of the transition that left it (`LINK_INTERRUPTED`, `FAILED`, `STOPPED` or `NETWORK_CHANGED`), with its reason and raw. A `RECOVERING` that then fails raises none: the link was already down | (none of its own) |
-| `OWLINK_EVENT_NETWORK_CHANGED` | a change of networks carried out while running | `STARTING`, joining the new list's first network |
+| `OWLINK_EVENT_NETWORK_CHANGED` | a change of networks carried out while running | `STARTING`, on the new list |
+| `OWLINK_EVENT_SCANNING` | a scan started before choosing the network ([Choosing the network](#choosing-the-network)) | `SCANNING`, until the scan ends; then `JOINING` |
 
 ### `owlink_event_cb_t`
 
@@ -1071,12 +1263,15 @@ The manager. Caller-owned, so it can be static; its fields are private (read the
 [docs/ports.md](ports.md#writing-a-port), and the README's
 [Port contract](../README.md#port-contract-owlink_port_t). In short:
 
-- A port fills `owlink_port_t`: seven functions (`join`, `leave`, `link_status`,
-  `radio_restart`, `now_ms`, `rand32`, `info`) and a `ctx` passed back to each as its first
+- A port fills `owlink_port_t`: seven required functions (`join`, `leave`, `link_status`,
+  `radio_restart`, `now_ms`, `rand32`, `info`), `no_open_networks`, the optional scan functions
+  (`scan_start`, `scan_poll`, `scan_entry`: all three or none) and probe functions
+  (`probe_start`, `probe_read`: both or none), and a `ctx` passed back to each as its first
   argument. `owlink_init()` copies it. The manager calls them from `owlink_poll()`, except
-  `now_ms()` (also from `owlink_init()` and `owlink_get_status()`) and `info()` (from
-  `owlink_get_info()`), and never with its lock held. A port knows no RTOS and takes no lock for
-  the manager.
+  `now_ms()` (also from `owlink_init()` and `owlink_get_status()`), `info()` (from
+  `owlink_get_info()`) and `scan_entry()` (also from `owlink_get_scan_entry()`), and never with
+  its lock held. A port knows no RTOS and takes no lock for the manager. The scan and probe
+  contracts: [docs/ports.md](ports.md#scanning), [docs/ports.md](ports.md#probes).
 - `link_status()` fills an `owlink_link_status_t`: the link (`OWLINK_LINK_OFF`, `DOWN`,
   `JOINING`, `NO_IP`, `UP`, `FAILED`, `LEAVING`), a `reason` with `FAILED` (with `JOINING`, a
   failure this attempt already met while the platform retries by itself, taken as the attempt's

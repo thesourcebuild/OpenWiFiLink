@@ -3,6 +3,113 @@
 OpenWiFiLink's versions, newest first. From 0.6.0 on, each version has an **Upgrading** list:
 what can break, and how to fix it. Back to the [README](README.md).
 
+## 0.9.0
+
+The manager can scan before joining and choose the strongest network in range, and it can
+check the connection itself with a ping of the gateway.
+
+### New
+
+- **Choosing the network:** `owlink_config_t.select`, `prefer_last` and `scan_timeout_ms`.
+  `OWLINK_SELECT_STRONGEST` scans before a join and joins the strongest network the scan saw;
+  `OWLINK_SELECT_SEEN` joins the networks it saw in list order. The networks it didn't see,
+  hidden ones included, come after them. `prefer_last` tries the network that last connected
+  first. Joins then go in rounds that try each network at most once, and the scan runs once per
+  round, when two or more networks are left to try. `OWLINK_SELECT_ORDER`, the default, keeps
+  0.8.0's list order. See [Choosing the network](docs/api.md#choosing-the-network).
+- **The state `SCANNING` and the event `OWLINK_EVENT_SCANNING`,** between `STARTING` or
+  `BACKOFF` and `JOINING`. The interface going off during a scan is a `FAILED` with
+  `DRIVER_ERROR`.
+- **`owlink_get_scan_entry()`** reads the latest scan's results as `owlink_scan_entry_t` (SSID,
+  BSSID, RSSI, channel, open). The new result `OWLINK_ERR_NO_ENTRY` (14) says there is no
+  result at that index.
+- **Health probes:** `health_period_ms`, `health_timeout_ms`, `health_failures` and
+  `health_target`. With a period set, the manager pings the gateway (or `health_target`) while
+  connected, and `health_failures` failed pings in a row (2 by default) make it rejoin with
+  `NO_TRAFFIC`. They are off by default. They are counted in `counters.probes`,
+  `probe_failures` and `probes_skipped`; `owlink_status_t.health_on` says whether they are on,
+  and the status lines add a `Health` line. See [Health probes](docs/api.md#health-probes).
+- **Optional port functions:** a scan (`scan_start`, `scan_poll`, `scan_entry`) and a probe
+  (`probe_start`, `probe_read`), each a set to supply whole or leave out
+  ([Scanning](docs/ports.md#scanning), [Probes](docs/ports.md#probes)).
+- **In the ports:**
+  - **Pico SDK:** scans with `cyw43_wifi_scan()`. It pings over lwIP's raw API
+    (`src/owlink_lwip_ping.{h,c}`) when `lwipopts.h` sets `LWIP_RAW`.
+  - **ESP-IDF:** scans with `esp_wifi_scan_start()` and pings with `esp_ping`. The wake hook
+    also runs when a scan or a ping ends.
+  - **Arduino ESP32:** scans with `WiFi.scanNetworks(true)` and pings with `esp_ping`.
+  - **arduino-pico:** scans with `cyw43_wifi_scan()`, not `WiFi.scanNetworks()`, whose result
+    map the driver's callback writes while `scanNetworks()` may clear it. It pings as the
+    Pico SDK port does.
+  - **UNO R4 WiFi:** pings with `+PING`, which holds `loop()` about 1 s per ping (bridge
+    firmware 0.5.0 or later). It has no scan, since the board's scan blocks.
+  - **MicroPython:** the same policies and health probes. The board links ping over a raw
+    socket where the build has `socket.SOCK_RAW`. They have no scan, since `wlan.scan()`
+    blocks; `get_scan_entry()` serves a link that can scan.
+- **Port rules** (`owlink_map.h`): `owlink_scan_keep()`, `owlink_scan_set_ssid()`,
+  `owlink_cyw43_scan_may_start()`, `owlink_icmp_echo_build()`, `owlink_icmp_echo_match()`,
+  `owlink_unor4_fw_has_ping()` and `owlink_unor4_ping_ok()`.
+- **Examples:** the Pico SDK and ESP-IDF examples take an optional second network
+  (`WIFI_SSID2`, `WIFI_PASSWORD2`) through `owlink_init_networks()`, scan and join the stronger
+  one, print the scan's results, and ping the gateway every 30 s.
+
+### Upgrading
+
+- **New enum values:** `OWLINK_STATE_SCANNING` and `OWLINK_EVENT_SCANNING`, each just before its
+  `_COUNT`. A `switch` that lists every value (`-Wswitch-enum`) needs a case for them, and a
+  table indexed by state or event needs an entry.
+- **Results:** `OWLINK_ERR_NO_ENTRY` (14) is new, from `owlink_get_scan_entry()` only.
+  `OWLINK_ERR_UNSUPPORTED` can now also come from `owlink_init()` and `owlink_init_networks()`,
+  when health probes are on and the port has no probe, and from `owlink_get_scan_entry()`.
+  `OWLINK_ERR_PORT` also means a port with part of the scan or the probe functions.
+- **Sizes:** `owlink_t` grew from 312 to 448 bytes on a Cortex-M0+ (400 to 552 on x86-64),
+  `owlink_port_t` from 36 to 56, `owlink_config_t` from 32 to 56 and `owlink_status_t` from
+  208 to 224. Rebuild everything that includes `owlink.h`.
+- **A port of your own:** nothing to change if it fills `owlink_port_t` with `memset()` or an
+  initializer: the new fields come last, and NULL means no scan and no probe. A port that sets
+  the fields one by one on a stack copy must zero it first, or `owlink_init()` may return
+  `OWLINK_ERR_PORT`. Fill the new fields in to offer the policies and the health probes.
+- **A configuration:** the new fields come last in `owlink_config_t`.
+  `owlink_config_defaults()` gives their defaults, and left at 0 they keep 0.8.0's behaviour:
+  list order, no scan, no health probes.
+- **Pico SDK:** the probe needs `LWIP_RAW 1` in the application's `lwipopts.h` (the examples set
+  it). Without it the port offers no probe, and health probes on give
+  `OWLINK_ERR_UNSUPPORTED`. The `owlink_pico_w` target now defines `OWLINK_LWIP_PING` for
+  the code that links it.
+- **ESP-IDF:** the `owlink` component now needs `lwip` (privately, for `esp_ping`), which every
+  ESP-IDF has.
+- **UNO R4:** the port now needs Arduino UNO R4 Boards 1.0.4 or later, for
+  `ModemClass::timeout()`.
+- **The examples' `wifi_credentials.h`:** one made from an earlier example still compiles, with
+  one network. Copy `WIFI_SSID2` and `WIFI_PASSWORD2` from `wifi_credentials.example.h` for a
+  second.
+- **Event and status SSIDs, with `STRONGEST`, `SEEN` or `prefer_last`:** `STARTED` and
+  `NETWORK_CHANGED` still name the list's first network, but the first join may go to another;
+  `JOINING` names the network joined. Outside `JOINING`, `CONNECTED` and `RECOVERING`, the
+  status shows the latest network tried (the list's first before any join), not the next one.
+  `ORDER` without `prefer_last` changes nothing.
+- **MicroPython:** `OWLink` takes the keywords `select`, `prefer_last`, `scan_timeout_ms` and
+  `health_*`. `Cyw43Link` and `Esp32Link` take optional `socket_mod`, `select_mod`, `now_ms`
+  and `ticks_diff` (for tests). A link with part of the scan or probe methods raises
+  `ValueError`.
+
+### Unchanged
+
+- With the default configuration the manager behaves as 0.8.0: list order, no scan, no health
+  probes.
+- Every existing function's signature and every result code's number.
+
+### Tests
+
+- C: S36 to S40 (choosing by scan, rounds, no scan, the scan's configuration and view, retried
+  commits) and S41 to S43 (health probes, health rejoins, the health configuration and the next
+  wait), M10 to M13 (the scan buffer, a stale cyw43 scan, the ICMP echo, the UNO R4's firmware
+  and ping) and C06 (the `Health` line); S20, S24 and S33 updated. T02 scans and pings under four
+  threads.
+- Python: S36 to S39, S41 to S43 and C06, as in C; P12 (the ICMP helpers, against M12's bytes),
+  P13 (the raw-socket probe, on fake socket and select modules) and P14 (when a link offers a
+  probe).
+
 ## 0.8.0
 
 The Pico W reports `CONNECTED` only once DHCP has confirmed the address.
