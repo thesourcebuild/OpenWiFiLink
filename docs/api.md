@@ -30,11 +30,13 @@ behaviour in [SCENARIOS.md](../SCENARIOS.md). The MicroPython twin has the same 
   [`owlink_status_lines()`](#owlink_status_lines), [`owlink_history_lines()`](#owlink_history_lines)
 - Traffic: [`owlink_report_no_traffic()`](#owlink_report_no_traffic),
   [`owlink_report_traffic_ok()`](#owlink_report_traffic_ok), [health probes](#health-probes)
+- [Roaming](#roaming): a move to a stronger access point while connected
 - Names: [`owlink_result_name()`](#owlink_result_name), [`owlink_state_name()`](#owlink_state_name),
   [`owlink_reason_name()`](#owlink_reason_name), [`owlink_event_name()`](#owlink_event_name),
   [`owlink_reason_hint()`](#owlink_reason_hint)
-- [Types](#types): the macros, the configuration, [choosing the network](#choosing-the-network)
-  (with [pinned access points](#pinned-access-points) and the [cooldown](#cooldown)), the status,
+- [Types](#types): the macros, the configuration (with roaming's scope), [choosing the
+  network](#choosing-the-network) (with [pinned access points](#pinned-access-points) and the
+  [cooldown](#cooldown)), the status,
   the scan results, the events and reasons, the history entries
 
 ## Results
@@ -60,7 +62,7 @@ logged; see [docs/ports.md](ports.md#owlink_esp_idf_create_sta_netif)). The name
 | `OWLINK_ERR_UNLOCK` | 9 | the take worked and the call took effect, but the hook's give failed | the functions that take the lock (`owlink_set_lock()` takes none) |
 | `OWLINK_ERR_NOT_CONNECTED` | 10 | a traffic report outside `CONNECTED` | `owlink_report_no_traffic()`, `owlink_report_traffic_ok()` |
 | `OWLINK_ERR_STALE` | 11 | a traffic report about a connection that isn't the current one | the same two |
-| `OWLINK_ERR_UNSUPPORTED` | 12 | not in this build, or not on this port | `owlink_pico_w_set_wake()` without lwIP's netif callback ([docs/ports.md](ports.md#owlink_pico_w_set_wake)); an open network (a NULL password) on a port that can't join one (`owlink_port_t.no_open_networks`): every function that takes credentials; [health probes](#health-probes) on a port without a probe, or `scan_bssid` on a port without `join_bssid`: the three init functions; a pin on a port without `join_bssid`: `owlink_init_networks_bssid()`, `owlink_set_networks_bssid()`; `owlink_get_scan_entry()` on a port that can't scan |
+| `OWLINK_ERR_UNSUPPORTED` | 12 | not in this build, or not on this port | `owlink_pico_w_set_wake()` without lwIP's netif callback ([docs/ports.md](ports.md#owlink_pico_w_set_wake)); an open network (a NULL password) on a port that can't join one (`owlink_port_t.no_open_networks`): every function that takes credentials; [health probes](#health-probes) on a port without a probe, `scan_bssid` on a port without `join_bssid`, or [roaming](#roaming) on a port without the scan or `join_bssid`: the three init functions; a pin on a port without `join_bssid`: `owlink_init_networks_bssid()`, `owlink_set_networks_bssid()`; `owlink_get_scan_entry()` on a port that can't scan |
 | `OWLINK_ERR_PLATFORM` | 13 | the SDK refused a step of the port's setup | `owlink_esp_idf_port()`, and `owlink_arduino_port()` on the ESP32 core ([docs/ports.md](ports.md#owlink_arduino_port)) |
 | `OWLINK_ERR_NO_ENTRY` | 14 | no entry there: past the last scan result, past the list of networks, or no history entry after that number | `owlink_get_scan_entry()`, `owlink_get_network_state()`, `owlink_get_history()` |
 | `OWLINK_ERR_BSSID` | 15 | a pin that is a group address (broadcast or multicast), which can't name an access point ([`owlink_bssid_t`](#owlink_bssid_t)) | `owlink_init_networks_bssid()`, `owlink_set_networks_bssid()` |
@@ -112,8 +114,8 @@ bad SSID gives `OWLINK_ERR_NULL`, a port that lacks a function with a bad config
 `OWLINK_ERR_PORT`, and a bad SSID while the lock would fail `OWLINK_ERR_SSID`. The exceptions:
 
 - `owlink_init()`, `owlink_init_networks()` and `owlink_init_networks_bssid()` take no lock and
-  need no initialised manager: `m`, `port`, the port's functions, `cfg`, health probes or
-  `scan_bssid` on a port that can't do them, then the network or the list.
+  need no initialised manager: `m`, `port`, the port's functions, `cfg`, health probes,
+  `scan_bssid` or roaming on a port that can't do them, then the network or the list.
 - A list's pins are checked entry by entry with the list, not in parameter order: each entry's
   SSID, its password's length, its pin, then an open network the port can't join. So entry 0's
   bad pin comes before entry 1's bad SSID.
@@ -255,8 +257,9 @@ Prepares the manager `m` for one network, `ssid` with `password`, with the confi
    `now_ms`, `rand32`, `info`), or with only part of the scan functions or of the probe
    functions → `OWLINK_ERR_PORT`;
 4. `cfg` not NULL and invalid → `OWLINK_ERR_CONFIG` ([the limits](#owlink_config_t));
-5. health probes on (`health_period_ms` not 0) on a port without a probe, or `scan_bssid` on a
-   port without `join_bssid` → `OWLINK_ERR_UNSUPPORTED`;
+5. health probes on (`health_period_ms` not 0) on a port without a probe, `scan_bssid` on a
+   port without `join_bssid`, or roaming on (`roam_rssi_dbm` or `roam_scan_ms` not 0) on a port
+   without the scan or `join_bssid` → `OWLINK_ERR_UNSUPPORTED`;
 6. `ssid` NULL, empty or longer than `OWLINK_SSID_MAX_LEN` bytes → `OWLINK_ERR_SSID`;
 7. `password` longer than `OWLINK_PASSWORD_MAX_LEN` bytes → `OWLINK_ERR_PASSWORD`;
 8. `password` NULL on a port that can't join an open network → `OWLINK_ERR_UNSUPPORTED`;
@@ -305,7 +308,7 @@ result = owlink_init_networks(&wifi, &port, NULL, networks, 2U);
 2. `port` NULL → `OWLINK_ERR_NULL`;
 3. a port without one of its functions, or with part of a set → `OWLINK_ERR_PORT`;
 4. `cfg` not NULL and invalid → `OWLINK_ERR_CONFIG`;
-5. health probes on a port without a probe, or `scan_bssid` on a port without `join_bssid` →
+5. health probes, `scan_bssid` or roaming on a port that can't do them →
    `OWLINK_ERR_UNSUPPORTED`;
 6. `networks` NULL → `OWLINK_ERR_NULL`;
 7. `count` 0 or above `OWLINK_NETWORKS_MAX` → `OWLINK_ERR_NETWORKS`;
@@ -354,7 +357,7 @@ result = owlink_init_networks_bssid(&wifi, &port, NULL, networks, pins, 2U);
 2. `port` NULL → `OWLINK_ERR_NULL`;
 3. a port without one of its functions, or with part of a set → `OWLINK_ERR_PORT`;
 4. `cfg` not NULL and invalid → `OWLINK_ERR_CONFIG`;
-5. health probes on a port without a probe, or `scan_bssid` on a port without `join_bssid` →
+5. health probes, `scan_bssid` or roaming on a port that can't do them →
    `OWLINK_ERR_UNSUPPORTED`;
 6. `networks` NULL → `OWLINK_ERR_NULL`;
 7. `count` 0 or above `OWLINK_NETWORKS_MAX` → `OWLINK_ERR_NETWORKS`;
@@ -658,12 +661,16 @@ waits: the caller waits that long, or calls it again sooner.
   step: the link is read once (the port's `link_status()`), the transition the table gives is
   made with its port call (`join()`, `leave()`, `radio_restart()`, `scan_start()`), and its events
   are raised ([Transitions](../README.md#transitions)). In `SCANNING` it asks the port's
-  `scan_poll()`; in `CONNECTED` it reads and starts the [health probes](#health-probes).
+  `scan_poll()`; in `CONNECTED` it reads and starts the [health probes](#health-probes) and runs
+  [roaming](#roaming)'s checks (`info()`, a roam scan); in `JOINING` after a roam it makes the
+  roam's `join_bssid()` call once the old association has gone.
 - **What it returns:** at most `poll_period_ms`, less when a state's timer (the start, join, scan
-  or recovery timeout, the backoff) or the health probes (the next probe, or the timeout of the
-  one in flight) come sooner; 0 when it is due again at once. A call before that
-  time only checks the wake flag and reads `now_ms()`, and returns the remaining time, so a
-  superloop can call it on every pass. After `owlink_wake()` the next call runs at once.
+  or recovery timeout, the backoff), the health probes (the next probe, or the timeout of the one
+  in flight) or roaming (the next RSSI read or periodic scan, the end of a hold on a scan asked
+  for, the timeout of the roam scan running) come sooner; 0 when it is due again at once. A call
+  before that time only checks the wake flag and reads `now_ms()`, and returns the remaining
+  time, so a superloop can call it on every pass. After `owlink_wake()` the next call runs at
+  once.
 - **A NULL or uninitialised `m`:** `OWLINK_DEFAULT_POLL_PERIOD_MS` (50), so a loop that waits
   what it returns never spins.
 - **The event callback** runs inside it ([`owlink_event_cb_t`](#owlink_event_cb_t)).
@@ -1100,6 +1107,83 @@ result = owlink_init(&wifi, &port, &cfg, SSID, PASSWORD);  /* UNSUPPORTED: the p
   check of a service the device needs (DNS, a server on the LAN) stays the application's, through
   the traffic reports.
 
+## Roaming
+
+With `roam_rssi_dbm` or `roam_scan_ms` set (both 0, the default, turn it off) the manager looks
+for a stronger access point while connected, and moves to it. Either trigger, or both, asks for
+a **roam scan**:
+
+- **The weak signal** (`roam_rssi_dbm`, a negative dBm value): the RSSI is read from the port's
+  `info()` every `roam_check_ms` (5000 by default), the first time a period after `CONNECTED` is
+  entered. Two reads below `roam_rssi_dbm` in a row ask for a scan; any other read (equal,
+  stronger, or no RSSI) counts from 0 again.
+- **The period** (`roam_scan_ms`): a scan is asked for `roam_scan_ms` after `CONNECTED` is
+  entered, then `roam_scan_ms` after each roam scan's start.
+
+```c
+owlink_config_t cfg;
+
+(void)owlink_config_defaults(&cfg);
+cfg.roam_rssi_dbm = -75;            /* a roam scan when the RSSI reads below -75 dBm twice */
+result = owlink_init(&wifi, &port, &cfg, SSID, PASSWORD);  /* UNSUPPORTED: the port can't */
+```
+
+- **The ports:** roaming needs the scan and `join_bssid`: the Pico SDK, ESP-IDF, Arduino ESP32
+  and arduino-pico ports ([docs/ports.md](ports.md#roaming)). With roaming on, the UNO R4 and a
+  port without either make the init functions return `OWLINK_ERR_UNSUPPORTED`; the MicroPython
+  board links can't scan, so the twin raises `ValueError` there.
+- **When a scan starts:** on a poll that reads the link `UP` and makes no other transition, once
+  `roam_scan_min_ms` (60000) has passed since the latest roam scan's start (in this connection
+  or an earlier one), and never while a [health probe](#health-probes) is in flight, since a
+  scan can delay its reply. A start the port refuses (its own scan still running, after a
+  `LINK_INTERRUPTED` for one) is retried `roam_check_ms` later (a poll period later with only the
+  periodic trigger on), still asked for. While a roam scan runs no probe starts: a probe that
+  came due starts at the poll that reads the scan's end. Due at the same poll, the scan comes
+  first.
+- **The scan** ends when the port reports it done or failed, or at `scan_timeout_ms` (which must
+  not be 0 with roaming on). The port is asked before the timeout applies, so a scan that ended
+  keeps its results however late the poll that reads it. Only one that reported done leads to a
+  decision. While the radio scans off the station's channel, traffic pauses
+  ([docs/ports.md](ports.md#roaming)).
+- **The decision:** the current RSSI and access point from `info()` (without either, no move:
+  the current access point couldn't be excluded), then the strongest candidate that reads at
+  least `roam_margin_db` (8) dB above it; ties go to the earlier network in the list, then to
+  the earlier scan result. With `OWLINK_ROAM_SAME_SSID` (the default) the candidates are the
+  network in use's [eligible entries](#pinned-access-points) as `scan_bssid` defines them,
+  whether or not `scan_bssid` is set: its SSID, a usable BSSID, open or secured as the network
+  is. A pinned network in use never roams to another of its own access points. With
+  `OWLINK_ROAM_LIST` the other networks of the list are candidates too, unless they are
+  [cooling](#cooldown); a pinned one only through its pin. The current access point is never a
+  candidate.
+- **The move** is break-before-make: `leave()`, then `DISCONNECTED` and `JOINING`, both with
+  reason `OWLINK_REASON_ROAMING`, the `JOINING` naming the target's BSSID. The roam's
+  `join_bssid()`, to the target on its channel, comes once the old association has gone (the
+  link stops reading `LEAVING`, or `leave_timeout_ms` after the move), as every join waits.
+  The station is offline for that join, about 1 to 3 s. Its `join_timeout_ms` runs from the
+  `join_bssid()` call. A `join_bssid()` that can't start gives `leave()` and `FAILED` with
+  `DRIVER_ERROR`, as any join.
+- **A failed roam** (the first `FAILED` after the move): `failure_ssid` names the target's
+  network, and the next join is a plain retry of the network the roam left, by SSID (or its
+  pin), as after a drop. The failure counts towards no cooldown; the backoff and the escalation
+  run by its reason, as for any failure. The failed target is skipped by the next 5 roam scans
+  that report done (one that fails or times out uses none of the 5).
+  If the retry fails too, the usual rules apply. Any other transition before that (a change of
+  networks, `stop()`) ends the roam: nothing of it is acted on later.
+- **Leaving `CONNECTED`** forgets a roam scan and a scan asked for; the triggers start over at
+  the next entry. The port abandons its scan on the exits that call `leave()` or `join()`; on
+  `LINK_INTERRUPTED`, the interface going off and a return from `RECOVERING`, the port's scan
+  runs on and ends by itself, and the next roam scan's start may be refused meanwhile (and
+  retried, as above).
+- **Counted** in `counters.roams` (moves started) and `roam_scans` (roam scans started; stored at
+  the polling task's next successful take of the lock, as the probes' counters).
+  `owlink_status_t.roam_on` says whether roaming is on, and the status lines add a `Roaming`
+  line. The events and the [history](#owlink_set_history) show a roam as `DISCONNECTED` and
+  `JOINING` with `ROAMING`; a port's reading with that reason is taken as one without a reason.
+- **What it isn't:** 802.11k/v/r. The manager's own scans and joins, break-before-make. On cyw43
+  the firmware may also roam by itself ([docs/ports.md](ports.md#roaming)).
+- **MicroPython:** the same, with `roam_scope=ROAM_SAME_SSID` or `ROAM_LIST`; `roam_check_ms`,
+  `roam_scan_ms` and `roam_scan_min_ms` are at most 2^28 ms (3.1 days).
+
 ## `owlink_status_lines()`
 
 ```c
@@ -1143,6 +1227,7 @@ Next retry  : in 1.4 s
 | `Restarts    : <n> radio restarts` | always |
 | `Health      : <n> probes, <f> failed, <s> skipped` | with the [health probes](#health-probes) on: sent, failed or timed out, skipped |
 | `Cooldown    : <n> cooling, <c> cooldowns` | with [cooldowns](#cooldown) on: the networks cooling now, the cooldowns started |
+| `Roaming     : <r> roams, <s> scans` | with [roaming](#roaming) on: the moves started, the roam scans started |
 | `Lock        : <n> failures` | when the polling task's lock failed (`counters.lock_failures` above 0) |
 | `Next retry  : in <s>.<tenths> s` | in `BACKOFF` |
 
@@ -1296,7 +1381,7 @@ The event's name without its prefix (`"STARTED"` for `OWLINK_EVENT_STARTED`, `"J
 | `leave_timeout_ms` | 300 | the longest a join waits while the port reads `LEAVING` | any; 0 = no wait |
 | `select` | `OWLINK_SELECT_ORDER` | how each join chooses its network: list order, or a scan first (`OWLINK_SELECT_STRONGEST`, `OWLINK_SELECT_SEEN`): [Choosing the network](#choosing-the-network) | an `owlink_select_t` |
 | `prefer_last` | false | the network that last connected first, while it is untried in the round | any |
-| `scan_timeout_ms` | 10000 | the longest time in `SCANNING`; then the join goes ahead in list order | not 0 with `STRONGEST` or `SEEN` |
+| `scan_timeout_ms` | 10000 | the longest time in `SCANNING`, then the join goes ahead in list order; a [roam scan](#roaming)'s longest wait | not 0 with `STRONGEST`, `SEEN` or roaming on |
 | `health_period_ms` | 0 | a [health probe](#health-probes) this often in `CONNECTED`; 0 = off | any; not 0 needs a port with a probe (else `OWLINK_ERR_UNSUPPORTED`) |
 | `health_timeout_ms` | 5000 | a probe's longest wait | with health on: not 0, below `health_period_ms` |
 | `health_failures` | 2 | failed probes in a row before a `NO_TRAFFIC` rejoin | with health on: at least 1 |
@@ -1304,6 +1389,12 @@ The event's name without its prefix (`"STARTED"` for `OWLINK_EVENT_STARTED`, `"J
 | `scan_bssid` | false | after a `STRONGEST` or `SEEN` scan, join the chosen network's strongest access point by its BSSID and channel ([Pinned access points](#pinned-access-points)) | any; true needs a port with `join_bssid` (else `OWLINK_ERR_UNSUPPORTED`) |
 | `cooldown_ms` | 0 | a network's [cooldown](#cooldown) after `cooldown_failures` failed joins in a row; 0 = off | any (MicroPython: at most 2^28 ms) |
 | `cooldown_failures` | 3 | failed joins in a row before a cooldown | with cooldowns on: at least 1 |
+| `roam_rssi_dbm` | 0 | [roaming](#roaming)'s weak-signal trigger: a roam scan when the RSSI reads below this twice in a row (`int16_t`); 0 = off | 0, or negative; on (or `roam_scan_ms` on) needs a port with the scan and `join_bssid` (else `OWLINK_ERR_UNSUPPORTED`) |
+| `roam_check_ms` | 5000 | how often the RSSI is read for it | with `roam_rssi_dbm` on: not 0 (MicroPython: at most 2^28 ms) |
+| `roam_scan_ms` | 0 | roaming's periodic trigger: a roam scan this often; 0 = off | any (MicroPython: at most 2^28 ms) |
+| `roam_scan_min_ms` | 60000 | the least time between two roam scans, whatever asked for them | any (MicroPython: at most 2^28 ms) |
+| `roam_margin_db` | 8 | how much stronger, in dB, a candidate must read than the current access point (`uint8_t`) | any |
+| `roam_scope` | `OWLINK_ROAM_SAME_SSID` | where roaming may move (an `owlink_roam_t`): `OWLINK_ROAM_SAME_SSID`, another access point of the network in use; `OWLINK_ROAM_LIST`, also another network of the list | an `owlink_roam_t`, also with roaming off |
 
 - **Backoff:** the delay before the next attempt is drawn from nominal ± `jitter_pct` %, with
   nominal = min(`backoff_max_ms`, `backoff_base_ms` × 2^n) and n the earlier failures since the
@@ -1324,7 +1415,9 @@ The event's name without its prefix (`"STARTED"` for `OWLINK_EVENT_STARTED`, `"J
 
 Left at 0, the fields added in 0.9.0 (`select` to `health_target`) keep 0.8.0's behaviour: list
 order, no scan, no health probes. Those added in 0.10.0 keep 0.9.x's: joins by SSID, no
-cooldowns (`cooldown_failures` 0 is valid while `cooldown_ms` is 0).
+cooldowns (`cooldown_failures` 0 is valid while `cooldown_ms` is 0). Those added in 0.12.0
+(`roam_rssi_dbm` to `roam_scope`) keep 0.11.0's: no roaming (`roam_check_ms` 0 is valid while
+`roam_rssi_dbm` is 0).
 
 ### Choosing the network
 
@@ -1483,6 +1576,7 @@ What [`owlink_get_status()`](#owlink_get_status) copies.
 | `networks_cooling` | the networks in a cooldown now |
 | `history_capacity` | the [event history](#owlink_set_history)'s entries; 0 when it is off |
 | `history_count` | the events it keeps now |
+| `roam_on` | [roaming](#roaming) is on (`roam_rssi_dbm` or `roam_scan_ms` not 0) |
 
 The durations are 64-bit, on the manager's clock: milliseconds since `owlink_init()`, made by
 adding up the differences between `now_ms()` readings, so it runs on past `now_ms()`'s 2^32 wrap
@@ -1511,6 +1605,8 @@ Counts since `owlink_init()`; `stop()` and changes of networks keep them.
 | `probes_skipped` | health probes the port couldn't send (no gateway, no buffer) |
 | `cooldowns` | [cooldowns](#cooldown) started |
 | `events` | events raised: the latest event's number, wrapping at 2^32 ([numbers](#owlink_set_history)) |
+| `roams` | [roams](#roaming) started (moves to a stronger access point) |
+| `roam_scans` | roam scans started; stored at the polling task's next successful take, as `probes` |
 
 ### `owlink_info_t`
 
@@ -1596,9 +1692,10 @@ beside it.
 | `OWLINK_REASON_RECOVERY_TIMEOUT` | the driver's own recovery didn't finish within `recovery_timeout_ms` | yes | no |
 | `OWLINK_REASON_DRIVER_ERROR` | the driver refused a call (`join()` couldn't start), or the interface didn't come up within `start_timeout_ms` or went off | yes | no |
 | `OWLINK_REASON_NO_TRAFFIC` | the application saw no traffic on the connection ([`owlink_report_no_traffic()`](#owlink_report_no_traffic)), or `health_failures` [health probes](#health-probes) failed in a row | yes | yes |
+| `OWLINK_REASON_ROAMING` | a move to a stronger access point ([Roaming](#roaming)): the reason of its `DISCONNECTED` and `JOINING`, never a failure. A port's reading with it is taken as one without a reason | no | no |
 
 `AUTH_FAILED`, `AP_NOT_FOUND` and `CONNECT_FAILED` never restart anything and leave the count as
-it is. `OWLINK_REASON_COUNT` is the number of reasons.
+it is. `OWLINK_REASON_COUNT` is the number of reasons (13). A new reason is added at the end.
 
 ### `owlink_event_t`
 
@@ -1609,11 +1706,11 @@ event that means connected. The fields that don't apply to an event are `NONE` /
 | Field | With | Else |
 |---|---|---|
 | `id` | the event (`owlink_event_id_t`, below) | |
-| `reason` | `FAILED`: the failure. `LINK_INTERRUPTED`: `LINK_LOST` (the driver rejoins) or `IP_LOST` (DHCP renews). `DISCONNECTED`: the reason of the event that follows (`NONE` before `STOPPED` and `NETWORK_CHANGED`) | `NONE` |
+| `reason` | `FAILED`: the failure. `LINK_INTERRUPTED`: `LINK_LOST` (the driver rejoins) or `IP_LOST` (DHCP renews). `JOINING`: `ROAMING` for a [roam](#roaming)'s. `DISCONNECTED`: the reason of the event that follows (`NONE` before `STOPPED` and `NETWORK_CHANGED`, `ROAMING` before a roam's `JOINING`) | `NONE` |
 | `raw` | `FAILED`, and the `DISCONNECTED` before it: the platform's code | 0 |
 | `retry_ms` | `FAILED`: the time until the next attempt | 0 |
 | `connection` | `CONNECTED`: the connection's number for the traffic reports, a new one on every entry | 0 |
-| `has_bssid`, `bssid[6]` | `JOINING`, when the join targets an access point: a pin, or with `scan_bssid` the scan's ([Pinned access points](#pinned-access-points)) | false, all zero |
+| `has_bssid`, `bssid[6]` | `JOINING`, when the join targets an access point: a pin, with `scan_bssid` the scan's ([Pinned access points](#pinned-access-points)), or a roam's target | false, all zero |
 | `number` | every event: its running number, from 1, as the [history](#owlink_set_history) keeps it (`counters.events` is the latest) | |
 | `ssid` | every event, never NULL: `STARTED` and `NETWORK_CHANGED` the list's first network (with a choosing policy the first join may go to another); `JOINING` the network the join started on; every other event the network the manager was on when the transition began (`FAILED` the one that failed, `STOPPED` and a `DISCONNECTED` the one it left). A copy, valid only during the callback | |
 
@@ -1622,14 +1719,14 @@ The events (`owlink_event_id_t`; `OWLINK_EVENT_COUNT` is their number):
 | Event | When | Enters |
 |---|---|---|
 | `OWLINK_EVENT_STARTED` | `start()` carried out, from `IDLE` | `STARTING` (the interface wait) |
-| `OWLINK_EVENT_JOINING` | a join attempt started (`join()` or `join_bssid()` called; when it couldn't start, a `FAILED` with `DRIVER_ERROR` follows at once) | `JOINING` |
+| `OWLINK_EVENT_JOINING` | a join attempt started (`join()` or `join_bssid()` called; when it couldn't start, a `FAILED` with `DRIVER_ERROR` follows at once); a [roam](#roaming)'s, from `CONNECTED` after its `DISCONNECTED`, makes its `join_bssid()` call once the old association has gone | `JOINING` |
 | `OWLINK_EVENT_CONNECTED` | joined with an address, from `JOINING` or `RECOVERING` | `CONNECTED` |
 | `OWLINK_EVENT_LINK_INTERRUPTED` | in `CONNECTED` the link or the address went, and the driver recovers by itself: a disconnect, not a failure | `RECOVERING` |
 | `OWLINK_EVENT_FAILED` | a failure | `BACKOFF`, until `retry_ms` has passed |
 | `OWLINK_EVENT_RADIO_RESTARTED` | repeated failures restarted the radio, after the backoff (already done when the event comes) | `STARTING` |
 | `OWLINK_EVENT_INTERFACE_OFF` | the backoff ended with the interface off | `STARTING` |
 | `OWLINK_EVENT_STOPPED` | `stop()` carried out | `IDLE` |
-| `OWLINK_EVENT_DISCONNECTED` | left `CONNECTED`, the "went offline" edge: raised just before the event of the transition that left it (`LINK_INTERRUPTED`, `FAILED`, `STOPPED` or `NETWORK_CHANGED`), with its reason and raw. A `RECOVERING` that then fails raises none: the link was already down | (none of its own) |
+| `OWLINK_EVENT_DISCONNECTED` | left `CONNECTED`, the "went offline" edge: raised just before the event of the transition that left it (`LINK_INTERRUPTED`, `FAILED`, `STOPPED`, `NETWORK_CHANGED` or a roam's `JOINING`), with its reason and raw. A `RECOVERING` that then fails raises none: the link was already down | (none of its own) |
 | `OWLINK_EVENT_NETWORK_CHANGED` | a change of networks carried out while running | `STARTING`, on the new list |
 | `OWLINK_EVENT_SCANNING` | a scan started before choosing the network ([Choosing the network](#choosing-the-network)) | `SCANNING`, until the scan ends; then `JOINING` |
 
@@ -1711,9 +1808,9 @@ The manager. Caller-owned, so it can be static; its fields are private (read the
   (`probe_start`, `probe_read`: both or none), the optional `join_bssid`
   ([docs/ports.md](ports.md#bssid-joins)), and a `ctx` passed back to each as its first
   argument. `owlink_init()` copies it. The manager calls them from `owlink_poll()`, except
-  `now_ms()` (also from `owlink_init()`, `owlink_get_status()` and
-  `owlink_get_network_state()`), `info()` (from
-  `owlink_get_info()`) and `scan_entry()` (also from `owlink_get_scan_entry()`), and never with
+  `now_ms()` (also from `owlink_init()`, `owlink_get_status()`, `owlink_get_network_state()` and
+  `owlink_get_history()`), `info()` (from `owlink_get_info()`, and from `owlink_poll()` with
+  roaming on) and `scan_entry()` (also from `owlink_get_scan_entry()`), and never with
   its lock held. A port knows no RTOS and takes no lock for the manager. The scan and probe
   contracts: [docs/ports.md](ports.md#scanning), [docs/ports.md](ports.md#probes).
 - `link_status()` fills an `owlink_link_status_t`: the link (`OWLINK_LINK_OFF`, `DOWN`,

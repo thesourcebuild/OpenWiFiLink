@@ -21,15 +21,16 @@ Three port features are optional: a [scan](#scanning) before joining, for the `S
 `SEEN` policies; a [health probe](#probes), a ping of the gateway; and a
 [BSSID join](#bssid-joins), for pinned networks and `scan_bssid`. A port offers them only where
 its SDK can do them without blocking, with one exception: the UNO R4's probe.
+[Roaming](#roaming) needs the scan and the BSSID join both.
 
-| Port | Scan before joining | Health probe | BSSID join |
-| --- | --- | --- | --- |
-| Pico W (Pico SDK) | Yes | Yes, when `lwipopts.h` sets `LWIP_RAW` | Yes, with a channel hint |
-| ESP-IDF | Yes | Yes, with `esp_ping` | Yes, with a channel hint |
-| Arduino ESP32 | Yes | Yes, with `esp_ping` | Yes, with a channel hint |
-| arduino-pico | Yes | Yes | Yes, without a channel hint |
-| UNO R4 WiFi | No: its scan holds `loop()` for seconds | Yes, but it holds `loop()` about 1 s per probe | No: its bridge joins by SSID only |
-| MicroPython | No: `wlan.scan()` blocks | Yes, where the build has `socket.SOCK_RAW` ([README](../README.md#micropython)) | Yes, without a channel hint: the board links can't scan |
+| Port | Scan before joining | Health probe | BSSID join | Roaming |
+| --- | --- | --- | --- | --- |
+| Pico W (Pico SDK) | Yes | Yes, when `lwipopts.h` sets `LWIP_RAW` | Yes, with a channel hint | Yes |
+| ESP-IDF | Yes | Yes, with `esp_ping` | Yes, with a channel hint | Yes |
+| Arduino ESP32 | Yes | Yes, with `esp_ping` | Yes, with a channel hint | Yes |
+| arduino-pico | Yes | Yes | Yes, without a channel hint | Yes |
+| UNO R4 WiFi | No: its scan holds `loop()` for seconds | Yes, but it holds `loop()` about 1 s per probe | No: its bridge joins by SSID only | No |
+| MicroPython | No: `wlan.scan()` blocks | Yes, where the build has `socket.SOCK_RAW` ([README](../README.md#micropython)) | Yes, without a channel hint: the board links can't scan | No |
 
 **Check setup errors.** Compare each `owlink_result_t` with `OWLINK_OK` (zero).
 Use `owlink_result_name(result)` to log failures. Two ESP-IDF functions differ.
@@ -50,7 +51,10 @@ radios with separate ports, as the tests do with simulated drivers.
 Use `ports/pico_w` for the Pico W and Pico 2 W with the Pico SDK and lwIP.
 Link your application with `owlink_pico_w` and one of the SDK libraries below.
 Provide `lwipopts.h` in your application. The `owlink_pico_w` CMake interface target
-includes the core, mapping rules, status lines and port, and links `pico_rand`.
+includes the core, mapping rules, status lines, the lwIP probe (`src/probes/lwip/`) and the
+port, and links `pico_rand`. The port is three files: `owlink_pico_w.c` (the setup, the wake
+hook, the probe's glue), `owlink_pico_w_radio.c` (join, leave, the link and `info()`) and
+`owlink_pico_w_scan.c`, sharing their state through `owlink_pico_w_internal.h`.
 
 | Application | SDK library | How to poll |
 | --- | --- | --- |
@@ -158,7 +162,7 @@ goes in list order. After a `scan_timeout_ms`, the join starts while the driver 
 still be scanning.
 
 **Probing.** With `LWIP_RAW`, the port pings over an lwIP raw socket
-(`src/owlink_lwip_ping.c`). The gateway is the station interface's own, never the
+(`src/probes/lwip/owlink_lwip_icmp.c`). The gateway is the station interface's own, never the
 default netif, which can be the access point's. A gateway of 0.0.0.0 skips the
 probe. The reply ends the probe and calls the wake hook. Other ICMP packets go on
 to lwIP, so the board still answers pings. `leave()` abandons a probe in flight.
@@ -248,7 +252,8 @@ One task runs the manager. It waits until the next poll or until the
 - **Sharing the manager.** Install a mutex with
   `owlink_set_lock(&wifi, rtosal_freertos_lock, mutex)` before other tasks use it.
   The port's own `portMUX_TYPE` spinlock protects only its own data: the link record,
-  the wake hook, the scan's results and the probe's state.
+  the wake hook and the scan's results. The probe's state has its own, in the shared
+  `esp_ping` module.
 - **Flash storage.** The port selects `WIFI_STORAGE_RAM` so joins don't write to flash.
   Keep `nvs_flash_init()` in your application because the default driver uses NVS.
 - **Blocking calls.** During a radio restart, `esp_wifi_stop()` and `esp_wifi_start()`
@@ -328,11 +333,14 @@ Without a task handle, polling still runs on schedule. The example also checks
 `esp_timer` on each pass to decide when to print status.
 
 **Build.** The `ports/esp_idf/owlink/` component includes the core, mapping rules,
-status lines and ESP-IDF port. Its directory contains only `CMakeLists.txt` so
-ESP-IDF doesn't include other ports, tests or examples. Add `lib/OpenRTOSAL` as
-a separate component with `REQUIRES OpenRTOSAL` for the lock and wake adapters.
-OpenRTOSAL uses `PRIV_REQUIRES esp_timer`. The `owlink` component also needs
-`lwip` privately, for `esp_ping`.
+status lines, the `esp_ping` probe (`src/probes/esp_idf/`) and the ESP-IDF port. Its
+directory contains only `CMakeLists.txt` so ESP-IDF doesn't include other ports, tests or
+examples. Add `lib/OpenRTOSAL` as a separate component with `REQUIRES OpenRTOSAL` for the
+lock and wake adapters. OpenRTOSAL uses `PRIV_REQUIRES esp_timer`. The `owlink` component
+also needs `lwip` privately, for `esp_ping`. The port is three files: `owlink_esp_idf.c`
+(the setup, the event handlers, the wake hook, the probe's glue), `owlink_esp_idf_radio.c`
+(join, leave, the link and `info()`) and `owlink_esp_idf_scan.c`, sharing the spinlock, the
+link record and the netif through `owlink_esp_idf_internal.h`.
 
 ### ESP-IDF events and link
 
@@ -373,6 +381,11 @@ for the rules on missing SSIDs and reason 8.
 | Probe | An `esp_ping` session per probe. See below. |
 
 ### ESP-IDF probe
+
+The probe is the shared module `src/probes/esp_idf/owlink_esp_idf_ping.{h,c}`, which the
+Arduino ESP32 port uses too. It keeps its session, result and session count under its own
+spinlock, never held across a call that allocates or while its notify hook runs; the ESP-IDF
+port's notify wakes the polling task.
 
 Each probe creates an `esp_ping` session with a count of 1 and the probe's timeout.
 The gateway comes from `esp_netif_get_ip_info()` on the station interface, and 0.0.0.0
@@ -508,7 +521,7 @@ late events and pending disconnects.
 | Status | Read `WiFi.localIP()`, RSSI, channel and `WiFi.BSSID()` while associated. |
 | Timing and jitter | `millis()` and `esp_random()` |
 | Scan | `WiFi.scanNetworks(true)`, then `WiFi.scanComplete()` from the polling task, which copies the results into the port's buffer at the end. |
-| Probe | An `esp_ping` session per probe, as the [ESP-IDF probe](#esp-idf-probe), to `WiFi.gatewayIP()`. Nothing wakes `loop()`: the next poll sees the end. |
+| Probe | An `esp_ping` session per probe, through the same module as the [ESP-IDF probe](#esp-idf-probe), to `WiFi.gatewayIP()`. Nothing wakes `loop()`: the next poll sees the end. |
 
 **Scanning.** The core's results live in a list that its event task frees and
 reallocates when a scan ends, so only the polling task reads them, and the port never
@@ -898,9 +911,17 @@ offers it with two callbacks, both or none.
 - **Never block.** The UNO R4's synchronous `+PING` is the one documented exception.
 - **Waking.** A port with a wake hook calls it when a probe ends.
 - **Helpers.** `owlink_icmp_echo_build()` and `owlink_icmp_echo_match()` build and
-  match the echo ([Port rules](#port-rules)). On lwIP, `src/owlink_lwip_ping.{h,c}`
-  is the whole probe: the port supplies the lock and unlock hooks and resolves the
-  gateway. The lwIP calls run in whatever context the port makes legal.
+  match the echo ([Port rules](#port-rules)). On lwIP, `src/probes/lwip/owlink_lwip_icmp.{h,c}`
+  is the whole probe (`owlink_lwip_icmp_setup()`, `_start()`, `_read()`, `_abandon()`,
+  built with `OWLINK_LWIP_ICMP` or on arduino-pico, when lwIP has `LWIP_RAW` and `LWIP_ICMP`:
+  `OWLINK_LWIP_ICMP_ON`):
+  the port supplies the lock and unlock hooks and resolves the gateway. The lwIP calls run in
+  whatever context the port makes legal. On ESP-IDF and the Arduino ESP32 core,
+  `src/probes/esp_idf/owlink_esp_idf_ping.{h,c}` is the whole probe
+  (`owlink_esp_idf_ping_setup()`, `_start()`, `_read()`, `_abandon()`): the port resolves the
+  gateway and may supply a notify hook (ESP-IDF's wakes the polling task; the Arduino ESP32
+  port has none). Each of these two ports' `leave()` abandons the probe after it releases its
+  own lock.
 
 ### BSSID joins
 
@@ -937,6 +958,28 @@ A port that can join a given access point offers one more callback, optional.
 | arduino-pico | `WiFi.beginNoBlock(ssid, password, bssid)`, no channel | `WiFi.BSSID()` |
 | UNO R4 WiFi | none: `+BEGINSTA` takes an SSID and a password only | `WiFi.BSSID()`, one more serial exchange |
 | MicroPython | `connect(..., bssid=...)`. `Cyw43Link` passes `channel=` when given one, which only a link that scans would get; `Esp32Link` takes none | none: neither driver reports it |
+
+### Roaming
+
+[Roaming](api.md#roaming) needs nothing new from a port: it uses the scan, `join_bssid()` and
+`info()`'s RSSI and BSSID. A port with the scan and `join_bssid` can roam; without either, the
+manager refuses roaming with `OWLINK_ERR_UNSUPPORTED`.
+
+- **Scanning while connected.** A roam scan runs while the station is associated, and traffic
+  pauses while the radio is off the station's channel. `scan_start()` must not drop the
+  association. A refused start is retried later; the manager never forces one.
+- **`info()` decides.** Without an RSSI or without the connected BSSID (`has_rssi`,
+  `has_bssid`), no roam: report both where the driver can read them.
+- **The move** is a `leave()` followed, once the link stops reading `LEAVING`, by a
+  `join_bssid()`, as any join after a leave: the same link reading rules apply.
+
+| Port | A roam scan while connected | Its own roaming |
+| --- | --- | --- |
+| Pico SDK | `cyw43_wifi_scan()` runs while associated (it refuses only with the interface down); a scan abandoned by `leave()` or `join()` can make the next start wait up to 10 s, as [above](#pico-w-scan-and-probe) | the cyw43 firmware's roaming stays on: it may move the station to another access point by itself, which `info()`'s BSSID shows |
+| ESP-IDF | `esp_wifi_scan_start(NULL, false)` with the driver's defaults: up to 120 ms per channel, back on the home channel for 30 ms between channels, so about 2 s for 13 channels | none by default: the port's join leaves `rm_enabled`, `btm_enabled`, `mbo_enabled` and `ft_enabled` off, and `CONFIG_ESP_WIFI_ENABLE_ROAMING_APP` is off unless the project turns it on (then leave the manager's roaming off) |
+| Arduino ESP32 | `WiFi.scanNetworks(true)`, on the same driver; not while the core still runs a scan | none: `WiFi.STA.connect()` leaves `rm_enabled`, `btm_enabled`, `mbo_enabled` and `ft_enabled` off, and core 4.0.0 is built without the roaming app (its ESP32-C3 build has 802.11k/v/r compiled in, unused) |
+| arduino-pico | `cyw43_wifi_scan()`, as the Pico SDK | the cyw43 firmware's, as the Pico SDK |
+| UNO R4 WiFi, MicroPython | no scan: no roaming | |
 
 ### Adding a port
 

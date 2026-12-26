@@ -3,6 +3,98 @@
 OpenWiFiLink's versions, newest first. From 0.6.0 on, each version has an **Upgrading** list:
 what can break, and how to fix it. Back to the [README](README.md).
 
+## 0.12.0
+
+The manager can move to a stronger access point while connected (roaming), and the sources are
+split into modules.
+
+### New
+
+- **Roaming** (off by default): while connected, a roam scan when the RSSI reads below
+  `roam_rssi_dbm` twice in a row (read every `roam_check_ms`, 5 s), or every `roam_scan_ms`, or
+  both; roam scans at least `roam_scan_min_ms` apart (60 s), never during a health probe. After
+  a scan, a move to the strongest access point that reads `roam_margin_db` (8 dB) stronger than
+  the current one: of the network in use with `roam_scope` `OWLINK_ROAM_SAME_SSID` (the default,
+  of the new `owlink_roam_t`), or of any network of the list that isn't cooling with
+  `OWLINK_ROAM_LIST`. See [Roaming](docs/api.md#roaming).
+- **The move** is break-before-make: `leave()`, then `DISCONNECTED` and `JOINING` with the new
+  reason `OWLINK_REASON_ROAMING` (the `JOINING` naming the target's BSSID), and `join_bssid()` to
+  the target once the old association has gone. A failed roam retries the network it left by
+  SSID (or its pin), counts towards no cooldown, and its target is skipped by the next 5 roam
+  scans that report done.
+- **Roaming needs a port with the scan and `join_bssid`:** the Pico SDK, ESP-IDF, Arduino ESP32
+  and arduino-pico ports. On the UNO R4 the init functions return `OWLINK_ERR_UNSUPPORTED`.
+- **`counters.roams`** and **`roam_scans`**, **`owlink_status_t.roam_on`**, and a `Roaming` status
+  line.
+- **MicroPython:** the same keywords, `ROAM_SAME_SSID` and `ROAM_LIST`, the reason `ROAMING`, the
+  counters, `status()["roam_on"]` and the line. The board links can't scan, so roaming raises
+  `ValueError` on them.
+
+### Changed
+
+- **The source layout.** The core's new modules are `src/owlink_radio.{h,c}` (the link reading,
+  the backoff, the escalation), `owlink_scan.{h,c}`, `owlink_history.{h,c}` and
+  `owlink_roam.{h,c}`, sharing `owlink_internal.h`. The probes the ports share moved to
+  `src/probes/`: the lwIP probe is now `src/probes/lwip/owlink_lwip_icmp.{h,c}`, and the
+  `esp_ping` code that the ESP-IDF and Arduino ESP32 ports each carried is one module,
+  `src/probes/esp_idf/owlink_esp_idf_ping.{h,c}`, with its own lock. The Pico W and ESP-IDF
+  ports are each a setup, a radio and a scan file with a private header. A check matched every
+  function of the old files to its new place: the move changes no behaviour.
+- **`lib/OpenRTOSAL` moves from 0.6.2 to 0.6.3:** an unlock could touch a mutex that another
+  thread had already deleted and freed (Win32, and POSIX threads without
+  `pthread_mutex_clocklock()`). The calls OpenWiFiLink uses are unchanged. See OpenRTOSAL's
+  [CHANGELOG](https://github.com/thesourcebuild/OpenRTOSAL/blob/main/CHANGELOG.md).
+
+### Upgrading
+
+- **New source files**, for a build that lists them by hand: `src/owlink_radio.c`,
+  `src/owlink_scan.c`, `src/owlink_history.c` and `src/owlink_roam.c` in the core; for a port's
+  own build, `src/probes/lwip/owlink_lwip_icmp.c` (was `src/owlink_lwip_ping.c`),
+  `src/probes/esp_idf/owlink_esp_idf_ping.c`, `ports/pico_w/owlink_pico_w_radio.c` and
+  `_scan.c`, `ports/esp_idf/owlink_esp_idf_radio.c` and `_scan.c`. The root CMake target, the
+  `owlink_pico_w` target, the ESP-IDF component and the Arduino library list them already.
+- **A port of your own on the lwIP probe:** include `probes/lwip/owlink_lwip_icmp.h`. Its calls
+  are `owlink_lwip_icmp_setup()`, `_start()`, `_read()` and `_abandon()` (were
+  `owlink_lwip_ping_*`), its hook type `owlink_lwip_icmp_hook_t`, and its macros
+  `OWLINK_LWIP_ICMP`, which the build defines (was `OWLINK_LWIP_PING`), and
+  `OWLINK_LWIP_ICMP_ON`.
+- **The new reason:** `OWLINK_REASON_ROAMING` is 12, so `OWLINK_REASON_COUNT` is 13 and
+  `counters.failures_by_reason` has one more entry (never counted). A `switch` that names every
+  reason needs a case; a table of reasons sized by its own count needs an entry.
+- **Events, with roaming on:** `JOINING` can come from `CONNECTED`, right after `DISCONNECTED`,
+  both with reason `ROAMING`. Code that treats `DISCONNECTED` as offline and `CONNECTED` as
+  online stays right.
+- **A port's `info()`** is also called from `owlink_poll()` with roaming on (it already had to
+  work from any task), and decides roaming: report `has_rssi` and `has_bssid` where the driver
+  can.
+- **Sizes:** `owlink_t` grew from 624 to 736 bytes on a Cortex-M0+ (752 to 864 on x86-64),
+  `owlink_config_t` from 64 to 80, `owlink_counters_t` from 112 to 120 and `owlink_status_t`
+  from 240 to 248 (248 to 256). The core's code grew by about 2.4 KB on a Cortex-M0+ at `-Os`
+  (13.4 to 15.8 KB), roaming on or off; the split alone, about 0.1 KB. Rebuild everything that
+  includes `owlink.h`.
+- **A configuration filled field by field:** the six roaming fields come last;
+  `owlink_config_defaults()` leaves roaming off.
+- **MicroPython:** `REASON_NAMES` has `ROAMING`, `status()` the key `roam_on`, and `counters`
+  the keys `roams` and `roam_scans`.
+- **The submodule:** `git submodule update --init lib/OpenRTOSAL` moves a checkout to 0.6.3. On
+  Win32, rebuild everything that includes `rtosal_win32.h`: its mutex's storage changed.
+- **The version is 0.12.0** (`version`, `library.json`, `library.properties`).
+
+### Unchanged
+
+- With roaming off (the default) the manager behaves as 0.11.0.
+- Every existing function's signature and every result code's number; no new result code.
+- What each port does: the split moves its code without changing it.
+
+### Tests
+
+- C: S52 (the weak-signal trigger, the candidates, the margin), S53 (the periodic trigger, both
+  triggers, the minimum), S54 (the scope, pins, cooling networks, ties), S55 (a failed roam, the
+  owed join, the scan's interplay with the link and the probes, the waits), S56 (the
+  configuration), S57 (retried commits, a port's reading with `ROAMING`), C09 (the `Roaming`
+  line) and a roam in C08's history lines; S20 and S33 updated. T02 runs with roaming on.
+- Python: S52 to S56, S57's readings, C08's roam and C09, as in C where the twin has the case.
+
 ## 0.11.0
 
 The manager can keep its latest events, to read or print later.
