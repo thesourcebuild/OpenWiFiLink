@@ -168,9 +168,9 @@ typedef enum
 /** What the internet probe says (owlink_status_t.inet_state). */
 typedef enum
 {
-  OWLINK_INTERNET_UNKNOWN = 0, /**< no result in this connection yet, or not CONNECTED */
-  OWLINK_INTERNET_OK,          /**< the latest probe passed */
-  OWLINK_INTERNET_DOWN         /**< inet_failures probes failed in a row */
+  OWLINK_INTERNET_UNKNOWN = 0, /**< not CONNECTED, or no pass and not yet the limit */
+  OWLINK_INTERNET_OK,          /**< a probe passed, and not inet_failures failed since */
+  OWLINK_INTERNET_DOWN         /**< inet_failures failed in a row, no pass since */
 } owlink_internet_t;
 
 /** An internet probe, as dns_start() and http_start() get it. docs/ports.md#internet-probes */

@@ -3,6 +3,121 @@
 OpenWiFiLink's versions, newest first. From 0.6.0 on, each version has an **Upgrading** list:
 what can break, and how to fix it. Back to the [README](README.md).
 
+## 0.13.0
+
+The manager can check the internet beyond the router while connected: a DNS query or an HTTP GET
+(the internet probe), with an event when the internet goes down and when it comes back.
+
+### New
+
+- **The internet probe** (off by default): with `inet_period_ms` set, a DNS query for
+  `inet_host` (`OWLINK_INET_DNS`, of the new `owlink_inet_t`), or an HTTP GET of `inet_path`
+  from `inet_host` on `inet_port` (`OWLINK_INET_HTTP`) that passes on `inet_status` (204), to
+  `inet_dns_server` (0.0.0.0: the station's own), each probe within `inet_timeout_ms`. The first
+  probe comes at the first poll that reads the link `UP` after `CONNECTED`, then one a period
+  after each result. A dead upstream link, a DNS server that doesn't answer (the DNS kind, or
+  HTTP by name) and a captive portal's redirect (the HTTP kind) fail it while the gateway's ping
+  passes. See
+  [Internet probe](docs/api.md#internet-probe).
+- **The notices `OWLINK_EVENT_INTERNET_UP` and `OWLINK_EVENT_INTERNET_DOWN`:** `inet_failures` (2)
+  failed probes in a row raise `INTERNET_DOWN`, and the station stays connected; the next pass,
+  and the first of each connection, raise `INTERNET_UP`. They enter no state, carry the probe's
+  code in `raw` and the connection's number, and the history keeps them. With `inet_rejoin` the
+  limit rejoins with `NO_TRAFFIC` instead, as the health probes do. A pass proves the connection
+  as a traffic OK report does.
+- **The result codes:** an HTTP status, a DNS RCODE (0 a pass), or -1 (no answer), -2 (no
+  address), -3 (a malformed reply).
+- **`owlink_status_t.inet_on`, `inet_state`** (`OWLINK_INTERNET_UNKNOWN`, `_OK`, `_DOWN`, of the
+  new `owlink_internet_t`) **and `inet_code`**; `counters.inet_probes`, `inet_failures` and
+  `inet_skipped`; an `Internet` status line, and the notices' codes in the history lines.
+- **Port functions** `dns_start()` / `dns_read()` and `http_start()` / `http_read()`, each pair
+  both or none, the starts taking an `owlink_inet_probe_t`
+  ([docs/ports.md](docs/ports.md#internet-probes)):
+  - the Pico SDK and arduino-pico ports run them over lwIP's UDP and TCP
+    (`src/probes/lwip/owlink_lwip_dns.{h,c}` and `owlink_lwip_http.{h,c}`);
+  - ESP-IDF and Arduino ESP32 over non-blocking sockets
+    (`src/probes/esp_idf/owlink_esp_idf_dns.{h,c}` and `owlink_esp_idf_http.{h,c}`);
+  - the UNO R4 has none: its bridge's DNS and TCP calls block.
+- **The shared helpers** in `owlink_map.h`: `owlink_dns_query_build()`,
+  `owlink_dns_answer_parse()` (no recursion: names are skipped, never followed),
+  `owlink_http_request_build()`, `owlink_http_status_parse()`, `owlink_inet_ipv4_parse()`,
+  `owlink_inet_host_valid()`, `owlink_inet_path_valid()`.
+- **MicroPython:** the same keywords, `INET_DNS` and `INET_HTTP`, the notices, `status()` keys,
+  counters and line; `Cyw43Link` and `Esp32Link` run the probe over non-blocking sockets and
+  `select.poll()`.
+
+### Fixed
+
+- **A BSSID join with a channel hint on the Pico SDK port** failed at once with
+  `AP_NOT_FOUND` (cyw43 link -2) on a Pico W with the Pico SDK 2.3.0: the CYW43439 finds no
+  network when `cyw43_wifi_join()` gets a channel hint, and joins the same BSSID without one.
+  The joins that carried a hint were affected: `scan_bssid`, and pins chosen after a `STRONGEST`
+  or `SEEN` scan (since 0.10.0), and roaming (since 0.12.0; each roam fell back to the network it
+  left). The Pico SDK port no longer passes the hint, nor does MicroPython's
+  `Cyw43Link.join_bssid()`, which the manager never gave a channel (its board links can't scan);
+  arduino-pico never did. A roam between two networks then worked on the board, offline about
+  5 s from the move to `CONNECTED`, DHCP included.
+- **The ESP32 socket probe's reset:** a connection reset after part of the status line gives
+  -1, as a reset does on the other ports (it gave -3).
+
+### Upgrading
+
+- **New source files**, for a build that lists them by hand: `src/owlink_inet.c` in the core;
+  for a port's own build, `src/probes/lwip/owlink_lwip_dns.c` and `owlink_lwip_http.c` (with
+  `OWLINK_LWIP_DNS=1` and `OWLINK_LWIP_HTTP=1` on the Pico SDK), or
+  `src/probes/esp_idf/owlink_esp_idf_dns.c` and `owlink_esp_idf_http.c` (ESP-IDF). The root
+  CMake target, the `owlink_pico_w` target, the ESP-IDF component and the Arduino library list
+  them already.
+- **Two new events that enter no state:** `OWLINK_EVENT_INTERNET_UP` is 11 and
+  `OWLINK_EVENT_INTERNET_DOWN` 12, so `OWLINK_EVENT_COUNT` is 13. They come only with the probe
+  on, in `CONNECTED`. A `switch` that names every event needs the cases, a table of events sized
+  by its own count the entries, and code that maps each event to the state it enters must skip
+  these two.
+- **`owlink_port_t` has four more fields** at its end. A port that fills it field by field must
+  zero it first (`memset()`), as the supplied ports do; one written in an initializer leaves them
+  NULL.
+- **A configuration filled field by field:** the ten `inet_*` fields come last;
+  `owlink_config_defaults()` leaves the probe off.
+- **lwIP options for the probe:** the Pico SDK's `lwipopts.h` needs `LWIP_UDP` (and `LWIP_TCP`
+  for HTTP); 0.0.0.0 as the DNS server also needs `LWIP_DNS`, for `dns_getserver()`. The HTTP
+  probe takes up to two TCP PCBs and one UDP PCB from lwIP's pools while it runs. On ESP-IDF it
+  takes two of lwIP's sockets (`CONFIG_LWIP_MAX_SOCKETS`).
+- **A BSSID join on the Pico SDK port no longer passes the channel hint** (above): nothing to
+  change, unless a port of your own on cyw43 passes one.
+- **Sizes:** `owlink_t` grew from 736 to 848 bytes on a Cortex-M0+ (864 to 1000 on x86-64),
+  `owlink_config_t` from 80 to 112 (80 to 120), `owlink_port_t` from 60 to 76 (120 to 152),
+  `owlink_counters_t` from 120 to 128 and `owlink_status_t` from 248 to 264 (256 to 272). The
+  core's code grew by about 3.4 KB on a Cortex-M0+ at `-Os` (15 940 to 19 353 bytes, the status
+  lines included), the probe on or off; the lwIP modules add about 2.5 KB of code and 2.1 KB of
+  static RAM where they are built. Rebuild everything that includes `owlink.h`.
+- **MicroPython:** `EVENT_NAMES` has `INTERNET_UP` and `INTERNET_DOWN`, `status()` the keys
+  `inet_on`, `inet_state` and `inet_code`, and `counters` the keys `inet_probes`,
+  `inet_failures` and `inet_skipped`. `Cyw43Link.join_bssid()` ignores its channel.
+- **The version is 0.13.0** (`version`, `library.json`, `library.properties`).
+
+### Unchanged
+
+- With the probe off (the default) the manager behaves as 0.12.0, but for the BSSID join fix.
+- Every existing function's signature and every result code's number; no new result code, no
+  new reason.
+
+### Tests
+
+- C: S58 (the DNS probe: passes, failures, skips, leaving `CONNECTED`), S59 (the HTTP probe:
+  the arguments, every code, `inet_status`, the deadlines), S60 (`inet_rejoin`, the order of a
+  poll, the health probe, roaming's holds, the waits), S61 (the configuration), S62 (the
+  notices' commits), M14 and M15 (the DNS and HTTP bytes, the IPv4 rule), C10 (the `Internet`
+  line) and the notices in C08's history lines; S20 and S24 updated. T02 runs with a DNS probe.
+- L01 runs the lwIP modules against lwIP's own headers with a fake of its calls that counts a
+  violation for an lwIP call or an err callback under the module's lock, a poller `tcp_*` call
+  after a successful connect, or a failed connect's PCB not aborted once. N01 and N02 run the
+  socket modules against local servers (POSIX hosts). CMake finds lwIP in `OWLINK_LWIP_DIR`, by
+  default the Pico SDK's; `OWLINK_REQUIRE_L01` makes a missing one an error.
+- Python: S58 to S61, C10 and C08's notices, P16 (the helpers against M14's and M15's bytes),
+  P17 and P18 (the board links' probe on fake sockets); P15 updated.
+- On a Pico W: a DNS pass, an HTTP 204 pass, a wrong path (404), a dead DNS server (-1), and a
+  refused port probed across eight rejoins and a radio restart with no probe skipped.
+
 ## 0.12.0
 
 The manager can move to a stronger access point while connected (roaming), and the sources are

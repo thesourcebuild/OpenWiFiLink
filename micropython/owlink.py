@@ -86,9 +86,9 @@ PROBE_RUNNING, PROBE_OK, PROBE_FAILED = range(3)
 # The internet probe's kind (inet_kind=): a DNS query for inet_host's address (the default),
 # or an HTTP GET of inet_path from inet_host passing on inet_status
 INET_DNS, INET_HTTP = range(2)
-# What the internet probe says (status()["inet_state"]): unknown (no result in this
-# connection yet, or not CONNECTED), OK (the latest probe passed), down (inet_failures failed
-# in a row)
+# What the internet probe says (status()["inet_state"]): unknown (not CONNECTED, or in this
+# connection no pass and not yet inet_failures in a row), OK (a probe passed, and not
+# inet_failures failed in a row since), down (inet_failures failed in a row, no pass since)
 INTERNET_UNKNOWN, INTERNET_OK, INTERNET_DOWN = range(3)
 # The internet probe's own codes: no answer, no address, a malformed response
 INET_NO_ANSWER, INET_NO_ADDRESS, INET_BAD_RESPONSE = -1, -2, -3

@@ -17,20 +17,21 @@ Choose your platform below. For the manager's functions and return codes, see th
 If you're adding a driver, start with [Writing a port](#writing-a-port).
 [Port rules](#port-rules) explains how the supplied ports interpret driver events.
 
-Three port features are optional: a [scan](#scanning) before joining, for the `STRONGEST` and
-`SEEN` policies; a [health probe](#probes), a ping of the gateway; and a
+Four port features are optional: a [scan](#scanning) before joining, for the `STRONGEST` and
+`SEEN` policies; a [health probe](#probes), a ping of the gateway; an
+[internet probe](#internet-probes), a DNS query or an HTTP GET; and a
 [BSSID join](#bssid-joins), for pinned networks and `scan_bssid`. A port offers them only where
 its SDK can do them without blocking, with one exception: the UNO R4's probe.
 [Roaming](#roaming) needs the scan and the BSSID join both.
 
-| Port | Scan before joining | Health probe | BSSID join | Roaming |
-| --- | --- | --- | --- | --- |
-| Pico W (Pico SDK) | Yes | Yes, when `lwipopts.h` sets `LWIP_RAW` | Yes, with a channel hint | Yes |
-| ESP-IDF | Yes | Yes, with `esp_ping` | Yes, with a channel hint | Yes |
-| Arduino ESP32 | Yes | Yes, with `esp_ping` | Yes, with a channel hint | Yes |
-| arduino-pico | Yes | Yes | Yes, without a channel hint | Yes |
-| UNO R4 WiFi | No: its scan holds `loop()` for seconds | Yes, but it holds `loop()` about 1 s per probe | No: its bridge joins by SSID only | No |
-| MicroPython | No: `wlan.scan()` blocks | Yes, where the build has `socket.SOCK_RAW` ([README](../README.md#micropython)) | Yes, without a channel hint: the board links can't scan | No |
+| Port | Scan before joining | Health probe | Internet probe | BSSID join | Roaming |
+| --- | --- | --- | --- | --- | --- |
+| Pico W (Pico SDK) | Yes | Yes, when `lwipopts.h` sets `LWIP_RAW` | Yes, when `lwipopts.h` sets `LWIP_UDP` (HTTP also `LWIP_TCP`) | Yes, without a channel hint | Yes |
+| ESP-IDF | Yes | Yes, with `esp_ping` | Yes, over sockets | Yes, with a channel hint | Yes |
+| Arduino ESP32 | Yes | Yes, with `esp_ping` | Yes, over sockets | Yes, with a channel hint | Yes |
+| arduino-pico | Yes | Yes | Yes | Yes, without a channel hint | Yes |
+| UNO R4 WiFi | No: its scan holds `loop()` for seconds | Yes, but it holds `loop()` about 1 s per probe | No: its bridge's DNS and TCP calls block | No: its bridge joins by SSID only | No |
+| MicroPython | No: `wlan.scan()` blocks | Yes, where the build has `socket.SOCK_RAW` ([README](../README.md#micropython)) | Yes, where the build has `socket` and `select.poll()` | Yes, without a channel hint | No |
 
 **Check setup errors.** Compare each `owlink_result_t` with `OWLINK_OK` (zero).
 Use `owlink_result_name(result)` to log failures. Two ESP-IDF functions differ.
@@ -51,9 +52,9 @@ radios with separate ports, as the tests do with simulated drivers.
 Use `ports/pico_w` for the Pico W and Pico 2 W with the Pico SDK and lwIP.
 Link your application with `owlink_pico_w` and one of the SDK libraries below.
 Provide `lwipopts.h` in your application. The `owlink_pico_w` CMake interface target
-includes the core, mapping rules, status lines, the lwIP probe (`src/probes/lwip/`) and the
+includes the core, mapping rules, status lines, the lwIP probes (`src/probes/lwip/`) and the
 port, and links `pico_rand`. The port is three files: `owlink_pico_w.c` (the setup, the wake
-hook, the probe's glue), `owlink_pico_w_radio.c` (join, leave, the link and `info()`) and
+hook, the probes' glue), `owlink_pico_w_radio.c` (join, leave, the link and `info()`) and
 `owlink_pico_w_scan.c`, sharing their state through `owlink_pico_w_internal.h`.
 
 | Application | SDK library | How to poll |
@@ -167,6 +168,13 @@ default netif, which can be the access point's. A gateway of 0.0.0.0 skips the
 probe. The reply ends the probe and calls the wake hook. Other ICMP packets go on
 to lwIP, so the board still answers pings. `leave()` abandons a probe in flight.
 A send error, such as a hung driver's, is a failed probe.
+
+**The internet probe.** With `LWIP_UDP` (HTTP also `LWIP_TCP`), the port runs the
+[internet probes](#internet-probes) through `src/probes/lwip/owlink_lwip_dns.c` and
+`owlink_lwip_http.c`, defined on by the target (`OWLINK_LWIP_DNS`, `OWLINK_LWIP_HTTP`). Its
+starts, its reads, the deadline check in `link_status()` and the abandon in `leave()` run under
+the lwIP lock; a probe's end calls the wake hook. The DNS server 0.0.0.0 is lwIP's first
+(`dns_getserver(0)`, with `LWIP_DNS`); without one the probe is skipped.
 
 ### Pico W under an RTOS
 
@@ -407,6 +415,14 @@ a session that ended by itself is already deleted.
   session's very late reply could, rarely, match a new probe.
 - **Logs.** On a dead link, `esp_ping` logs `send error` with `ESP_LOGE` once per probe.
 
+**The internet probe.** The socket modules `src/probes/esp_idf/owlink_esp_idf_dns.c` and
+`owlink_esp_idf_http.c` ([Internet probes](#internet-probes)), which the Arduino ESP32 port uses
+too. Every call comes from the polling task, so they need no lock and no task; nothing wakes the
+polling task when a socket turns ready, and the manager reads at least every 20 ms while a probe
+is in flight. The DNS server 0.0.0.0 is the station netif's main one
+(`esp_netif_get_dns_info()`), an IPv4 address only; without one the probe is skipped. lwIP's
+socket count (`CONFIG_LWIP_MAX_SOCKETS`, 10 by default) must leave two for the HTTP probe.
+
 ### `owlink_esp_idf_create_sta_netif`
 
 `esp_netif_t *owlink_esp_idf_create_sta_netif(void)`
@@ -522,6 +538,7 @@ late events and pending disconnects.
 | Timing and jitter | `millis()` and `esp_random()` |
 | Scan | `WiFi.scanNetworks(true)`, then `WiFi.scanComplete()` from the polling task, which copies the results into the port's buffer at the end. |
 | Probe | An `esp_ping` session per probe, through the same module as the [ESP-IDF probe](#esp-idf-probe), to `WiFi.gatewayIP()`. Nothing wakes `loop()`: the next poll sees the end. |
+| Internet probe | The socket modules, as the [ESP-IDF port's](#esp-idf-probe); the DNS server for 0.0.0.0 is `WiFi.dnsIP(0)`. |
 
 **Scanning.** The core's results live in a list that its event task frees and
 reallocates when a scan ends, so only the polling task reads them, and the port never
@@ -575,6 +592,10 @@ lwIP task. The rules are the [Pico W's](#pico-w-scan-and-probe), stale scan incl
 takes no lwIP lock around it: the core wraps every `raw_*` and `pbuf_*` call, and
 holding a lock there would deadlock. The probe's own state uses the same
 `critical_section_t`. Nothing wakes `loop()`: the next poll sees the reply.
+
+**The internet probe.** The Pico W's lwIP modules ([Internet probes](#internet-probes)), with
+the same `critical_section_t` as their lock (never held across an lwIP call) and no notify. The
+DNS server for 0.0.0.0 is `WiFi.dnsIP()`.
 
 ### UNO R4 WiFi
 
@@ -670,7 +691,8 @@ the same logic as the boards. See the M rows in [SCENARIOS.md](../SCENARIOS.md).
 | `OWLINK_CYW43_LINK_*` | `CYW43_LINK_*` | Pico SDK and arduino-pico |
 | `OWLINK_WL_*` | `wl_status_t` | UNO R4 |
 
-The scan buffer, the ICMP echo and the UNO R4's firmware check are shared rules too.
+The scan buffer, the ICMP echo, the internet probe's bytes and the UNO R4's firmware check are
+shared rules too.
 
 | Function | What it does | Ports |
 | --- | --- | --- |
@@ -679,6 +701,11 @@ The scan buffer, the ICMP echo and the UNO R4's firmware check are shared rules 
 | `owlink_cyw43_scan_may_start()` | Whether a scan may start while an abandoned one may still run, for at most a stale time. | Pico SDK, arduino-pico |
 | `owlink_icmp_echo_build()` | Build an echo request: 8 bytes of header with its checksum, then 8 of payload. | Pico SDK, arduino-pico |
 | `owlink_icmp_echo_match()` | Whether a packet, from its IPv4 header on, is the reply to an id and a sequence. The header's length is read from it; the checksum isn't checked. | Pico SDK, arduino-pico |
+| `owlink_dns_query_build()` | Build a query for a name's A record, recursion desired, with an id: its length, 0 if it doesn't fit (`OWLINK_DNS_QUERY_MAX`, 271) or the name isn't valid. | the internet probe's ports, MicroPython |
+| `owlink_dns_answer_parse()` | Read a reply as the answer to that query: `FOREIGN` (another id, not a response, another question: ignored), `ANSWER` (its RCODE and the first A record's address, CNAMEs before it skipped) or `MALFORMED` (ours, but cut short or broken). Names are skipped, never followed, so the walk is bounded by the reply's length. | the same |
+| `owlink_http_request_build()` | Build the GET: `GET <path> HTTP/1.1`, `Host: <host>` (`:<port>` unless 80), `Connection: close`, `User-Agent: OpenWiFiLink`, sent by its length (`OWLINK_HTTP_REQUEST_MAX`, 457). | the same |
+| `owlink_http_status_parse()` | Whether a response's first bytes decide its status line (13 bytes: `HTTP/1.x NNN` and a space or CR): the code, or -3 for a malformed line. | the same |
+| `owlink_inet_ipv4_parse()`, `owlink_inet_host_valid()`, `owlink_inet_path_valid()` | A strict dotted IPv4 address (four parts of 0 to 255, no sign, no leading zero), and the configuration's host and path rules. | the core, the ports |
 | `owlink_unor4_fw_has_ping()` | Read the bridge firmware's version: `PING` from 0.5.0, `NO_PING` below, `UNKNOWN` for no answer or not a version. | UNO R4 |
 | `owlink_unor4_ping_ok()` | A `+PING` answer of 0 or more is a reply; `WL_PING_*` (-1 to -4) is not. | UNO R4 |
 
@@ -763,9 +790,9 @@ protect driver data separately, as the ESP-IDF port does with its spinlock.
 ### The port's functions
 
 Seven callbacks are required. A missing callback causes `owlink_init()`
-to return `OWLINK_ERR_PORT`. The [scan](#scanning) and the [probe](#probes)
-are optional sets: leave a set's fields `NULL` when the driver can't do it
-without blocking. Part of a set also returns `OWLINK_ERR_PORT`.
+to return `OWLINK_ERR_PORT`. The [scan](#scanning), the [probe](#probes) and each
+[internet probe](#internet-probes) kind are optional sets: leave a set's fields `NULL` when the
+driver can't do it without blocking. Part of a set also returns `OWLINK_ERR_PORT`.
 [`join_bssid`](#bssid-joins) is an optional callback of its own.
 
 | Callback | Implementation |
@@ -923,13 +950,96 @@ offers it with two callbacks, both or none.
   port has none). Each of these two ports' `leave()` abandons the probe after it releases its
   own lock.
 
+### Internet probes
+
+The [internet probe](api.md#internet-probe) is a DNS query of the port's own, or an HTTP GET
+after resolving its host that way. A port offers each kind with two callbacks, both or none: a
+pair missing leaves that kind refused (`OWLINK_ERR_UNSUPPORTED`), half a pair is
+`OWLINK_ERR_PORT`.
+
+| Callback | Implementation |
+| --- | --- |
+| `dns_start(ctx, probe)` | Start a query for `probe->host`'s address (A record) to `probe->dns_server` on port 53; 0.0.0.0 is the station's DNS server: resolve it, and return `false` without one. Return `false` when no query could start (no socket or PCB, no buffer). Never block. |
+| `dns_read(ctx, &code)` | From the polling task only. Advance the query (it may read what arrived, apply the deadline, free its socket), then return `OWLINK_PROBE_RUNNING`, `OWLINK_PROBE_OK` with the answer's RCODE (0 a pass), or `OWLINK_PROBE_FAILED` with -1, -2 or -3 ([the codes](api.md#internet-probe)). |
+| `http_start(ctx, probe)` | Start a GET of `probe->path` from `probe->host` on `probe->port`: a strict dotted IPv4 host connects at once, a name is resolved first by a query of the port's own. As `dns_start()` otherwise. |
+| `http_read(ctx, &code)` | As `dns_read()`: `OWLINK_PROBE_OK` with the status once the status line has arrived (the manager compares it with `inet_status`), `OWLINK_PROBE_FAILED` with -1, -2 or -3. |
+
+`owlink_inet_probe_t` carries `dns_server[4]`, `host`, `path`, `port` and `timeout_ms`; `host` and
+`path` are the configuration's strings, which stay valid while the manager uses them.
+
+- **Every stage that is ready, at each read.** The reads come from the polling task only, as
+  `scan_poll()`, so a port without callbacks (sockets) advances the probe there: the answer,
+  the connect, the send, the status line, as far as they go. The manager reads at least every
+  20 ms while a probe is in flight.
+- **The deadline is the port's too.** Close the probe at `timeout_ms` from its start, on the
+  port's clock, both in the read and in `link_status()`: after `LINK_OFF` or a `RECOVERING`, the
+  manager stops reading without a `leave()`, and nothing may stay open. A port may report its
+  own result there (-2 while HTTP still resolves); the manager's timeout gives -1 and comes
+  second.
+- **Abandoning.** `leave()` and the next start abandon a probe: its result no longer counts
+  (a new query id, a new connection) and it reads `RUNNING`.
+- **A shortage at the start is a skip.** Make every socket or PCB the probe needs in its start,
+  so a lack of them is a skipped probe, never a mid-probe failure. A send that fails once the
+  probe started is -1 (-2 while an HTTP probe still resolves its host).
+- **Waking.** A port with a wake hook may call it when a probe ends.
+- **Helpers.** `owlink_dns_query_build()`, `owlink_dns_answer_parse()` (names skipped, never
+  followed: bounded by the reply's length, no recursion), `owlink_http_request_build()` and
+  `owlink_http_status_parse()` build and read the bytes, and `owlink_inet_ipv4_parse()` tells a
+  strict address ([Port rules](#port-rules)); `OWLINK_DNS_REPLY_MAX` (512),
+  `OWLINK_HTTP_REQUEST_MAX` (457) and `OWLINK_HTTP_STATUS_MAX` (16) size the buffers.
+
+The supplied modules, in `src/probes/`:
+
+| Module | Built | Ports |
+| --- | --- | --- |
+| `lwip/owlink_lwip_dns.{h,c}` | with `OWLINK_LWIP_DNS` (the Pico target defines it) or on arduino-pico, when lwIP has `LWIP_UDP` (`OWLINK_LWIP_DNS_ON`) | Pico SDK, arduino-pico |
+| `lwip/owlink_lwip_http.{h,c}` | with `OWLINK_LWIP_HTTP` or on arduino-pico, when lwIP has `LWIP_UDP` and `LWIP_TCP` (`OWLINK_LWIP_HTTP_ON`) | Pico SDK, arduino-pico |
+| `esp_idf/owlink_esp_idf_dns.{h,c}`, `esp_idf/owlink_esp_idf_http.{h,c}` | with `ESP_PLATFORM` (ESP-IDF and the Arduino ESP32 core), or `OWLINK_SOCKET_HOST_TEST` on a POSIX host (the tests N01 and N02) | ESP-IDF, Arduino ESP32 |
+
+Each has `_start()`, `_read()`, `_check()` (the deadline, for `link_status()`) and `_abandon()`;
+the lwIP ones also `_setup()` with the port's lock and unlock hooks and an optional notify hook.
+`_start()`, `_read()` and `_check()` take the port's `now_ms()` reading. The port resolves 0.0.0.0
+to the station's DNS server before the start, and needs none for a strict IPv4 HTTP host, which
+the module parses itself; the socket modules also take the DNS port (53).
+
+- **lwIP (raw API).** Every lwIP call runs where the port makes it legal (the Pico SDK under
+  `cyw43_arch_lwip_begin()`, arduino-pico through the core's wrappers), and the module's lock
+  is never held across one. The DNS module makes a UDP PCB per query, connected to the server,
+  freed by the poller at the read that finds the result, at the deadline, on abandon and on the
+  next start (lwIP never frees a UDP PCB by itself). The HTTP module has two slots, each a TCP
+  PCB, so a start finds one while the last is still being aborted; with both taken the start is
+  a skip. The poller never makes a `tcp_*` call on a PCB once `tcp_connect()` returned
+  `ERR_OK` on it: abandoning marks it, and its own callbacks (the poll one within 500 ms) abort
+  it. A PCB never connected is aborted by the poller; one whose `tcp_connect()` failed, by
+  whoever called it. The err callback, which every end of a PCB calls, is the one place a slot
+  is released; it records -1 (a refused or reset connection) when the probe has no result yet.
+  A result reached in a callback is recorded, then the PCB aborted. Memory: about 2.5 KB of
+  code and 2.1 KB of static RAM for both (Cortex-M0+, `-Os`), plus lwIP's own PCBs and pbufs.
+- **Sockets.** No task and no callback: each read advances the probe (non-blocking `recv()`
+  for the DNS answer, `select()` with a zero timeout for the connect, the send and the status
+  line), so every call comes from the polling task and no lock is needed. Both of the HTTP
+  probe's sockets are opened at the start. A non-blocking `connect()` that gave `EINPROGRESS`
+  is done when the socket turns writable, and `SO_ERROR` tells whether it connected. The request
+  goes from an offset: a partial send goes on at the next read, `EAGAIN` is not yet, any other
+  error is -1. Every `send()` passes `MSG_NOSIGNAL` (lwIP ignores it). The sockets are closed at
+  the result, the deadline, on abandon and on the next start.
+
+| Port | DNS server for 0.0.0.0 | Notes |
+| --- | --- | --- |
+| Pico SDK | lwIP's first (`dns_getserver(0)`, with `LWIP_DNS`); none: skipped | the lwIP modules under the lwIP lock (the reads too: they may free PCBs); a probe's end calls the wake hook |
+| arduino-pico | `WiFi.dnsIP()` | the lwIP modules, `s_crit` as their lock, no notify |
+| ESP-IDF | `esp_netif_get_dns_info()`'s main server on the station netif, an IPv4 one only | the socket modules |
+| Arduino ESP32 | `WiFi.dnsIP(0)` | the socket modules |
+| UNO R4 WiFi | none | no internet probe: the bridge's DNS and TCP calls block |
+| MicroPython | `ifconfig()[3]` | `Cyw43Link` and `Esp32Link` over non-blocking sockets and `select.poll()` (POLLOUT for the connect, POLLHUP or POLLERR for a refusal), where the build has them |
+
 ### BSSID joins
 
 A port that can join a given access point offers one more callback, optional.
 
 | Callback | Implementation |
 | --- | --- |
-| `join_bssid(ctx, ssid, password, bssid, channel)` | As `join()`: clear the previous attempt, start joining without waiting, return whether it started. Join the access point `bssid` (6 bytes, `bssid[0]` first) only. `channel` is a hint, 0 when unknown: pass it on where the driver takes one. |
+| `join_bssid(ctx, ssid, password, bssid, channel)` | As `join()`: clear the previous attempt, start joining without waiting, return whether it started. Join the access point `bssid` (6 bytes, `bssid[0]` first) only. `channel` is a hint, 0 when unknown: pass it on where the driver takes one and joins with it. |
 
 - **When the manager calls it:** instead of `join()`, whenever the join targets an access
   point: a pinned network ([`owlink_init_networks_bssid()`](api.md#owlink_init_networks_bssid)),
@@ -952,12 +1062,12 @@ A port that can join a given access point offers one more callback, optional.
 
 | Port | `join_bssid` | The connected BSSID in `info()` |
 | --- | --- | --- |
-| Pico SDK | `cyw43_wifi_join()`, with the channel (0: `CYW43_CHANNEL_NONE`) | `cyw43_wifi_get_bssid()`, under the cyw43 lock while the station is up |
+| Pico SDK | `cyw43_wifi_join()` with `CYW43_CHANNEL_NONE`, never the hint: with a channel the CYW43439 finds no network (link -2) at once (a Pico W with the Pico SDK 2.3.0), while without one the same BSSID joins | `cyw43_wifi_get_bssid()`, under the cyw43 lock while the station is up |
 | ESP-IDF | `bssid_set`, `bssid` and `channel` in `esp_wifi_set_config()` | `esp_wifi_sta_get_ap_info()` |
 | Arduino ESP32 | `WiFi.STA.connect(ssid, password, channel, bssid)` | `WiFi.BSSID()` |
 | arduino-pico | `WiFi.beginNoBlock(ssid, password, bssid)`, no channel | `WiFi.BSSID()` |
 | UNO R4 WiFi | none: `+BEGINSTA` takes an SSID and a password only | `WiFi.BSSID()`, one more serial exchange |
-| MicroPython | `connect(..., bssid=...)`. `Cyw43Link` passes `channel=` when given one, which only a link that scans would get; `Esp32Link` takes none | none: neither driver reports it |
+| MicroPython | `connect(..., bssid=...)`, never `channel=`: `Cyw43Link` drives the same CYW43439, and `Esp32Link` takes none | none: neither driver reports it |
 
 ### Roaming
 

@@ -313,8 +313,7 @@ static void http_step_receiving(void)
     }
     else
     {
-      http_end(OWLINK_PROBE_FAILED,
-               (s_head_len == 0U) ? OWLINK_INET_NO_ANSWER : OWLINK_INET_BAD_RESPONSE); /* reset */
+      http_end(OWLINK_PROBE_FAILED, OWLINK_INET_NO_ANSWER); /* reset: -1, as on every port */
     }
   }
 }

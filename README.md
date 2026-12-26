@@ -9,14 +9,16 @@ With a list of networks it moves to the next one when a join fails, or scans fir
 the strongest one in range, to a given access point if asked, and it can rest a network that
 keeps failing. When its own ping of the gateway, or the application's own check,
 sees no traffic on a link that still reports connected, it rejoins, and a hung driver that
-keeps "connecting" still reaches the radio restart. The network can be changed while it runs,
-it can move to a stronger access point while connected (roaming), and the latest events can be
-kept for later.
+keeps "connecting" still reaches the radio restart. It can check the internet beyond the
+router, with a DNS query or an HTTP GET, and say when it goes down. The network can be changed
+while it runs, it can move to a stronger access point while connected (roaming), and the latest
+events can be kept for later.
 
 - **Core:** `src/owlink.{h,c}` (the state machine and the API) and `src/owlink_result.h` (the
   result codes), with its modules: `owlink_radio` (the link reading, the backoff and the
   escalation), `owlink_scan`, `owlink_select` (choosing the network), `owlink_health` (the
-  health probes), `owlink_roam` (roaming) and `owlink_history`, sharing `owlink_internal.h`;
+  health probes), `owlink_inet` (the internet probe), `owlink_roam` (roaming) and
+  `owlink_history`, sharing `owlink_internal.h`;
   plain C99 with static memory (MISRA C:2012 rules 15.5 and 17.2: one `return` per function, no
   recursion). Runs from a bare-metal superloop or an RTOS task.
 - **Port rules:** `src/owlink_map.{h,c}`, the platforms' codes and the ports' rules
@@ -25,12 +27,15 @@ kept for later.
   console, a log or a CLI command.
 - **Ports:** `ports/pico_w` (Pico SDK) and `ports/esp_idf` (ESP-IDF), each a setup, a radio and
   a scan file; and the Arduino port in `src/` (the Arduino ESP32 core, arduino-pico and the UNO
-  R4 WiFi). The probes the ports share are in `src/probes/`: `lwip/owlink_lwip_icmp.{h,c}` (the
-  two cyw43 ports) and `esp_idf/owlink_esp_idf_ping.{h,c}` (ESP-IDF and the Arduino ESP32 core).
+  R4 WiFi). The probes the ports share are in `src/probes/`: in `lwip/` the ping
+  (`owlink_lwip_icmp`), the DNS and the HTTP probes (`owlink_lwip_dns`, `owlink_lwip_http`) of the
+  two cyw43 ports; in `esp_idf/` the ping (`owlink_esp_idf_ping`), the DNS and the HTTP probes
+  (`owlink_esp_idf_dns`, `owlink_esp_idf_http`) of ESP-IDF and the Arduino ESP32 core.
 - **MicroPython twin:** `micropython/owlink.py`, for the cyw43 (Pico W, Pico 2 W) and
   ESP32 drivers: the same states, transitions, reasons, backoff, escalation and status lines.
 - **Tests:** `tests/test_owlink.c` and `tests/test_owlink.py` implement every
-  row of [SCENARIOS.md](SCENARIOS.md).
+  row of [SCENARIOS.md](SCENARIOS.md); `tests/test_owlink_lwip.c` and `test_owlink_sockets.c`
+  run the probe modules on the host.
 - **Docs:** [docs/api.md](docs/api.md), each function with its results and rules;
   [docs/ports.md](docs/ports.md), each port's setup and limits, and writing a port.
 
@@ -424,6 +429,8 @@ Keep it short. If another task owns a socket, notify that task to open or close 
 | `INTERFACE_OFF` | The retry delay expired, but the interface is still off. |
 | `NETWORK_CHANGED` | The manager switched to the new configuration. |
 | `STOPPED` | The manager has stopped. |
+| `INTERNET_UP` | The [internet check](#checking-the-internet) passed (the first time in this connection, or after `INTERNET_DOWN`). Still `CONNECTED`. |
+| `INTERNET_DOWN` | The internet check failed `inet_failures` times in a row; `raw` has the latest code. Still `CONNECTED`. |
 
 When the manager leaves `CONNECTED`, it sends `DISCONNECTED` first. The next event
 explains why. If recovery later fails, you get `FAILED` without a second `DISCONNECTED`.
@@ -528,14 +535,27 @@ field, then pass `&cfg` instead.
 | `roam_scan_min_ms` | 60 s | The least time between two roam scans |
 | `roam_margin_db` | 8 dB | How much stronger another access point must read |
 | `roam_scope` | same SSID | `OWLINK_ROAM_SAME_SSID`, or `OWLINK_ROAM_LIST` to roam to any network of the list |
+| `inet_period_ms` | 0 (off) | Time between [internet checks](#checking-the-internet) while connected |
+| `inet_kind` | DNS | `OWLINK_INET_DNS`, a DNS query, or `OWLINK_INET_HTTP`, an HTTP GET |
+| `inet_host` | none | The name to resolve, or the HTTP server (a name or a dotted IPv4 address) |
+| `inet_path` | none | The path to GET, from `/` |
+| `inet_port` | 80 | The HTTP server's port |
+| `inet_status` | 204 | The HTTP status that passes |
+| `inet_dns_server` | 0.0.0.0 | The DNS server to ask. 0.0.0.0 means the one DHCP gave. |
+| `inet_timeout_ms` | 5 s | How long a whole check may take |
+| `inet_failures` | 2 | Failed checks in a row before `INTERNET_DOWN` |
+| `inet_rejoin` | off | At that limit, rejoin with `NO_TRAFFIC` instead |
 
 Use positive timeouts except where the table allows zero. Keep the base delay at or
 below the maximum and jitter at or below 100%. With the health probes on, keep their
 timeout below their period and `health_failures` at 1 or more, and with cooldowns on,
 `cooldown_failures` at 1 or more; with roaming on, `roam_rssi_dbm` at 0 or below,
-`roam_check_ms` above 0 with it, and `scan_timeout_ms` above 0. Invalid settings return
-`OWLINK_ERR_CONFIG`; health probes on a port that can't ping, and `scan_bssid` or roaming on a
-port that can't join a BSSID or scan (the UNO R4), return `OWLINK_ERR_UNSUPPORTED`. SSIDs must
+`roam_check_ms` above 0 with it, and `scan_timeout_ms` above 0; with the internet check on, a
+valid host (and for HTTP a path, a port and a status from 100 to 599), its timeout below its
+period and `inet_failures` at 1 or more. Invalid settings return `OWLINK_ERR_CONFIG`; health
+probes on a port that can't ping, the internet check on a port that can't run it, and
+`scan_bssid` or roaming on a port that can't join a BSSID or scan (the UNO R4), return
+`OWLINK_ERR_UNSUPPORTED`. SSIDs must
 be 1 to 32 bytes and passwords at most 64 bytes.
 
 ### Checking traffic
@@ -560,8 +580,9 @@ On the UNO R4 it needs bridge firmware 0.5.0 or later (below that every ping is 
 each ping holds `loop()` for about a second. MicroPython needs a build with `socket.SOCK_RAW`.
 See [the ports](docs/ports.md) and [health probes](docs/api.md#health-probes).
 
-**Check a service yourself.** A ping shows that the link to the router carries traffic.
-To check a service the device needs, use your application's own requests. If it already
+**Check a service yourself.** A ping shows that the link to the router carries traffic, and
+the [internet check](#checking-the-internet) that the internet answers. To check a service the
+device needs, use your application's own requests. If it already
 sends requests to a local device, use the replies. Otherwise, send a DNS query or an HTTP
 request to a reliable local service. Give each request a timeout. A writable socket alone
 doesn't tell you whether you got a reply.
@@ -604,6 +625,36 @@ static owlink_result_t report_reply(uint32_t connection, bool received)
 Choose a local service you expect to answer. If you rely on a public server, an
 internet outage can make the manager repeatedly disconnect from a working LAN.
 See [traffic reports](docs/api.md#owlink_report_no_traffic) for timing and lock errors.
+
+### Checking the internet
+
+A ping of the gateway shows that the link to the router works, not that the internet beyond it
+does. A dead upstream link, a DNS server that doesn't answer or a hotel's captive portal all pass
+it. Set `inet_period_ms` and the manager checks the internet itself while connected: a DNS query
+for `inet_host`, or an HTTP GET of `inet_path` from it that passes on `inet_status` (204 by
+default, as Google's connectivity check answers).
+
+```c
+owlink_config_t cfg;
+(void)owlink_config_defaults(&cfg);
+cfg.inet_period_ms = 60000U;                  /* check the internet every minute */
+cfg.inet_kind = (uint8_t)OWLINK_INET_HTTP;
+cfg.inet_host = "connectivitycheck.gstatic.com";
+cfg.inet_path = "/generate_204";
+owlink_result_t result = owlink_init(&wifi, &port, &cfg, WIFI_SSID, WIFI_PASSWORD);
+```
+
+Two failed checks in a row (`inet_failures`) raise `INTERNET_DOWN`, and the station stays
+connected: rejoining doesn't fix an outage upstream or a portal. The next pass raises
+`INTERNET_UP`; the first pass of each connection does too. `status.inet_state` says `UNKNOWN`,
+`OK` or `DOWN`, and `inet_code` the latest result (an HTTP status, a DNS RCODE, or -1 no answer,
+-2 no address, -3 a malformed reply). Set `inet_rejoin` to make the limit rejoin with
+`NO_TRAFFIC` instead, as the health probes do. A pass also proves the connection, as a traffic
+OK report does.
+
+The Pico SDK (with `LWIP_UDP`, and `LWIP_TCP` for HTTP), arduino-pico, ESP-IDF and Arduino ESP32
+ports and the MicroPython board links can run it; the UNO R4 can't. See
+[Internet probe](docs/api.md#internet-probe) and [the ports](docs/ports.md#internet-probes).
 
 ### Several networks
 
@@ -704,10 +755,10 @@ owlink_result_t result = owlink_init(&wifi, &port, &cfg, SSID, PASSWORD);
 
 After the scan, the manager moves to the strongest access point of the network that reads at
 least `roam_margin_db` (8 dB) stronger than the current one: it leaves, then joins that access
-point by its BSSID. The station is offline for that join, about 1 to 3 s, and the events show
-it as `DISCONNECTED` and `JOINING` with the reason `ROAMING`. Roam scans come at least
-`roam_scan_min_ms` (60 s) apart and never during a health probe, and traffic pauses while the
-radio scans. If the new access point fails, the manager rejoins the network it left. With
+point by its BSSID. The station is offline for that join and its DHCP (about 5 s on a Pico W),
+and the events show it as `DISCONNECTED` and `JOINING` with the reason `ROAMING`. Roam scans
+come at least `roam_scan_min_ms` (60 s) apart and never during a health or internet probe, and
+traffic pauses while the radio scans. If the new access point fails, the manager rejoins the network it left. With
 `roam_scope` set to `OWLINK_ROAM_LIST` it may also move to another network of the list.
 
 Roaming needs a port that can scan and join a BSSID: the Pico SDK, ESP-IDF, Arduino ESP32 and
@@ -774,6 +825,13 @@ because the MicroPython manager has no lock.
   `roam_scan_min_ms`, `roam_margin_db`, and `roam_scope=owlink.ROAM_SAME_SSID` or
   `owlink.ROAM_LIST`; the timers at most 2^28 ms). It needs a link that scans and joins a
   BSSID, so on the board links, which can't scan, it raises `ValueError`.
+- **The internet check** takes the C keywords (`inet_period_ms`, `inet_kind=owlink.INET_DNS` or
+  `owlink.INET_HTTP`, `inet_host`, `inet_path`, `inet_port`, `inet_status`,
+  `inet_dns_server=(a, b, c, d)`, `inet_timeout_ms`, `inet_failures`, `inet_rejoin`). The board
+  links run it over non-blocking sockets where the build has `socket` and `select.poll()`;
+  else it raises `ValueError`. The events are `owlink.EVENT_INTERNET_UP` and
+  `EVENT_INTERNET_DOWN`, and `wifi.status()["inet_state"]` is `owlink.INTERNET_UNKNOWN`,
+  `INTERNET_OK` or `INTERNET_DOWN`.
 
 #### Board-specific behavior
 
@@ -962,7 +1020,8 @@ with `OWLINK_ERR_UNSUPPORTED` before calling `join()`.
 
 ### Optional callbacks
 
-The scan and the probe are optional sets, and `join_bssid` is an optional callback. Leave
+The scan, the probe and each internet probe are optional sets, and `join_bssid` is an optional
+callback. Leave
 their fields `NULL` if the driver can't do them without blocking. Supplying part of a set
 returns `OWLINK_ERR_PORT`.
 
@@ -970,6 +1029,8 @@ returns `OWLINK_ERR_PORT`.
 | --- | --- | --- |
 | [Scan](docs/ports.md#scanning) | `scan_start(ctx)`, `scan_poll(ctx)`, `scan_entry(ctx, index, &out)` | The `STRONGEST` and `SEEN` policies, [roaming](docs/ports.md#roaming), and `owlink_get_scan_entry()` |
 | [Probe](docs/ports.md#probes) | `probe_start(ctx, target, timeout_ms)`, `probe_read(ctx)` | The health probes |
+| [DNS probe](docs/ports.md#internet-probes) | `dns_start(ctx, probe)`, `dns_read(ctx, &code)` | The internet check with `OWLINK_INET_DNS` |
+| [HTTP probe](docs/ports.md#internet-probes) | `http_start(ctx, probe)`, `http_read(ctx, &code)` | The internet check with `OWLINK_INET_HTTP` |
 | [BSSID join](docs/ports.md#bssid-joins) | `join_bssid(ctx, ssid, password, bssid, channel)` | Pinned networks, `scan_bssid` and roaming |
 
 ### What should `link_status()` report?
@@ -1025,8 +1086,8 @@ ESP-IDF includes the SSID in its connection events.
 | `src/owlink_arduino*` | the Arduino ESP32 core 3.0 or later, arduino-pico (Pico W / Pico 2 W), the UNO R4 WiFi | `owlink_arduino_port()` | [Arduino](docs/ports.md#arduino) |
 
 Each port's page gives its setup and the order of its calls, which of its SDK's calls block,
-where its wake hook runs, what it can't tell apart, and whether it can scan, ping and join a
-BSSID. The
+where its wake hook runs, what it can't tell apart, and whether it can scan, ping, check the
+internet and join a BSSID. The
 setup calls return `owlink_result_t`, except `owlink_esp_idf_create_sta_netif()` (the netif,
 or NULL) and `owlink_esp_idf_set_wake()` (which can't fail). The rules the ports share
 (`src/owlink_map.{h,c}`) are under [Port rules](docs/ports.md#port-rules).
@@ -1052,8 +1113,12 @@ is `UP` with an address and `NO_IP` without, 4 is `CONNECT_FAILED` and 255 `DRIV
 From the repository root, with CMake: the C tests (the core, the port rules and the status
 lines, on a fake port); the threaded test (`tests/test_owlink_threads.c`: the manager under
 real threads with the host's OpenRTOSAL adapter, Win32 or pthread: the wake's latency and
-the lock under four threads; it needs `lib/OpenRTOSAL`); and the MicroPython twin's tests under Python 3 when one is found and
-under MicroPython's unix port when `micropython` is on the PATH.
+the lock under four threads; it needs `lib/OpenRTOSAL`); the lwIP probe modules against lwIP's
+own headers and a fake of its calls (`tests/test_owlink_lwip.c`: lwIP from `OWLINK_LWIP_DIR`, by
+default the Pico SDK's; set `OWLINK_REQUIRE_L01` to make a missing one an error instead of a
+skipped test); the socket probe modules against local servers (`tests/test_owlink_sockets.c`,
+on Linux and other POSIX hosts); and the MicroPython twin's tests under Python 3 when one is
+found and under MicroPython's unix port when `micropython` is on the PATH.
 
 ```sh
 cmake --preset desktop
@@ -1066,7 +1131,7 @@ The C tests without CMake (this builds `test_owlink` only, not the threaded test
 ```sh
 mkdir -p build && gcc -std=gnu99 -Wall -Wextra -Wundef -Werror -Isrc tests/test_owlink.c \
     src/owlink.c src/owlink_radio.c src/owlink_scan.c src/owlink_select.c src/owlink_health.c \
-    src/owlink_roam.c src/owlink_history.c src/owlink_map.c src/owlink_status.c \
+    src/owlink_roam.c src/owlink_inet.c src/owlink_history.c src/owlink_map.c src/owlink_status.c \
     -o build/test_owlink && build/test_owlink
 ```
 
