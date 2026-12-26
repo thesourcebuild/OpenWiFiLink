@@ -79,6 +79,7 @@ typedef struct
   uint32_t at;                          /* the fake clock when it came */
   bool has_bssid;
   uint8_t bssid[6];
+  uint32_t number;
 } event_t;
 
 #define MAX_EVENTS 512
@@ -116,6 +117,10 @@ static int s_lock_take_seq;         /* takes since fail_take_at() */
 static bool s_lock_fail_after_port; /* the first take after the next join(), leave() or
                                      * radio_restart() fails: a transition's commit */
 static bool s_lock_fail_next;
+static int s_lock_fail_give_at;     /* the give that fails, counted from 1 by fail_give_at() */
+static int s_lock_give_seq;         /* gives since fail_give_at() */
+static bool s_history_in_disconnected;     /* S50: the DISCONNECTED callback checks the history */
+static bool s_history_seen_in_disconnected; /* ... and found it already numbered and kept */
 static uint32_t s_take_blocks_ms; /* S35: the next successful take lasts this long */
 static int s_calls_join;
 static int s_calls_leave;
@@ -419,7 +424,8 @@ static bool fp_lock(void *arg, bool lock)
       s_lock_errors++;
     }
     s_locked = false;
-    done = !s_lock_fail_gives;
+    s_lock_give_seq++;
+    done = !s_lock_fail_gives && (s_lock_give_seq != s_lock_fail_give_at);
   }
 
   return done;
@@ -430,6 +436,13 @@ static void fail_take_at(int k)
 {
   s_lock_take_seq = 0;
   s_lock_fail_take_at = k;
+}
+
+/* C08: the @p k-th give from now fails (1: the next one); 0: none. */
+static void fail_give_at(int k)
+{
+  s_lock_give_seq = 0;
+  s_lock_fail_give_at = k;
 }
 
 static void fp_info(void *ctx, owlink_info_t *out)
@@ -484,7 +497,21 @@ static void on_event(void *user, const owlink_event_t *event)
     s_events[s_event_count].at = s_clock;
     s_events[s_event_count].has_bssid = event->has_bssid;
     memcpy(s_events[s_event_count].bssid, event->bssid, 6U);
+    s_events[s_event_count].number = event->number;
     s_event_count++;
+  }
+  if (s_history_in_disconnected && (event->id == OWLINK_EVENT_DISCONNECTED))
+  {
+    owlink_status_t st;
+    owlink_history_entry_t next;
+
+    /* Both events of the transition are numbered and kept before the first callback. */
+    s_history_in_disconnected = false;
+    s_history_seen_in_disconnected =
+        (owlink_get_status(&s_mgr, &st) == OWLINK_OK) &&
+        (st.counters.events == event->number + 1U) &&
+        (owlink_get_history(&s_mgr, event->number, &next) == OWLINK_OK) &&
+        (next.id == OWLINK_EVENT_FAILED) && (next.number == event->number + 1U);
   }
   if (event->id == OWLINK_EVENT_FAILED)
   {
@@ -579,6 +606,10 @@ static void reset_at(const owlink_config_t *cfg, uint32_t clock)
   s_lock_fail_gives = false;
   s_lock_fail_take_at = 0;
   s_lock_take_seq = 0;
+  s_lock_fail_give_at = 0;
+  s_lock_give_seq = 0;
+  s_history_in_disconnected = false;
+  s_history_seen_in_disconnected = false;
   s_lock_fail_after_port = false;
   s_lock_fail_next = false;
   s_take_blocks_ms = 0U;
@@ -2254,6 +2285,14 @@ static void test_S20_init_and_config(void)
   ASSERT_EQ(owlink_init(&m, &port, NULL, "TestNet", NULL), OWLINK_OK);
   ASSERT_EQ(m.cfg.cooldown_ms, 0);
   ASSERT_EQ(m.cfg.cooldown_failures, 3);
+  {
+    owlink_status_t st20;
+
+    ASSERT_EQ(owlink_get_status(&m, &st20), OWLINK_OK);
+    ASSERT_EQ(st20.history_capacity, 0); /* no history */
+    ASSERT_EQ(st20.history_count, 0);
+    ASSERT_EQ(st20.counters.events, 0);
+  }
   ASSERT_EQ(m.cfg.poll_period_ms, cfg.poll_period_ms);
   ASSERT_EQ(m.cfg.start_timeout_ms, cfg.start_timeout_ms);
   ASSERT_EQ(m.cfg.join_timeout_ms, cfg.join_timeout_ms);
@@ -5950,6 +5989,494 @@ static void test_S49_cooldown_slots(void)
   ASSERT_LOCKING();
 }
 
+/*=======================================================================================
+ * Event history
+ *=======================================================================================*/
+
+static owlink_history_entry_t s_hist[8];
+static owlink_history_entry_t s_hist2[8 + 1]; /* used as 4 entries, the rest a guard */
+
+/* The kept event numbered after @p after, which must be there. */
+static owlink_history_entry_t hist_after(uint32_t after)
+{
+  owlink_history_entry_t e;
+
+  ASSERT_EQ(owlink_get_history(&s_mgr, after, &e), OWLINK_OK);
+  return e;
+}
+
+/* The number before the oldest kept: where a reader starts. */
+static uint32_t hist_start(void)
+{
+  owlink_status_t st = status();
+
+  return st.counters.events - (uint32_t)st.history_count;
+}
+
+/* The latest event's number. */
+static uint32_t hist_newest(void)
+{
+  return status().counters.events;
+}
+
+/* Two events, STOPPED then STARTED, from the requests (any state but IDLE). */
+static void two_events(void)
+{
+  ASSERT_EQ(owlink_stop(&s_mgr), OWLINK_OK);
+  poll_after(100U);
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  poll_after(100U);
+}
+
+static bool all_bytes(const void *p, size_t n, uint8_t value)
+{
+  const uint8_t *b = (const uint8_t *)p;
+  size_t i;
+  bool same = true;
+
+  for (i = 0U; i < n; i++)
+  {
+    same = same && (b[i] == value);
+  }
+  return same;
+}
+
+static void test_S50_history(void)
+{
+  static const owlink_network_t two[2] = {{"NetA", "pass-a"}, {"NetB", "pass-b"}};
+  static const owlink_bssid_t pins[2] = {{{0x02U, 0U, 0U, 0U, 0U, 0x01U}},
+                                         {{0U, 0U, 0U, 0U, 0U, 0U}}};
+  owlink_history_entry_t e;
+  owlink_history_entry_t e2;
+  owlink_status_t st;
+  owlink_config_t cfg;
+  const event_t *failed;
+  uint32_t n;
+  uint32_t first;
+  int i;
+
+  /* A history of 4: STARTED, JOINING NetA (pinned), FAILED, JOINING NetB, CONNECTED: the
+   * first is dropped; each entry is its event, numbered as the callbacks' events. */
+  (void)owlink_config_defaults(&cfg);
+  reset_pins(&cfg, pin_port(), two, pins, 2U);
+  ASSERT_EQ(owlink_set_history(&s_mgr, s_hist, 4U), OWLINK_OK);
+  st = status();
+  ASSERT_EQ(st.history_capacity, 4);
+  ASSERT_EQ(st.history_count, 0);
+  join_now();
+  set_link(OWLINK_LINK_FAILED, OWLINK_REASON_AUTH_FAILED, 202);
+  advance(60U);
+  failed = latest_event(OWLINK_EVENT_FAILED);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  run_until_join();
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  st = status();
+  ASSERT_EQ(st.counters.events, 5);
+  ASSERT_EQ(st.history_count, 4);
+  ASSERT_EQ(s_event_count, 5);
+  for (i = 0; i < 5; i++)
+  {
+    ASSERT_EQ(s_events[i].number, (uint32_t)i + 1U);
+  }
+  ASSERT_EQ(hist_start(), 1);
+  e = hist_after(hist_start());
+  ASSERT_EQ(e.number, 2);
+  ASSERT_EQ(e.id, OWLINK_EVENT_JOINING);
+  ASSERT_TRUE(ssid_is(e.ssid, "NetA"));
+  ASSERT_TRUE(e.has_bssid);
+  ASSERT_TRUE(memcmp(e.bssid, pins[0].addr, 6U) == 0);
+  ASSERT_EQ(e.at_ms, (uint64_t)(s_events[1].at - 1000U));
+  e = hist_after(2U);
+  ASSERT_EQ(e.number, 3);
+  ASSERT_EQ(e.id, OWLINK_EVENT_FAILED);
+  ASSERT_EQ(e.reason, OWLINK_REASON_AUTH_FAILED);
+  ASSERT_EQ(e.raw, 202);
+  ASSERT_EQ(e.retry_ms, failed->retry_ms);
+  ASSERT_TRUE(ssid_is(e.ssid, "NetA"));
+  ASSERT_FALSE(e.has_bssid);
+  e = hist_after(3U);
+  ASSERT_EQ(e.id, OWLINK_EVENT_JOINING);
+  ASSERT_TRUE(ssid_is(e.ssid, "NetB"));
+  ASSERT_FALSE(e.has_bssid);
+  e = hist_after(4U);
+  ASSERT_EQ(e.number, 5);
+  ASSERT_EQ(e.id, OWLINK_EVENT_CONNECTED);
+  ASSERT_EQ(e.connection, status().connection);
+  ASSERT_EQ(owlink_get_history(&s_mgr, 5U, &e), OWLINK_ERR_NO_ENTRY); /* none newer */
+  ASSERT_EQ(hist_after(0U).number, 2);                                 /* behind: the oldest */
+
+  /* A drop: DISCONNECTED then FAILED, the same clock; inside the DISCONNECTED callback both
+   * are already numbered and kept. */
+  s_history_in_disconnected = true;
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_TRUE(s_history_seen_in_disconnected);
+  e = hist_after(5U);
+  e2 = hist_after(6U);
+  ASSERT_EQ(e.id, OWLINK_EVENT_DISCONNECTED);
+  ASSERT_EQ(e.reason, OWLINK_REASON_LINK_LOST);
+  ASSERT_TRUE(ssid_is(e.ssid, "NetB"));
+  ASSERT_EQ(e2.id, OWLINK_EVENT_FAILED);
+  ASSERT_EQ(e.at_ms, e2.at_ms);
+  ASSERT_EQ(hist_start(), 3);
+
+  /* The age is worked out at each read. */
+  e = hist_after(6U);
+  s_clock += 1000U;
+  e2 = hist_after(6U);
+  ASSERT_EQ(e2.age_ms, e.age_ms + 1000U);
+  ASSERT_EQ(e2.at_ms, e.at_ms);
+
+  /* No callback: still numbered and kept. */
+  n = hist_newest();
+  ASSERT_EQ(owlink_set_event_cb(&s_mgr, NULL, NULL), OWLINK_OK);
+  two_events();
+  ASSERT_EQ(hist_newest(), n + 2U);
+  ASSERT_EQ(hist_after(n).id, OWLINK_EVENT_STOPPED);
+  ASSERT_EQ(owlink_set_event_cb(&s_mgr, on_event, NULL), OWLINK_OK);
+
+  /* Off: nothing kept, the numbering goes on. */
+  ASSERT_EQ(owlink_set_history(&s_mgr, NULL, 0U), OWLINK_OK);
+  st = status();
+  ASSERT_EQ(st.history_capacity, 0);
+  ASSERT_EQ(st.history_count, 0);
+  n = hist_newest();
+  two_events();
+  ASSERT_EQ(hist_newest(), n + 2U);
+  ASSERT_EQ(owlink_get_history(&s_mgr, 0U, &e), OWLINK_ERR_NO_ENTRY);
+  ASSERT_TRUE(all_zero(&e, sizeof(e)));
+
+  /* Set while running: emptied, the numbering continued; the old buffer is left alone after. */
+  ASSERT_EQ(owlink_set_history(&s_mgr, s_hist, 4U), OWLINK_OK);
+  two_events();
+  ASSERT_EQ(status().history_count, 2);
+  ASSERT_EQ(hist_after(hist_start()).number, n + 3U);
+  ASSERT_EQ(owlink_set_history(&s_mgr, s_hist2, 4U), OWLINK_OK);
+  ASSERT_EQ(status().history_count, 0);
+  memset(s_hist, 0x5A, sizeof(s_hist));
+  two_events();
+  ASSERT_TRUE(all_bytes(s_hist, sizeof(s_hist), 0x5AU));
+  ASSERT_EQ(status().history_count, 2);
+
+  /* A smaller buffer after the ring passed its slot 4: nothing written past it. */
+  ASSERT_EQ(owlink_set_history(&s_mgr, s_hist, 8U), OWLINK_OK);
+  for (i = 0; i < 3; i++)
+  {
+    two_events(); /* six events: the next slot is 6 */
+  }
+  memset(s_hist2, 0xA5, sizeof(s_hist2));
+  ASSERT_EQ(owlink_set_history(&s_mgr, s_hist2, 4U), OWLINK_OK);
+  n = hist_newest();
+  for (i = 0; i < 3; i++)
+  {
+    two_events();
+  }
+  ASSERT_TRUE(all_bytes(&s_hist2[4], 5U * sizeof(s_hist2[0]), 0xA5U)); /* none past slot 3 */
+  ASSERT_EQ(status().history_count, 4);
+  ASSERT_EQ(hist_after(hist_start()).number, n + 3U);
+
+  /* The numbers wrap: 4294967294, 4294967295, 0, 1; a reader started from the status reads
+   * every one. */
+  ASSERT_EQ(owlink_set_history(&s_mgr, s_hist, 4U), OWLINK_OK);
+  s_mgr.counters.events = 0xFFFFFFFDU;
+  two_events();
+  two_events();
+  st = status();
+  ASSERT_EQ(st.counters.events, 1);
+  first = hist_start();
+  ASSERT_EQ(first, 0xFFFFFFFDU);
+  e = hist_after(first);
+  ASSERT_EQ(e.number, 0xFFFFFFFEU);
+  e = hist_after(e.number);
+  ASSERT_EQ(e.number, 0xFFFFFFFFU);
+  e = hist_after(e.number);
+  ASSERT_EQ(e.number, 0);
+  e = hist_after(e.number);
+  ASSERT_EQ(e.number, 1);
+  ASSERT_EQ(owlink_get_history(&s_mgr, 1U, &e), OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(hist_after(0xFFFFFFF0U).number, 0xFFFFFFFEU); /* behind, across the wrap */
+
+  /* C: owlink_init() turns the history off and starts the numbering over; an after kept from
+   * before it reads as ahead: the oldest. */
+  reset_networks(NULL, two, 2U);
+  st = status();
+  ASSERT_EQ(st.history_capacity, 0);
+  ASSERT_EQ(st.counters.events, 0);
+  ASSERT_EQ(owlink_set_history(&s_mgr, s_hist, 4U), OWLINK_OK);
+  join_now();
+  ASSERT_EQ(hist_newest(), 2);
+  ASSERT_EQ(hist_after(100U).number, 1);
+  ASSERT_LOCKING();
+}
+
+/* S51: the results, and a retried commit. */
+static void test_S51_history_config(void)
+{
+  static owlink_t blank; /* zero-filled: not initialised */
+  owlink_history_entry_t e;
+  uint32_t n;
+
+  reset(NULL);
+  ASSERT_EQ(owlink_set_history(NULL, s_hist, 4U), OWLINK_ERR_NULL);
+  ASSERT_EQ(owlink_set_history(&blank, s_hist, 4U), OWLINK_ERR_NOT_INIT);
+  ASSERT_EQ(owlink_set_history(&blank, NULL, 4U), OWLINK_ERR_NOT_INIT);
+  ASSERT_EQ(owlink_set_history(&s_mgr, NULL, 4U), OWLINK_ERR_NULL);
+  ASSERT_EQ(owlink_set_history(&s_mgr, NULL, OWLINK_HISTORY_MAX + 1U), OWLINK_ERR_NULL);
+  ASSERT_EQ(owlink_set_history(&s_mgr, s_hist, OWLINK_HISTORY_MAX + 1U), OWLINK_ERR_CONFIG);
+  ASSERT_EQ(owlink_set_history(&s_mgr, NULL, 0U), OWLINK_OK);
+  ASSERT_EQ(owlink_set_history(&s_mgr, s_hist, 0U), OWLINK_OK);
+  ASSERT_EQ(status().history_capacity, 0);
+  s_lock_fail_next = true;
+  ASSERT_EQ(owlink_set_history(&s_mgr, s_hist, 4U), OWLINK_ERR_LOCK);
+  ASSERT_EQ(status().history_capacity, 0); /* nothing changed */
+  s_lock_fail_gives = true;
+  ASSERT_EQ(owlink_set_history(&s_mgr, s_hist, 4U), OWLINK_ERR_UNLOCK);
+  s_lock_fail_gives = false;
+  ASSERT_EQ(status().history_capacity, 4); /* set */
+  ASSERT_EQ(owlink_set_history(&s_mgr, s_hist, OWLINK_HISTORY_MAX), OWLINK_OK);
+  ASSERT_EQ(status().history_capacity, OWLINK_HISTORY_MAX);
+  ASSERT_EQ(owlink_set_history(&s_mgr, s_hist, 4U), OWLINK_OK);
+
+  /* owlink_get_history(): out NULL first, then *out zeroed, the manager, the lock, and under it
+   * the entry (none: OWLINK_ERR_NO_ENTRY); a failed give: filled when found. */
+  join_now();
+  ASSERT_EQ(owlink_get_history(&s_mgr, 0U, NULL), OWLINK_ERR_NULL);
+  memset(&e, 0xA5, sizeof(e));
+  ASSERT_EQ(owlink_get_history(NULL, 0U, &e), OWLINK_ERR_NULL);
+  ASSERT_TRUE(all_zero(&e, sizeof(e)));
+  memset(&e, 0xA5, sizeof(e));
+  ASSERT_EQ(owlink_get_history(&blank, 0U, &e), OWLINK_ERR_NOT_INIT);
+  ASSERT_TRUE(all_zero(&e, sizeof(e)));
+  memset(&e, 0xA5, sizeof(e));
+  s_lock_fail_next = true;
+  ASSERT_EQ(owlink_get_history(&s_mgr, 0U, &e), OWLINK_ERR_LOCK);
+  ASSERT_TRUE(all_zero(&e, sizeof(e)));
+  memset(&e, 0xA5, sizeof(e));
+  ASSERT_EQ(owlink_get_history(&s_mgr, 2U, &e), OWLINK_ERR_NO_ENTRY);
+  ASSERT_TRUE(all_zero(&e, sizeof(e)));
+  s_lock_fail_gives = true;
+  ASSERT_EQ(owlink_get_history(&s_mgr, 0U, &e), OWLINK_ERR_UNLOCK);
+  ASSERT_EQ(e.number, 1);
+  ASSERT_EQ(e.id, OWLINK_EVENT_STARTED);
+  memset(&e, 0xA5, sizeof(e));
+  ASSERT_EQ(owlink_get_history(&s_mgr, 2U, &e), OWLINK_ERR_UNLOCK);
+  ASSERT_TRUE(all_zero(&e, sizeof(e)));
+  s_lock_fail_gives = false;
+
+  /* A commit whose take fails numbers and keeps nothing; its retry does, once. */
+  n = hist_newest();
+  set_link(OWLINK_LINK_FAILED, OWLINK_REASON_AP_NOT_FOUND, 201);
+  s_lock_fail_after_port = true;
+  poll_after(50U); /* leave(), then FAILED's take fails */
+  ASSERT_EQ(hist_newest(), n);
+  ASSERT_EQ(owlink_get_history(&s_mgr, n, &e), OWLINK_ERR_NO_ENTRY);
+  poll_after(50U); /* the retry */
+  ASSERT_EQ(hist_newest(), n + 1U);
+  e = hist_after(n);
+  ASSERT_EQ(e.number, n + 1U);
+  ASSERT_EQ(e.id, OWLINK_EVENT_FAILED);
+  ASSERT_EQ(count_events(OWLINK_EVENT_FAILED), 1);
+  ASSERT_EQ(latest_event(OWLINK_EVENT_FAILED)->number, n + 1U);
+  ASSERT_LOCKING();
+}
+
+/* C08: what the test's emit does after a given line (it runs without the lock). */
+static int s_hook_line;      /* after this line (from 1), the hook runs; 0: never */
+static int s_hook_kind;      /* 1: two events; 2: the history set again; 3: as 1, then a give */
+static void collect_with_hook(void *ctx, const char *line)
+{
+  collect_line(ctx, line);
+  if ((s_hook_line != 0) && (s_lines == s_hook_line))
+  {
+    s_hook_line = 0;
+    if (s_hook_kind == 2)
+    {
+      ASSERT_EQ(owlink_set_history(&s_mgr, s_hist, 3U), OWLINK_OK);
+    }
+    else
+    {
+      two_events();
+      if (s_hook_kind == 3)
+      {
+        fail_give_at(2); /* the read past the header's newest */
+      }
+    }
+  }
+}
+
+static owlink_result_t history_lines(const owlink_t *m, owlink_line_fn emit)
+{
+  s_out_len = 0U;
+  s_out[0] = '\0';
+  s_lines = 0;
+  return owlink_history_lines(m, emit, &s_lines);
+}
+
+/* Fill three entries (STARTED, STOPPED, STARTED) in a history of 3. */
+static void three_entries(void)
+{
+  reset(NULL);
+  ASSERT_EQ(owlink_set_history(&s_mgr, s_hist, 3U), OWLINK_OK);
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  set_link(OWLINK_LINK_OFF, OWLINK_REASON_NONE, 0); /* STARTING waits: no join */
+  poll_after(10U);
+  two_events();
+  ASSERT_EQ(hist_newest(), 3);
+}
+
+static void test_C08_history_lines(void)
+{
+  static const owlink_network_t two[2] = {{"NetA", "pass-a"}, {"NetB", "pass-b"}};
+  static const owlink_bssid_t pins[2] = {{{0x02U, 0U, 0U, 0U, 0U, 0x01U}},
+                                         {{0U, 0U, 0U, 0U, 0U, 0U}}};
+  static owlink_t blank; /* zero-filled: not initialised */
+  static const char longest[] =
+      "#4294967295 4294967295.9 s ago: FAILED xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx, "
+      "RECOVERY_TIMEOUT (code -2147483648), retry in 4294967.2 s\n";
+  owlink_config_t cfg;
+  owlink_history_entry_t *slot;
+
+  /* Each kind of line: a pinned join's BSSID, a failure's reason, code and retry, a
+   * connection's number, an interruption's reason without a code, a DISCONNECTED's code. */
+  (void)owlink_config_defaults(&cfg);
+  reset_pins(&cfg, pin_port(), two, pins, 2U);
+  ASSERT_EQ(owlink_set_history(&s_mgr, s_hist, 8U), OWLINK_OK);
+  join_now();
+  set_link(OWLINK_LINK_FAILED, OWLINK_REASON_AUTH_FAILED, 202);
+  advance(60U);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  run_until_join();
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 7);
+  advance(60U);
+  ASSERT_EQ(history_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_EQ(s_lines, 8);
+  ASSERT_OUT("History     : 7 of 7 events\n");
+  ASSERT_OUT("#1 ");
+  ASSERT_OUT(" s ago: STARTED NetA\n");
+  ASSERT_OUT(" s ago: JOINING NetA (02:00:00:00:00:01)\n");
+  ASSERT_OUT(" s ago: FAILED NetA, AUTH_FAILED (code 202), retry in 0.5 s\n");
+  ASSERT_OUT(" s ago: JOINING NetB\n");
+  ASSERT_OUT(" s ago: CONNECTED NetB, connection 1\n");
+  ASSERT_OUT(" s ago: DISCONNECTED NetB, LINK_LOST (code 0)\n");
+  ASSERT_OUT("#7 ");
+  ASSERT_OUT(" s ago: LINK_INTERRUPTED NetB, LINK_LOST\n");
+
+  /* Off; not initialised; NULL. */
+  reset(NULL);
+  ASSERT_EQ(history_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_EQ(s_lines, 1);
+  ASSERT_OUT("History     : off\n");
+  ASSERT_EQ(history_lines(&blank, collect_line), OWLINK_ERR_NOT_INIT);
+  ASSERT_EQ(s_lines, 1);
+  ASSERT_OUT("History     : not initialised\n");
+  ASSERT_EQ(history_lines(NULL, collect_line), OWLINK_ERR_NULL);
+  ASSERT_EQ(history_lines(&s_mgr, NULL), OWLINK_ERR_NULL);
+  ASSERT_EQ(s_lines, 0);
+
+  /* C: the lock failing before (the status), and during the entries; failed gives. */
+  three_entries();
+  s_lock_fail_next = true;
+  ASSERT_EQ(history_lines(&s_mgr, collect_line), OWLINK_ERR_LOCK);
+  ASSERT_EQ(s_lines, 1);
+  ASSERT_OUT("History     : unavailable (lock)\n");
+  fail_take_at(3); /* the status, the first entry, then the second fails */
+  ASSERT_EQ(history_lines(&s_mgr, collect_line), OWLINK_ERR_LOCK);
+  ASSERT_EQ(s_lines, 3);
+  ASSERT_OUT("History     : 3 of 3 events\n");
+  ASSERT_OUT(" s ago: STARTED TestNet\n");
+  ASSERT_OUT("History     : unavailable (lock)\n");
+  fail_take_at(0);
+  s_lock_fail_gives = true;
+  ASSERT_EQ(history_lines(&s_mgr, collect_line), OWLINK_ERR_UNLOCK);
+  s_lock_fail_gives = false;
+  ASSERT_EQ(s_lines, 4);
+  fail_give_at(5); /* the status, three entries, then the read that finds nothing */
+  ASSERT_EQ(history_lines(&s_mgr, collect_line), OWLINK_ERR_UNLOCK);
+  ASSERT_EQ(s_lines, 4);
+  fail_give_at(1); /* only the status's (the header's) */
+  ASSERT_EQ(history_lines(&s_mgr, collect_line), OWLINK_ERR_UNLOCK);
+  ASSERT_EQ(s_lines, 4);
+  fail_give_at(1);
+  fail_take_at(3); /* and the second entry's take: the lock's failure wins */
+  ASSERT_EQ(history_lines(&s_mgr, collect_line), OWLINK_ERR_LOCK);
+  ASSERT_EQ(s_lines, 3);
+  fail_take_at(0);
+  fail_give_at(0);
+  ASSERT_EQ(history_lines(&s_mgr, collect_line), OWLINK_OK);
+
+  /* During the dump: two events after the first entry overwrite the second (skipped) and are
+   * newer than the header (not shown); with a failed give on the read past the header's
+   * newest, OWLINK_ERR_UNLOCK; the history set again ends the entries. */
+  three_entries();
+  s_hook_line = 2;
+  s_hook_kind = 1;
+  ASSERT_EQ(history_lines(&s_mgr, collect_with_hook), OWLINK_OK);
+  ASSERT_EQ(s_lines, 3);
+  ASSERT_OUT("#1 ");
+  ASSERT_NOT_OUT("#2 ");
+  ASSERT_OUT("#3 ");
+  ASSERT_NOT_OUT("#4 ");
+  three_entries();
+  s_hook_line = 2;
+  s_hook_kind = 3;
+  ASSERT_EQ(history_lines(&s_mgr, collect_with_hook), OWLINK_ERR_UNLOCK);
+  fail_give_at(0);
+  ASSERT_EQ(s_lines, 3);
+  three_entries();
+  s_hook_line = 2;
+  s_hook_kind = 2;
+  ASSERT_EQ(history_lines(&s_mgr, collect_with_hook), OWLINK_OK);
+  ASSERT_EQ(s_lines, 2);
+
+  /* Across the wrap: 4294967295, 0, 1, 2, all shown. */
+  three_entries();
+  ASSERT_EQ(owlink_set_history(&s_mgr, s_hist, 4U), OWLINK_OK);
+  s_mgr.counters.events = 0xFFFFFFFEU;
+  two_events();
+  two_events();
+  ASSERT_EQ(history_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_EQ(s_lines, 5);
+  ASSERT_OUT("History     : 4 of 2 events\n");
+  ASSERT_OUT("#4294967295 ");
+  ASSERT_OUT("#0 ");
+  ASSERT_OUT("#1 ");
+  ASSERT_OUT("#2 ");
+  /* C: a failed give on the read that finds nothing leaves it zeroed, numbered 0, inside the
+   * wrapped range: not an entry (it has no SSID). */
+  fail_give_at(6); /* the status, four entries, then that read */
+  ASSERT_EQ(history_lines(&s_mgr, collect_line), OWLINK_ERR_UNLOCK);
+  ASSERT_EQ(s_lines, 5);
+  fail_give_at(0);
+
+  /* The longest line, whole: the entry made so in the application's buffer, the manager's
+   * clock moved on. */
+  three_entries();
+  ASSERT_EQ(owlink_set_history(&s_mgr, s_hist, 1U), OWLINK_OK);
+  s_mgr.counters.events = 0xFFFFFFFEU;
+  ASSERT_EQ(owlink_stop(&s_mgr), OWLINK_OK);
+  poll_after(100U);
+  ASSERT_EQ(hist_newest(), 0xFFFFFFFFU);
+  slot = &s_hist[0];
+  slot->id = OWLINK_EVENT_FAILED;
+  slot->reason = OWLINK_REASON_RECOVERY_TIMEOUT;
+  slot->raw = INT32_MIN;
+  slot->retry_ms = UINT32_MAX;
+  slot->at_ms = 0U;
+  memset(slot->ssid, 'x', OWLINK_SSID_MAX_LEN);
+  slot->ssid[OWLINK_SSID_MAX_LEN] = '\0';
+  slot->has_bssid = false;
+  s_mgr.clock_ms = 4294967295999ULL;
+  s_mgr.tick_ms = s_clock;
+  ASSERT_EQ(history_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_EQ(strlen(longest), 131U);
+  ASSERT_OUT(longest);
+  ASSERT_LOCKING();
+}
+
 static void test_C07_status_bssid(void)
 {
   owlink_config_t cfg;
@@ -6047,7 +6574,10 @@ int main(void)
   RUN(test_S47_cooldown_config_and_view);
   RUN(test_S48_cooldown_commits_retried);
   RUN(test_S49_cooldown_slots);
+  RUN(test_S50_history);
+  RUN(test_S51_history_config);
   RUN(test_C07_status_bssid);
+  RUN(test_C08_history_lines);
   printf("%d tests, %d asserts, %d failures\n", s_tests_run, s_asserts, s_tests_fail);
   return (s_tests_fail == 0) ? 0 : 1;
 }

@@ -7,11 +7,15 @@
 
 #include <stddef.h>
 #include <stdio.h>
+#include <string.h>
 #include "owlink_status.h"
 
 /* Room for the longest line and its terminator: the last failure with a 16-character reason,
  * a code of -2147483648, a 32-byte SSID and an age of 4294967295 s is 103 characters. */
 #define STATUS_LINE_SIZE 128U
+/* Room for the longest history line: FAILED with a 32-byte SSID, RECOVERY_TIMEOUT, code
+ * -2147483648 and the longest retry is 130 characters (137 with a 64-bit unsigned long). */
+#define HISTORY_LINE_SIZE 160U
 
 const char *owlink_reason_hint(owlink_reason_t reason)
 {
@@ -192,6 +196,143 @@ owlink_result_t owlink_status_lines(const owlink_t *m, owlink_line_fn emit,
     {
       /* Read (OWLINK_ERR_UNLOCK too: the status was filled). */
       owlink_emit_status(m, &st, emit, ctx);
+    }
+    else
+    {
+      /* No other code comes (m and the status aren't NULL): nothing to show. */
+    }
+  }
+
+  return result;
+}
+
+/* An entry's line: its number and age, the event and its network, then what applies to it. */
+static void owlink_format_entry(char *line, size_t size, const owlink_history_entry_t *e)
+{
+  size_t len;
+
+  (void)snprintf(line, size, "#%lu %lu.%lu s ago: %s %s", (unsigned long)e->number,
+                 (unsigned long)(e->age_ms / 1000U), (unsigned long)((e->age_ms % 1000U) / 100U),
+                 owlink_event_name(e->id), e->ssid);
+  if (e->has_bssid)
+  {
+    len = strlen(line);
+    (void)snprintf(&line[len], size - len, " (%02x:%02x:%02x:%02x:%02x:%02x)",
+                   (unsigned int)e->bssid[0], (unsigned int)e->bssid[1],
+                   (unsigned int)e->bssid[2], (unsigned int)e->bssid[3],
+                   (unsigned int)e->bssid[4], (unsigned int)e->bssid[5]);
+  }
+  if (e->reason != OWLINK_REASON_NONE)
+  {
+    len = strlen(line);
+    if ((e->id == OWLINK_EVENT_FAILED) || (e->id == OWLINK_EVENT_DISCONNECTED))
+    {
+      (void)snprintf(&line[len], size - len, ", %s (code %ld)", owlink_reason_name(e->reason),
+                     (long)e->raw);
+    }
+    else
+    {
+      (void)snprintf(&line[len], size - len, ", %s", owlink_reason_name(e->reason));
+    }
+  }
+  if (e->id == OWLINK_EVENT_CONNECTED)
+  {
+    len = strlen(line);
+    (void)snprintf(&line[len], size - len, ", connection %lu", (unsigned long)e->connection);
+  }
+  if (e->id == OWLINK_EVENT_FAILED)
+  {
+    len = strlen(line);
+    (void)snprintf(&line[len], size - len, ", retry in %lu.%lu s",
+                   (unsigned long)(e->retry_ms / 1000U),
+                   (unsigned long)((e->retry_ms % 1000U) / 100U));
+  }
+}
+
+/* The entries up to the newest at the header (@p st), oldest first, one take each: newer ones
+ * wait for the next call, and one overwritten meanwhile is skipped. A failed take ends them
+ * (OWLINK_ERR_LOCK); a failed give, the header's (@p gave_failed) included, gives
+ * OWLINK_ERR_UNLOCK. */
+static owlink_result_t owlink_emit_history(const owlink_t *m, const owlink_status_t *st,
+                                           owlink_line_fn emit, void *ctx, bool gave_failed)
+{
+  owlink_history_entry_t entry;
+  uint32_t first = st->counters.events - (uint32_t)st->history_count; /* before the oldest */
+  uint32_t after = first;
+  bool give_failed = gave_failed;
+  bool take_failed = false;
+  bool more = true;
+  char line[HISTORY_LINE_SIZE];
+
+  while (more)
+  {
+    owlink_result_t read = owlink_get_history(m, after, &entry);
+    /* Every entry has a 1-32 byte SSID: one not found is zeroed, a failed give's too. */
+    bool found = ((read == OWLINK_OK) || (read == OWLINK_ERR_UNLOCK)) && (entry.ssid[0] != '\0');
+
+    if (read == OWLINK_ERR_UNLOCK)
+    {
+      give_failed = true;
+    }
+    if (!found)
+    {
+      if (read == OWLINK_ERR_LOCK)
+      {
+        (void)snprintf(line, sizeof(line), "History     : unavailable (lock)");
+        emit(ctx, line);
+        take_failed = true;
+      }
+      more = false; /* the end, or the history set again */
+    }
+    else if ((uint32_t)(entry.number - first - 1U) >= (uint32_t)st->history_count)
+    {
+      more = false; /* past the header's newest */
+    }
+    else
+    {
+      owlink_format_entry(line, sizeof(line), &entry);
+      emit(ctx, line);
+      after = entry.number;
+    }
+  }
+
+  return take_failed ? OWLINK_ERR_LOCK : (give_failed ? OWLINK_ERR_UNLOCK : OWLINK_OK);
+}
+
+owlink_result_t owlink_history_lines(const owlink_t *m, owlink_line_fn emit, void *ctx)
+{
+  owlink_result_t result = OWLINK_ERR_NULL;
+  owlink_status_t st;
+
+  if ((m != NULL) && (emit != NULL))
+  {
+    char line[HISTORY_LINE_SIZE];
+
+    result = owlink_get_status(m, &st);
+    if (result == OWLINK_ERR_NOT_INIT)
+    {
+      (void)snprintf(line, sizeof(line), "History     : not initialised");
+      emit(ctx, line);
+    }
+    else if (result == OWLINK_ERR_LOCK)
+    {
+      (void)snprintf(line, sizeof(line), "History     : unavailable (lock)");
+      emit(ctx, line);
+    }
+    else if ((result == OWLINK_OK) || (result == OWLINK_ERR_UNLOCK))
+    {
+      if (st.history_capacity == 0U)
+      {
+        (void)snprintf(line, sizeof(line), "History     : off");
+        emit(ctx, line);
+      }
+      else
+      {
+        (void)snprintf(line, sizeof(line), "History     : %u of %lu events",
+                       (unsigned int)st.history_count, (unsigned long)st.counters.events);
+        emit(ctx, line);
+        result = owlink_emit_history(m, &st, emit, ctx, result == OWLINK_ERR_UNLOCK);
+      }
     }
     else
     {

@@ -487,6 +487,36 @@ static void owlink_account_locked(owlink_t *m, owlink_state_t from,
   }
 }
 
+/* Number event @p ev (counters.events) and, with a history, keep a copy of it at clock @p now
+ * in the next slot, the oldest overwritten when it is full. Under the lock. */
+static void owlink_history_record_locked(owlink_t *m, owlink_event_t *ev, uint64_t now)
+{
+  m->counters.events++;
+  ev->number = m->counters.events;
+  if (m->history_capacity != 0U)
+  {
+    owlink_history_entry_t *entry = &m->history[m->history_next];
+
+    (void)memset(entry, 0, sizeof(*entry));
+    entry->number = ev->number;
+    entry->at_ms = now;
+    entry->id = ev->id;
+    entry->reason = ev->reason;
+    entry->raw = ev->raw;
+    entry->retry_ms = ev->retry_ms;
+    entry->connection = ev->connection;
+    owlink_copy_ssid(entry->ssid, ev->ssid);
+    entry->has_bssid = ev->has_bssid;
+    (void)memcpy(entry->bssid, ev->bssid, sizeof(entry->bssid));
+    m->history_next =
+        (uint16_t)(((uint32_t)m->history_next + 1U) % (uint32_t)m->history_capacity);
+    if (m->history_count < m->history_capacity)
+    {
+      m->history_count++;
+    }
+  }
+}
+
 /* Make the transition @p id: the state, the counters and the network under the lock, then
  * the events (a DISCONNECTED first when it leaves CONNECTED), with the lock released. The
  * caller has already made the transition's port call. When the lock can't be taken nothing
@@ -502,12 +532,13 @@ static bool owlink_transition(owlink_t *m, owlink_event_id_t id,
   if (committed)
   {
     uint64_t now;
+    owlink_event_t edge; /* DISCONNECTED, when the transition leaves CONNECTED */
     owlink_event_t event;
     owlink_event_cb_t cb;
     void *user;
-    uint32_t connection;
     char ssid_before[OWLINK_SSID_MAX_LEN + 1U];
     char ssid_after[OWLINK_SSID_MAX_LEN + 1U];
+    bool left = (from == OWLINK_STATE_CONNECTED);
     bool has_bssid = (id == OWLINK_EVENT_JOINING) && m->join_has_bssid; /* the poller's own */
 
     now = owlink_clock_locked(m, tick);
@@ -516,43 +547,48 @@ static bool owlink_transition(owlink_t *m, owlink_event_id_t id,
     m->state_ms = now;
     owlink_account_locked(m, from, id, reason, raw, retry_ms, now);
     owlink_copy_ssid(ssid_after, owlink_network(m, m->network_index)->ssid);
-    connection = (id == OWLINK_EVENT_CONNECTED) ? m->connection : 0U;
+    /* The events, built, numbered and kept in the history here, under the lock: the edge
+     * first, then what happened. */
+    if (left)
+    {
+      edge.id = OWLINK_EVENT_DISCONNECTED;
+      edge.reason = reason;
+      edge.raw = raw;
+      edge.retry_ms = 0U;
+      edge.connection = 0U;
+      edge.ssid = ssid_before;
+      edge.has_bssid = false;
+      (void)memset(edge.bssid, 0, sizeof(edge.bssid));
+      owlink_history_record_locked(m, &edge, now);
+    }
+    event.id = id;
+    event.reason = reason;
+    event.raw = raw;
+    event.retry_ms = retry_ms;
+    event.connection = (id == OWLINK_EVENT_CONNECTED) ? m->connection : 0U;
+    event.ssid = ((id == OWLINK_EVENT_STARTED) || (id == OWLINK_EVENT_NETWORK_CHANGED) ||
+                  (id == OWLINK_EVENT_JOINING))
+                     ? ssid_after
+                     : ssid_before;
+    event.has_bssid = has_bssid;
+    if (has_bssid)
+    {
+      (void)memcpy(event.bssid, m->join_bssid, sizeof(event.bssid));
+    }
+    else
+    {
+      (void)memset(event.bssid, 0, sizeof(event.bssid));
+    }
+    owlink_history_record_locked(m, &event, now);
     cb = m->event_cb;
     user = m->event_user;
     owlink_poller_unlock(m);
 
     if (cb != NULL)
     {
-      if (from == OWLINK_STATE_CONNECTED)
+      if (left)
       {
-        /* The edge first, then what happened. */
-        event.id = OWLINK_EVENT_DISCONNECTED;
-        event.reason = reason;
-        event.raw = raw;
-        event.retry_ms = 0U;
-        event.connection = 0U;
-        event.ssid = ssid_before;
-        event.has_bssid = false;
-        (void)memset(event.bssid, 0, sizeof(event.bssid));
-        cb(user, &event);
-      }
-      event.id = id;
-      event.reason = reason;
-      event.raw = raw;
-      event.retry_ms = retry_ms;
-      event.connection = connection;
-      event.ssid = ((id == OWLINK_EVENT_STARTED) || (id == OWLINK_EVENT_NETWORK_CHANGED) ||
-                    (id == OWLINK_EVENT_JOINING))
-                       ? ssid_after
-                       : ssid_before;
-      event.has_bssid = has_bssid;
-      if (has_bssid)
-      {
-        (void)memcpy(event.bssid, m->join_bssid, sizeof(event.bssid));
-      }
-      else
-      {
-        (void)memset(event.bssid, 0, sizeof(event.bssid));
+        cb(user, &edge);
       }
       cb(user, &event);
     }
@@ -1482,6 +1518,39 @@ owlink_result_t owlink_set_event_cb(owlink_t *m, owlink_event_cb_t cb, void *use
   return result;
 }
 
+owlink_result_t owlink_set_history(owlink_t *m, owlink_history_entry_t *entries, size_t count)
+{
+  owlink_result_t result = owlink_check_manager(m);
+
+  if (result != OWLINK_OK)
+  {
+    /* NULL or not initialised. */
+  }
+  else if ((count != 0U) && (entries == NULL))
+  {
+    result = OWLINK_ERR_NULL;
+  }
+  else if (count > OWLINK_HISTORY_MAX)
+  {
+    result = OWLINK_ERR_CONFIG;
+  }
+  else
+  {
+    result = owlink_take(m);
+  }
+  if (result == OWLINK_OK)
+  {
+    /* Emptied, from slot 0: a smaller buffer is never overrun. The numbering goes on. */
+    m->history = (count != 0U) ? entries : NULL;
+    m->history_capacity = (uint16_t)count;
+    m->history_count = 0U;
+    m->history_next = 0U;
+    result = owlink_give(m, result); /* OWLINK_ERR_UNLOCK: set, the old buffer free */
+  }
+
+  return result;
+}
+
 owlink_result_t owlink_set_lock(owlink_t *m, owlink_lock_fn_t fn, void *arg)
 {
   owlink_result_t result = owlink_check_manager(m);
@@ -1678,6 +1747,8 @@ owlink_result_t owlink_get_status(const owlink_t *m, owlink_status_t *out)
       out->connection = (m->state == OWLINK_STATE_CONNECTED) ? m->connection : 0U;
       out->health_on = (m->cfg.health_period_ms != 0U);
       out->cooldown_on = (m->cfg.cooldown_ms != 0U);
+      out->history_capacity = m->history_capacity;
+      out->history_count = m->history_count;
       for (s = 0U; s < OWLINK_COOLDOWN_SLOTS; s++)
       {
         cooling_until[s] = m->cooldown[s].cooling ? m->cooldown[s].until_ms : 0U;
@@ -1809,6 +1880,56 @@ owlink_result_t owlink_get_network_state(const owlink_t *m, size_t index,
 
           out->cooldown_left_ms = (left > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)left;
         }
+      }
+    }
+  }
+
+  return result;
+}
+
+owlink_result_t owlink_get_history(const owlink_t *m, uint32_t after, owlink_history_entry_t *out)
+{
+  owlink_result_t result = OWLINK_ERR_NULL;
+
+  if (out != NULL)
+  {
+    (void)memset(out, 0, sizeof(*out));
+    result = owlink_check_manager(m);
+    if (result == OWLINK_OK)
+    {
+      result = owlink_take(m);
+    }
+    if (result == OWLINK_OK)
+    {
+      /* The oldest kept entry numbered after @p after, by modular differences: none newer,
+       * after + 1, or (fallen behind, or from before an owlink_init()) the oldest kept. The
+       * entry and the clock are copied here; the age is worked out after the give. */
+      uint32_t newest = m->counters.events;
+      uint32_t count = m->history_count;
+      uint32_t d = newest - after;
+      bool found = (count != 0U) && (d != 0U);
+      uint32_t tick_ms = m->tick_ms;
+      uint64_t clock_ms = m->clock_ms;
+
+      if (found)
+      {
+        uint32_t number = (d > count) ? ((newest - count) + 1U) : (after + 1U);
+        uint32_t back = newest - number; /* below count */
+        uint32_t capacity = m->history_capacity;
+
+        *out = m->history[(((uint32_t)m->history_next + capacity) - 1U - back) % capacity];
+      }
+      else
+      {
+        result = OWLINK_ERR_NO_ENTRY;
+      }
+      result = owlink_give(m, result); /* OWLINK_ERR_UNLOCK: filled when found */
+
+      if (found)
+      {
+        uint64_t now = clock_ms + (uint64_t)owlink_since(owlink_now(m), tick_ms);
+
+        out->age_ms = (now > out->at_ms) ? (now - out->at_ms) : 0U;
       }
     }
   }

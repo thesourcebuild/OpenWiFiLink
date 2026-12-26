@@ -256,6 +256,8 @@ static bool ext_wait(uint32_t ms)
 /* ------------------------------------------------------------------------------------- */
 
 static owlink_t s_wifi;
+static owlink_history_entry_t s_hist_a[8]; /* T02: the history, two buffers in turn */
+static owlink_history_entry_t s_hist_b[8];
 
 static int s_checks;
 static int s_failures;
@@ -570,6 +572,10 @@ static void fresh_manager(bool health)
   CHECK(ext_lock_enable(&s_wifi) == OWLINK_OK); /* the adapter passes in as the hook */
   CHECK(owlink_set_lock(&s_wifi, test_lock, ext_lock_object()) == OWLINK_OK);
   CHECK(owlink_set_event_cb(&s_wifi, on_event, NULL) == OWLINK_OK);
+  if (health)
+  {
+    CHECK(owlink_set_history(&s_wifi, s_hist_a, 8U) == OWLINK_OK);
+  }
 }
 
 /* ------------------------------------------------------------------------------------- */
@@ -599,6 +605,33 @@ static bool known_ssid(const char *ssid)
          (strcmp(ssid, "NetB") == 0) || (strcmp(ssid, "NetC") == 0);
 }
 
+/* T02: the history read from its start (@p st) to its end, at most 16 entries: the numbers
+ * increasing, the SSIDs known, the end OWLINK_ERR_NO_ENTRY. */
+static bool history_reads_ok(const owlink_status_t *st)
+{
+  owlink_history_entry_t e;
+  uint32_t after = st->counters.events - (uint32_t)st->history_count;
+  owlink_result_t r = OWLINK_OK;
+  bool ok = true;
+  int n = 0;
+
+  while ((r == OWLINK_OK) && (n < 16))
+  {
+    r = owlink_get_history(&s_wifi, after, &e);
+    if (r == OWLINK_OK)
+    {
+      ok = ok && known_ssid(e.ssid) && (((uint32_t)(e.number - after) - 1U) < 0x80000000U);
+      after = e.number;
+    }
+    else
+    {
+      ok = ok && (r == OWLINK_ERR_NO_ENTRY);
+    }
+    n++;
+  }
+  return ok;
+}
+
 static void status_reader(void)
 {
   owlink_status_t st;
@@ -609,6 +642,7 @@ static void status_reader(void)
   owlink_result_t scan_result;
   owlink_result_t first_result;
   owlink_result_t second_result;
+  bool history_ok;
 
   while (!stop_requested())
   {
@@ -616,6 +650,7 @@ static void status_reader(void)
     scan_result = owlink_get_scan_entry(&s_wifi, 1U, &entry);
     first_result = owlink_get_network_state(&s_wifi, 0U, &first);
     second_result = owlink_get_network_state(&s_wifi, 1U, &second); /* lists of 1 or 2 */
+    history_ok = history_reads_ok(&st);
     test_lock_take();
     s_status_reads++;
     if ((result != OWLINK_OK) || (st.network_count == 0U) || (st.network >= st.network_count) ||
@@ -625,7 +660,8 @@ static void status_reader(void)
         (st.networks_cooling > st.network_count) || (first_result != OWLINK_OK) ||
         (first.cooling != (first.cooldown_left_ms != 0U)) || (first.cooldown_left_ms > 300U) ||
         ((second_result != OWLINK_OK) && (second_result != OWLINK_ERR_NO_ENTRY)) ||
-        (second.cooldown_left_ms > 300U))
+        (second.cooldown_left_ms > 300U) || (st.history_capacity != 8U) ||
+        (st.history_count > st.history_capacity) || !history_ok)
     {
       s_status_bad++;
     }
@@ -643,7 +679,7 @@ static void requester(void)
   while (!stop_requested())
   {
     CHECK(owlink_get_status(&s_wifi, &st) == OWLINK_OK);
-    switch (i % 8U)
+    switch (i % 9U)
     {
     case 0U:
       /* OK, or the connection already gone (NOT_CONNECTED, STALE): a race, not an error */
@@ -666,6 +702,11 @@ static void requester(void)
       break;
     case 6U:
       CHECK(owlink_start(&s_wifi) == OWLINK_OK);
+      break;
+    case 7U:
+      /* The other buffer: the history emptied while the poller records */
+      CHECK(owlink_set_history(&s_wifi, (((i / 9U) % 2U) == 0U) ? s_hist_b : s_hist_a, 8U) ==
+            OWLINK_OK);
       break;
     default:
       CHECK(owlink_set_network(&s_wifi, "TestNet", "secret-pass") == OWLINK_OK);
@@ -857,7 +898,7 @@ static void test_T02_stress(void)
   /* Each thread worked through the manager: every request kind once, every link twice. */
   CHECK(polls > 10);
   CHECK(status_reads > 10);
-  CHECK(requests >= 8);
+  CHECK(requests >= 9);
   CHECK(flips >= 10);
   CHECK(event_count() > 10);
 }

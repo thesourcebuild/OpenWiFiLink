@@ -37,6 +37,9 @@ extern "C" {
 /** The most networks a list can hold; more is OWLINK_ERR_NETWORKS. */
 #define OWLINK_NETWORKS_MAX 255U
 
+/** The most entries an event history holds (owlink_set_history()); more is OWLINK_ERR_CONFIG. */
+#define OWLINK_HISTORY_MAX 65535U
+
 /** Manager states. */
 typedef enum
 {
@@ -251,6 +254,7 @@ typedef struct
   uint32_t probe_failures;  /**< health probes that failed or timed out */
   uint32_t probes_skipped;  /**< health probes that couldn't be sent (no gateway, no buffer) */
   uint32_t cooldowns;       /**< cooldowns started (a network's failed joins in a row) */
+  uint32_t events;          /**< events raised: the latest event's number (wraps at 2^32) */
 } owlink_counters_t;
 
 /** A consistent copy of the manager's status. Durations are 64-bit: the manager's clock runs
@@ -281,6 +285,8 @@ typedef struct
   bool health_on;           /**< health probes are on (health_period_ms not 0) */
   bool cooldown_on;         /**< cooldowns are on (cooldown_ms not 0) */
   uint8_t networks_cooling; /**< networks in a cooldown now */
+  uint16_t history_capacity; /**< the event history's entries (0: off) */
+  uint16_t history_count;    /**< the events it keeps now */
 } owlink_status_t;
 
 /** One network's failures and cooldown (owlink_get_network_state()). */
@@ -328,11 +334,28 @@ typedef struct
   const char *ssid;
   bool has_bssid;   /**< JOINING: the join targets an access point (bssid); else false */
   uint8_t bssid[6]; /**< that access point, else zero */
+  uint32_t number;  /**< the event's running number, from 1 (counters.events; wraps at 2^32) */
 } owlink_event_t;
 
 /** Event callback: once per event, from owlink_poll() (its task, without the lock, after the
  *  transition's port call); @p event valid during the call. docs/api.md#owlink_event_cb_t */
 typedef void (*owlink_event_cb_t)(void *user, const owlink_event_t *event);
+
+/** One event as the history keeps it (owlink_get_history()). docs/api.md#owlink_history_entry_t */
+typedef struct
+{
+  uint32_t number;  /**< the event's running number */
+  uint64_t at_ms;   /**< the manager's clock when it happened */
+  uint64_t age_ms;  /**< the time since, worked out by owlink_get_history() */
+  owlink_event_id_t id;
+  owlink_reason_t reason;
+  int32_t raw;
+  uint32_t retry_ms;
+  uint32_t connection;
+  char ssid[OWLINK_SSID_MAX_LEN + 1U]; /**< a copy of the event's SSID */
+  bool has_bssid;   /**< JOINING: the join targets an access point (bssid) */
+  uint8_t bssid[6];
+} owlink_history_entry_t;
 
 /** The networks whose failures and cooldown the manager tracks at once. */
 #define OWLINK_COOLDOWN_SLOTS 8U
@@ -422,6 +445,11 @@ typedef struct
   owlink_cooldown_slot_t cooldown[OWLINK_COOLDOWN_SLOTS];
   bool cooldown_reset_unsaved;    /* traffic proven: that network reset at the next good take */
   uint8_t cooldown_reset_network;
+  /* The application's event history (owlink_set_history()), written under the lock. */
+  owlink_history_entry_t *history;
+  uint16_t history_capacity;      /* its entries; 0: off */
+  uint16_t history_count;         /* the events kept */
+  uint16_t history_next;          /* the slot the next event goes to */
 } owlink_t;
 
 /** Fill @p cfg with the documented defaults. docs/api.md#owlink_config_defaults */
@@ -462,6 +490,10 @@ owlink_result_t owlink_set_networks_bssid(owlink_t *m, const owlink_network_t *n
 /** Set the event callback (NULL for none). docs/api.md#owlink_set_event_cb */
 owlink_result_t owlink_set_event_cb(owlink_t *m, owlink_event_cb_t cb, void *user);
 
+/** Keep the latest events in @p entries (@p count of them, kept as a pointer; 0: off), emptied
+ *  now; the old buffer is free once it returns. docs/api.md#owlink_set_history */
+owlink_result_t owlink_set_history(owlink_t *m, owlink_history_entry_t *entries, size_t count);
+
 /** Guard @p m with the lock hook @p fn (NULL: none), after init and before other tasks use it;
  *  kept only if its trial take and give succeed. docs/api.md#owlink_set_lock */
 owlink_result_t owlink_set_lock(owlink_t *m, owlink_lock_fn_t fn, void *arg);
@@ -494,6 +526,10 @@ owlink_result_t owlink_get_scan_entry(const owlink_t *m, uint16_t index, owlink_
  *  OWLINK_ERR_NO_ENTRY past the list. docs/api.md#owlink_get_network_state */
 owlink_result_t owlink_get_network_state(const owlink_t *m, size_t index,
                                          owlink_network_state_t *out);
+
+/** Copy the oldest kept event numbered after @p after, read under the lock; *out is zeroed
+ *  first. OWLINK_ERR_NO_ENTRY when none. docs/api.md#owlink_get_history */
+owlink_result_t owlink_get_history(const owlink_t *m, uint32_t after, owlink_history_entry_t *out);
 
 /** True in CONNECTED only; false also when it can't tell (owlink_get_status() says why).
  *  docs/api.md#owlink_is_connected */

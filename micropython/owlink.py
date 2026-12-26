@@ -109,10 +109,11 @@ class Event:
       transition began (FAILED the one that failed, STOPPED and a DISCONNECTED the one it
       left)
     - bssid: JOINING: the access point the join targets (6 bytes), when it targets one
+    - number: the event's running number, from 1 (counters["events"]; wraps at 2^32)
     """
 
     def __init__(self, event_id, reason=NONE, raw=0, retry_ms=0, connection=0, ssid=None,
-                 bssid=None):
+                 bssid=None, number=0):
         self.id = event_id
         self.reason = reason
         self.raw = raw
@@ -120,6 +121,7 @@ class Event:
         self.connection = connection
         self.ssid = ssid
         self.bssid = bssid
+        self.number = number
 
 
 # Failures a radio restart can help with; the others never escalate
@@ -155,6 +157,10 @@ _NETWORKS_MAX = 255
 # _SLOT_FREE when free
 _COOLDOWN_SLOTS = 8
 _SLOT_FREE = 0xFF
+# The event history: its most entries (the C OWLINK_HISTORY_MAX), and the event numbers'
+# wrap (the C uint32_t), applied to every number since Python integers don't wrap
+_HISTORY_MAX = 65535
+_NUMBER_MASK = 0xFFFFFFFF
 
 # The clocks (the long clock, the ms in the state) take in the ticks at least this often, so
 # a ticks_diff() over the ticks since is always in range
@@ -917,12 +923,17 @@ class OWLink:
             "join_attempts": 0, "join_successes": 0, "failures": 0, "disconnects": 0,
             "radio_restarts": 0, "failures_by_reason": [0] * len(REASON_NAMES),
             "last_connect_ms": None, "probes": 0, "probe_failures": 0, "probes_skipped": 0,
-            "cooldowns": 0,
+            "cooldowns": 0, "events": 0,
         }
         self._connection = 0          # the latest entry to CONNECTED's number (0: none yet)
         self._traffic_report = None   # the application's latest traffic report
         self._traffic_report_on = 0   # the connection that report is about
         self._traffic_unproven = False  # since a NO_TRAFFIC failure, until traffic is OK
+        # The event history (set_history()): a ring of dicts, the next slot to write
+        self._history = []
+        self._history_capacity = 0
+        self._history_count = 0
+        self._history_next = 0
 
     # ---- API ----
 
@@ -937,6 +948,33 @@ class OWLink:
         call to the link (so on EVENT_RADIO_RESTARTED the radio has already been
         restarted)."""
         self._event_cb = cb
+
+    def set_history(self, count):
+        """Keep the latest count events (0: off; at most 65535) for get_history() and
+        history_lines(), as the C owlink_set_history(): emptied now, the numbering going on."""
+        if type(count) is not int or not 0 <= count <= _HISTORY_MAX:
+            raise ValueError("count from 0 (off) to 65535")
+        self._history = [None] * count
+        self._history_capacity = count
+        self._history_count = 0
+        self._history_next = 0
+
+    def get_history(self, after):
+        """The oldest kept event numbered after `after`, as the C owlink_get_history(): a dict
+        (number, at_ms on the long clock, age_ms, id, reason, raw, retry_ms, connection, ssid,
+        bssid), or None. Start a reader from status()["counters"]["events"] -
+        status()["history_count"] (masked with 0xFFFFFFFF), then pass the latest number read."""
+        newest = self.counters["events"]
+        count = self._history_count
+        d = (newest - after) & _NUMBER_MASK
+        if count == 0 or d == 0:
+            return None
+        number = ((newest - count + 1) if d > count else (after + 1)) & _NUMBER_MASK
+        back = (newest - number) & _NUMBER_MASK
+        capacity = self._history_capacity
+        entry = dict(self._history[(self._history_next + capacity - 1 - back) % capacity])
+        entry["age_ms"] = self._clock_at(self._now()) - entry["at_ms"]
+        return entry
 
     def start(self):
         """Request running: the last of start() / stop() wins, at the next due poll()."""
@@ -1078,6 +1116,7 @@ class OWLink:
             "cooldown_on": self.cooldown_ms != 0,
             "networks_cooling": sum(1 for slot in self._slots
                                     if slot[0] != _SLOT_FREE and slot[2] and slot[5] > now),
+            "history_capacity": self._history_capacity, "history_count": self._history_count,
         }
 
     def info(self):
@@ -1195,19 +1234,42 @@ class OWLink:
             self._traffic_unproven = False
             self._new_round()
             self._swap_networks()
+        # The events, built, numbered and kept in the history before any callback, as the C
+        # core does under its lock: the edge first, then what happened
+        edge = None
+        if from_state == CONNECTED:
+            edge = Event(EVENT_DISCONNECTED, reason, raw, ssid=ssid_before)
+            self._record(edge, now)
+        event = Event(event_id, reason, raw, retry_ms,
+                      self._connection if event_id == EVENT_CONNECTED else 0,
+                      self.ssid if event_id in (EVENT_STARTED, EVENT_NETWORK_CHANGED,
+                                                EVENT_JOINING)
+                      else ssid_before,
+                      self._join_bssid if event_id == EVENT_JOINING else None)
+        self._record(event, now)
         # Read once, as the C core does: a callback that unsets itself during DISCONNECTED
         # still gets the rest of this transition's events, and none after
         cb = self._event_cb
         if cb is not None:
-            if from_state == CONNECTED:
-                # The edge first, then what happened
-                cb(Event(EVENT_DISCONNECTED, reason, raw, ssid=ssid_before))
-            cb(Event(event_id, reason, raw, retry_ms,
-                     self._connection if event_id == EVENT_CONNECTED else 0,
-                     self.ssid if event_id in (EVENT_STARTED, EVENT_NETWORK_CHANGED,
-                                               EVENT_JOINING)
-                     else ssid_before,
-                     self._join_bssid if event_id == EVENT_JOINING else None))
+            if edge is not None:
+                cb(edge)
+            cb(event)
+
+    def _record(self, event, now):
+        """Number event (counters["events"]) and, with a history, keep a copy of it at the
+        long clock's now in the next slot, the oldest overwritten when it is full."""
+        number = (self.counters["events"] + 1) & _NUMBER_MASK
+        self.counters["events"] = number
+        event.number = number
+        if self._history_capacity:
+            self._history[self._history_next] = {
+                "number": number, "at_ms": now, "id": event.id, "reason": event.reason,
+                "raw": event.raw, "retry_ms": event.retry_ms, "connection": event.connection,
+                "ssid": event.ssid, "bssid": event.bssid,
+            }
+            self._history_next = (self._history_next + 1) % self._history_capacity
+            if self._history_count < self._history_capacity:
+                self._history_count += 1
 
     def _swap_networks(self):
         """Carry out a pending change of networks: the latest request becomes the list, from
@@ -1853,4 +1915,44 @@ def status_lines(wifi):
     if st["state"] == BACKOFF:
         retry = st["next_retry_ms"]
         lines.append("Next retry  : in %d.%d s" % (retry // 1000, (retry % 1000) // 100))
+    return lines
+
+
+def _history_line(e):
+    """An entry's line: its number and age, the event and its network, then what applies."""
+    age = e["age_ms"]
+    line = "#%d %d.%d s ago: %s %s" % (e["number"], age // 1000, (age % 1000) // 100,
+                                       EVENT_NAMES[e["id"]], e["ssid"])
+    if e["bssid"] is not None:
+        line += " (" + ":".join("%02x" % b for b in e["bssid"]) + ")"
+    if e["reason"] != NONE:
+        if e["id"] in (EVENT_FAILED, EVENT_DISCONNECTED):
+            line += ", %s (code %d)" % (REASON_NAMES[e["reason"]], e["raw"])
+        else:
+            line += ", " + REASON_NAMES[e["reason"]]
+    if e["id"] == EVENT_CONNECTED:
+        line += ", connection %d" % e["connection"]
+    if e["id"] == EVENT_FAILED:
+        retry = e["retry_ms"]
+        line += ", retry in %d.%d s" % (retry // 1000, (retry % 1000) // 100)
+    return line
+
+
+def history_lines(wifi):
+    """The event history as text lines, the same as the C owlink_history_lines(): a header,
+    then one line per event kept, oldest first (no lock lines: MicroPython has no lock)."""
+    st = wifi.status()
+    if not st["history_capacity"]:
+        return ["History     : off"]
+    events = st["counters"]["events"]
+    count = st["history_count"]
+    lines = ["History     : %d of %d events" % (count, events)]
+    first = (events - count) & _NUMBER_MASK
+    after = first
+    while True:
+        entry = wifi.get_history(after)
+        if entry is None or ((entry["number"] - first - 1) & _NUMBER_MASK) >= count:
+            break
+        lines.append(_history_line(entry))
+        after = entry["number"]
     return lines

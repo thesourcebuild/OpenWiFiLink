@@ -673,6 +673,8 @@ def test_S20_init_and_config():
         (50, 5000, 20000, 20000, 1000, 30000, 50, 5, 300, w.SELECT_ORDER, False, 10000, 0,
          5000, 2, (0, 0, 0, 0), False)
     assert (m.cooldown_ms, m.cooldown_failures) == (0, 3)
+    st = m.status()
+    assert (st["history_capacity"], st["history_count"], st["counters"]["events"]) == (0, 0, 0)
     assert not rejects(leave_timeout_ms=0)        # no wait
     assert rejects(leave_timeout_ms=-1)
     assert rejects(leave_timeout_ms=(1 << 28) + 1)
@@ -4057,6 +4059,230 @@ def test_S49_cooldown_slots():
     assert [net(r, i)["cooling"] for i in (8, 9, 2, 0, 1)] == [True, True, True, False, False]
     assert r.status()["networks_cooling"] == 8 and r.counter("cooldowns") == 10
     assert joined(r)[10] == "N0"
+
+
+# ---- Event history ----
+
+def hist_start(r):
+    """The number before the oldest kept: where a reader starts."""
+    st = r.status()
+    return (st["counters"]["events"] - st["history_count"]) & 0xFFFFFFFF
+
+
+def two_events(r):
+    """STOPPED then STARTED, from the requests (any state but IDLE)."""
+    r.mgr.stop()
+    r.clock.add(100)
+    r.mgr.poll()
+    r.mgr.start()
+    r.clock.add(100)
+    r.mgr.poll()
+
+
+def history_rig():
+    return pin_rig(networks=[("NetA", "pass-a", ap(1)), ("NetB", "pass-b")])
+
+
+def test_S50_history():
+    # A history of 4: STARTED, JOINING NetA (pinned), FAILED, JOINING NetB, CONNECTED: the
+    # first is dropped; each entry is its event, numbered as the callbacks' events
+    r = history_rig()
+    r.mgr.set_history(4)
+    st = r.status()
+    assert st["history_capacity"] == 4 and st["history_count"] == 0
+    r.join_now()
+    r.set_link(w.LINK_FAILED, w.AUTH_FAILED, 202)
+    r.advance(60)
+    failed = latest(r, w.EVENT_FAILED)
+    r.set_link(w.LINK_DOWN)
+    run_until_join(r)
+    r.set_link(w.LINK_UP)
+    r.advance(60)
+    assert r.state() == w.CONNECTED
+    st = r.status()
+    assert st["counters"]["events"] == 5 and st["history_count"] == 4
+    assert [e.number for e in r.events] == [1, 2, 3, 4, 5]
+    assert hist_start(r) == 1
+    e = r.mgr.get_history(1)
+    assert e["number"] == 2 and e["id"] == w.EVENT_JOINING and e["ssid"] == "NetA"
+    assert e["bssid"] == ap(1) and e["at_ms"] == r.events[1].tick - 1000
+    e = r.mgr.get_history(2)
+    assert (e["number"], e["id"], e["reason"], e["raw"]) == (3, w.EVENT_FAILED, w.AUTH_FAILED, 202)
+    assert e["retry_ms"] == failed.retry_ms and e["ssid"] == "NetA" and e["bssid"] is None
+    e = r.mgr.get_history(3)
+    assert e["id"] == w.EVENT_JOINING and e["ssid"] == "NetB" and e["bssid"] is None
+    e = r.mgr.get_history(4)
+    assert e["number"] == 5 and e["id"] == w.EVENT_CONNECTED
+    assert e["connection"] == r.status()["connection"]
+    assert r.mgr.get_history(5) is None             # none newer
+    assert r.mgr.get_history(0)["number"] == 2      # behind: the oldest
+
+    # A drop: DISCONNECTED then FAILED, the same clock; inside the DISCONNECTED callback both
+    # are already numbered and kept
+    seen = []
+
+    def cb(ev):
+        r._on_event(ev)
+        if ev.id == w.EVENT_DISCONNECTED:
+            following = r.mgr.get_history(ev.number)
+            seen.append(r.counter("events") == ev.number + 1 and following is not None and
+                        following["id"] == w.EVENT_FAILED)
+
+    r.mgr.set_event_cb(cb)
+    r.set_link(w.LINK_DOWN)
+    r.advance(60)
+    assert seen == [True]
+    e = r.mgr.get_history(5)
+    e2 = r.mgr.get_history(6)
+    assert e["id"] == w.EVENT_DISCONNECTED and e["reason"] == w.LINK_LOST and e["ssid"] == "NetB"
+    assert e2["id"] == w.EVENT_FAILED and e["at_ms"] == e2["at_ms"]
+    assert hist_start(r) == 3
+
+    # The age is worked out at each read
+    e = r.mgr.get_history(6)
+    r.clock.add(1000)
+    e2 = r.mgr.get_history(6)
+    assert e2["age_ms"] == e["age_ms"] + 1000 and e2["at_ms"] == e["at_ms"]
+
+    # No callback: still numbered and kept
+    n = r.counter("events")
+    r.mgr.set_event_cb(None)
+    two_events(r)
+    assert r.counter("events") == n + 2 and r.mgr.get_history(n)["id"] == w.EVENT_STOPPED
+    r.mgr.set_event_cb(r._on_event)
+
+    # Off: nothing kept, the numbering goes on
+    r.mgr.set_history(0)
+    st = r.status()
+    assert st["history_capacity"] == 0 and st["history_count"] == 0
+    n = r.counter("events")
+    two_events(r)
+    assert r.counter("events") == n + 2 and r.mgr.get_history(0) is None
+
+    # Set while running: emptied, the numbering continued
+    r.mgr.set_history(4)
+    two_events(r)
+    assert r.status()["history_count"] == 2
+    assert r.mgr.get_history(hist_start(r))["number"] == n + 3
+    r.mgr.set_history(4)
+    assert r.status()["history_count"] == 0
+    two_events(r)
+    assert r.status()["history_count"] == 2
+
+    # A smaller history after the ring passed its slot 4: the newest four kept, in order
+    r.mgr.set_history(8)
+    for _ in range(3):
+        two_events(r)
+    r.mgr.set_history(4)
+    n = r.counter("events")
+    for _ in range(3):
+        two_events(r)
+    assert r.status()["history_count"] == 4
+    after = hist_start(r)
+    numbers = []
+    while True:
+        e = r.mgr.get_history(after)
+        if e is None:
+            break
+        numbers.append(e["number"])
+        after = e["number"]
+    assert numbers == [n + 3, n + 4, n + 5, n + 6]
+
+    # The numbers wrap: 4294967294, 4294967295, 0, 1; a reader started from the status reads
+    # every one
+    r.mgr.set_history(4)
+    r.mgr.counters["events"] = 0xFFFFFFFD
+    two_events(r)
+    two_events(r)
+    assert r.counter("events") == 1
+    after = hist_start(r)
+    assert after == 0xFFFFFFFD
+    numbers = []
+    while True:
+        e = r.mgr.get_history(after)
+        if e is None:
+            break
+        numbers.append(e["number"])
+        after = e["number"]
+    assert numbers == [0xFFFFFFFE, 0xFFFFFFFF, 0, 1]
+    assert r.mgr.get_history(0xFFFFFFF0)["number"] == 0xFFFFFFFE   # behind, across the wrap
+    assert r.mgr.get_history(-3)["number"] == 0xFFFFFFFE           # -3 is 0xFFFFFFFD
+
+    # A new OWLink starts at 1
+    r = Rig()
+    r.join_now()
+    assert [e.number for e in r.events] == [1, 2] and r.counter("events") == 2
+
+
+def test_S51_history_config():
+    # set_history(): 0 (off) to 65535; anything else raises ValueError
+    r = Rig()
+    for count in (-1, 65536, True, 1.5, "4", None):
+        try:
+            r.mgr.set_history(count)
+            assert False, "accepted %r" % (count,)
+        except ValueError:
+            pass
+    r.mgr.set_history(65535)
+    assert r.status()["history_capacity"] == 65535
+    r.mgr.set_history(0)
+    assert r.status()["history_capacity"] == 0
+
+
+def test_C08_history_lines():
+    # Each kind of line: a pinned join's BSSID, a failure's reason, code and retry, a
+    # connection's number, an interruption's reason without a code, a DISCONNECTED's code
+    r = history_rig()
+    r.mgr.set_history(8)
+    r.join_now()
+    r.set_link(w.LINK_FAILED, w.AUTH_FAILED, 202)
+    r.advance(60)
+    r.set_link(w.LINK_DOWN)
+    run_until_join(r)
+    r.set_link(w.LINK_UP)
+    r.advance(60)
+    r.set_link(w.LINK_JOINING, w.NONE, 7)
+    r.advance(60)
+    lines = w.history_lines(r.mgr)
+    assert len(lines) == 8 and lines[0] == "History     : 7 of 7 events", lines
+    tails = [line.split(" s ago: ", 1)[1] for line in lines[1:]]
+    assert tails == ["STARTED NetA", "JOINING NetA (02:00:00:00:00:01)",
+                     "FAILED NetA, AUTH_FAILED (code 202), retry in 0.5 s", "JOINING NetB",
+                     "CONNECTED NetB, connection 1", "DISCONNECTED NetB, LINK_LOST (code 0)",
+                     "LINK_INTERRUPTED NetB, LINK_LOST"], tails
+    assert [line.split(" ", 1)[0] for line in lines[1:]] == ["#%d" % n for n in range(1, 8)]
+
+    # Off
+    assert w.history_lines(Rig().mgr) == ["History     : off"]
+
+    # Across the wrap: 4294967295, 0, 1, 2, all shown
+    r = Rig()
+    r.mgr.start()
+    r.set_link(w.LINK_OFF)
+    r.clock.add(10)
+    r.mgr.poll()
+    r.mgr.set_history(4)
+    r.mgr.counters["events"] = 0xFFFFFFFE
+    two_events(r)
+    two_events(r)
+    lines = w.history_lines(r.mgr)
+    assert lines[0] == "History     : 4 of 2 events"
+    assert [line.split(" ", 1)[0] for line in lines[1:]] == ["#4294967295", "#0", "#1", "#2"]
+
+    # The longest line, whole: the entry made so, the clock moved on
+    r.mgr.set_history(1)
+    r.mgr.counters["events"] = 0xFFFFFFFE
+    r.mgr.stop()
+    r.clock.add(100)
+    r.mgr.poll()
+    entry = r.mgr._history[0]
+    entry.update({"id": w.EVENT_FAILED, "reason": w.RECOVERY_TIMEOUT, "raw": -2147483648,
+                  "retry_ms": 4294967295, "ssid": "x" * 32, "bssid": None,
+                  "at_ms": r.mgr._clock_at(r.clock.now()) - 4294967295999})
+    lines = w.history_lines(r.mgr)
+    assert lines[1] == ("#4294967295 4294967295.9 s ago: FAILED " + "x" * 32 +
+                        ", RECOVERY_TIMEOUT (code -2147483648), retry in 4294967.2 s"), lines
+    assert len(lines[1]) == 130
 
 
 def test_C07_status_bssid():
