@@ -86,7 +86,7 @@ static owlink_result_t owlink_give(const owlink_t *m, owlink_result_t result)
 }
 
 /* The poller's take: a failure is counted; a success stores the failures and the health
- * probes counted since (counters are written under the lock). */
+ * probes counted since, and a reset on proven traffic (written under the lock). */
 static bool owlink_poller_lock(owlink_t *m)
 {
   bool held = owlink_lock(m);
@@ -101,6 +101,11 @@ static bool owlink_poller_lock(owlink_t *m)
     m->probe_failures_unsaved = 0U;
     m->counters.probes_skipped += m->probes_skipped_unsaved;
     m->probes_skipped_unsaved = 0U;
+    if (m->cooldown_reset_unsaved)
+    {
+      owlink_select_reset(m, m->cooldown_reset_network, false);
+      m->cooldown_reset_unsaved = false;
+    }
   }
   else
   {
@@ -329,6 +334,7 @@ static void owlink_swap_networks_locked(owlink_t *m)
     m->has_failure_network = false;
     m->has_last = false;
     owlink_select_new_round(m);
+    owlink_select_clear(m); /* the indices change */
     m->change_pending = false;
   }
 }
@@ -371,6 +377,7 @@ static void owlink_account_locked(owlink_t *m, owlink_state_t from,
     owlink_health_enter(m, now);
     owlink_select_new_round(m);
     owlink_select_mark(m, m->network_index);
+    owlink_select_reset(m, m->network_index, true);
     m->has_last = true;
     m->last_connected = m->network_index;
     m->counters.has_connected = true;
@@ -403,14 +410,28 @@ static void owlink_account_locked(owlink_t *m, owlink_state_t from,
     m->counters.failures_by_reason[reason]++;
     m->has_failure_network = true;
     m->failure_network = m->network_index;
+    if (owlink_select_count_failure(m, from, reason, owlink_reason_is_restartable(reason), now))
+    {
+      m->counters.cooldowns++;
+    }
     if (owlink_select_rounds(m))
     {
       /* In rounds the next join chooses (owlink_select.c): list order would go on from
-       * order_next, and a failure after a connection (not NO_TRAFFIC) retries this network. */
-      m->order_next = ((from == OWLINK_STATE_JOINING) || (reason == OWLINK_REASON_NO_TRAFFIC))
-                          ? (uint8_t)(((uint32_t)m->network_index + 1U) %
-                                      (uint32_t)m->network_count)
-                          : m->network_index;
+       * order_next, and a failure after a connection (not NO_TRAFFIC) retries this network.
+       * STARTING's and SCANNING's leave order_next. */
+      if ((from == OWLINK_STATE_JOINING) || (reason == OWLINK_REASON_NO_TRAFFIC))
+      {
+        m->order_next =
+            (uint8_t)(((uint32_t)m->network_index + 1U) % (uint32_t)m->network_count);
+      }
+      else if ((from == OWLINK_STATE_CONNECTED) || (from == OWLINK_STATE_RECOVERING))
+      {
+        m->order_next = m->network_index;
+      }
+      else
+      {
+        /* Not a join's failure: list order stays where it was. */
+      }
       m->plain_retry = ((from == OWLINK_STATE_CONNECTED) ||
                         (from == OWLINK_STATE_RECOVERING)) &&
                        (reason != OWLINK_REASON_NO_TRAFFIC);
@@ -431,6 +452,7 @@ static void owlink_account_locked(owlink_t *m, owlink_state_t from,
     m->counters.radio_restarts++;
     m->restartable_failures = 0U;
     owlink_select_new_round(m);
+    owlink_select_restart_clear(m); /* a hung driver's timeouts say little about the networks */
     break;
   case OWLINK_EVENT_INTERFACE_OFF:
     owlink_select_new_round(m);
@@ -443,6 +465,7 @@ static void owlink_account_locked(owlink_t *m, owlink_state_t from,
     m->traffic_unproven = false;
     m->network_index = 0U;
     m->order_next = 0U;
+    owlink_select_clear(m);
     owlink_swap_networks_locked(m);
     break;
   case OWLINK_EVENT_STARTED:
@@ -590,12 +613,12 @@ static void owlink_leave(const owlink_t *m)
  * could not start is a driver error. When JOINING's commit fails, a join that couldn't start
  * leaves its leave() and FAILED owed to the retry (pending_then_driver_error), so no FAILED is
  * ever committed without its JOINING. */
-static void owlink_begin_join(owlink_t *m)
+static void owlink_begin_join(owlink_t *m, uint64_t now)
 {
   const owlink_network_t *network;
   bool started;
 
-  m->join_index = owlink_select_next(m); /* also the join's target: a pin, or the scan's */
+  m->join_index = owlink_select_next(m, now); /* also its target: a pin, or the scan's */
   network = owlink_network(m, m->join_index);
   if (m->join_has_bssid && (m->port.join_bssid != NULL))
   {
@@ -652,12 +675,12 @@ static bool owlink_retry_commit(owlink_t *m)
 /* A join is due: a scan first when the policy wants one and the port starts it (SCANNING),
  * else the join of the network chosen now. A scan that couldn't start leaves the round in
  * list order. */
-static void owlink_join_or_scan(owlink_t *m)
+static void owlink_join_or_scan(owlink_t *m, uint64_t now)
 {
-  owlink_select_prepare(m);
-  if (!owlink_select_wants_scan(m))
+  owlink_select_prepare(m, now);
+  if (!owlink_select_wants_scan(m, now))
   {
-    owlink_begin_join(m);
+    owlink_begin_join(m, now);
   }
   else if (m->port.scan_start(m->port.ctx))
   {
@@ -666,7 +689,7 @@ static void owlink_join_or_scan(owlink_t *m)
   else
   {
     m->round_scan = OWLINK_ROUND_SCAN_UNUSED;
-    owlink_begin_join(m);
+    owlink_begin_join(m, now);
   }
 }
 
@@ -706,7 +729,7 @@ static bool owlink_step_starting(owlink_t *m, uint64_t now)
   }
   else if (link.link != OWLINK_LINK_OFF)
   {
-    owlink_join_or_scan(m);
+    owlink_join_or_scan(m, now);
   }
   else if (elapsed >= m->cfg.start_timeout_ms)
   {
@@ -773,7 +796,8 @@ static uint8_t owlink_take_traffic_report(owlink_t *m)
 }
 
 /* Traffic proven on this connection (the application's OK, or a health probe's): after a
- * NO_TRAFFIC failure the escalation starts over, and the failed probes count from 0. */
+ * NO_TRAFFIC failure the escalation starts over, and the failed probes count from 0. The
+ * network's cooldown slot is reset at the poller's next take. */
 static void owlink_traffic_proven(owlink_t *m)
 {
   if (m->traffic_unproven)
@@ -782,6 +806,11 @@ static void owlink_traffic_proven(owlink_t *m)
     m->restartable_failures = 0U;
   }
   m->probe_fail_count = 0U;
+  if (m->cfg.cooldown_ms != 0U)
+  {
+    m->cooldown_reset_unsaved = true;
+    m->cooldown_reset_network = m->network_index;
+  }
 }
 
 static void owlink_step_connected(owlink_t *m, uint64_t now)
@@ -908,7 +937,7 @@ static bool owlink_step_backoff(owlink_t *m, uint64_t now)
       }
       else
       {
-        owlink_join_or_scan(m);
+        owlink_join_or_scan(m, now);
       }
     }
   }
@@ -935,13 +964,13 @@ static void owlink_step_scanning(owlink_t *m, uint64_t now)
     if (scan == OWLINK_SCAN_DONE)
     {
       m->round_scan = OWLINK_ROUND_SCAN_DONE;
-      owlink_begin_join(m);
+      owlink_begin_join(m, now);
     }
     else if ((scan == OWLINK_SCAN_FAILED) ||
              (owlink_in_state(m, now) >= m->cfg.scan_timeout_ms))
     {
       m->round_scan = OWLINK_ROUND_SCAN_UNUSED;
-      owlink_begin_join(m);
+      owlink_begin_join(m, now);
     }
     else
     {
@@ -1164,8 +1193,9 @@ static owlink_result_t owlink_check_port(const owlink_port_t *port)
 }
 
 /* No zero period, timeout or backoff base, a base at most the maximum, a jitter of at most
- * 100 %, a known policy, a scan timeout with a policy that scans, and with health on a probe
- * timeout below the period and at least one failure (else OWLINK_ERR_CONFIG). */
+ * 100 %, a known policy, a scan timeout with a policy that scans, with health on a probe
+ * timeout below the period and at least one failure, and with cooldowns on at least one
+ * failure (else OWLINK_ERR_CONFIG). */
 static owlink_result_t owlink_check_config(const owlink_config_t *cfg)
 {
   owlink_result_t result = OWLINK_ERR_CONFIG;
@@ -1180,7 +1210,8 @@ static owlink_result_t owlink_check_config(const owlink_config_t *cfg)
       (cfg->join_timeout_ms != 0U) && (cfg->recovery_timeout_ms != 0U) &&
       (cfg->backoff_base_ms != 0U) && (cfg->backoff_base_ms <= cfg->backoff_max_ms) &&
       (cfg->jitter_pct <= 100U) && (cfg->select < (uint8_t)OWLINK_SELECT_COUNT) &&
-      (!scans || (cfg->scan_timeout_ms != 0U)) && health_ok)
+      (!scans || (cfg->scan_timeout_ms != 0U)) && health_ok &&
+      ((cfg->cooldown_ms == 0U) || (cfg->cooldown_failures != 0U)))
   {
     result = OWLINK_OK;
   }
@@ -1272,6 +1303,8 @@ owlink_result_t owlink_config_defaults(owlink_config_t *cfg)
     cfg->health_failures = 2U;
     (void)memset(cfg->health_target, 0, sizeof(cfg->health_target));
     cfg->scan_bssid = false;
+    cfg->cooldown_ms = 0U;
+    cfg->cooldown_failures = 3U;
     result = OWLINK_OK;
   }
 
@@ -1331,6 +1364,7 @@ static owlink_result_t owlink_init_manager(owlink_t *m, const owlink_port_t *por
     m->networks = networks;
     m->bssids = bssids;
     m->network_count = (uint8_t)count;
+    owlink_select_slots_init(m); /* the memset left eight slots naming network 0 */
     m->state = OWLINK_STATE_IDLE;
     m->tick_ms = owlink_now(m); /* the clock starts at 0, in IDLE */
     m->initialised = true;
@@ -1625,6 +1659,9 @@ owlink_result_t owlink_get_status(const owlink_t *m, owlink_status_t *out)
     }
     if (result == OWLINK_OK)
     {
+      uint64_t cooling_until[OWLINK_COOLDOWN_SLOTS];
+      uint8_t s;
+
       out->state = m->state;
       out->has_failure = m->has_failure;
       out->last_reason = m->last_reason;
@@ -1640,6 +1677,11 @@ owlink_result_t owlink_get_status(const owlink_t *m, owlink_status_t *out)
       out->network_change_pending = m->change_pending;
       out->connection = (m->state == OWLINK_STATE_CONNECTED) ? m->connection : 0U;
       out->health_on = (m->cfg.health_period_ms != 0U);
+      out->cooldown_on = (m->cfg.cooldown_ms != 0U);
+      for (s = 0U; s < OWLINK_COOLDOWN_SLOTS; s++)
+      {
+        cooling_until[s] = m->cooldown[s].cooling ? m->cooldown[s].until_ms : 0U;
+      }
       tick_ms = m->tick_ms;
       clock_ms = m->clock_ms;
       state_ms = m->state_ms;
@@ -1656,6 +1698,13 @@ owlink_result_t owlink_get_status(const owlink_t *m, owlink_status_t *out)
       if (out->state == OWLINK_STATE_BACKOFF)
       {
         out->next_retry_ms = (elapsed >= backoff_ms) ? 0U : (uint32_t)(backoff_ms - elapsed);
+      }
+      for (s = 0U; s < OWLINK_COOLDOWN_SLOTS; s++)
+      {
+        if (cooling_until[s] > now)
+        {
+          out->networks_cooling++;
+        }
       }
     }
   }
@@ -1704,6 +1753,63 @@ owlink_result_t owlink_get_scan_entry(const owlink_t *m, uint16_t index, owlink_
     else
     {
       out->ssid[OWLINK_SSID_MAX_LEN] = '\0'; /* terminated, whatever the port wrote */
+    }
+  }
+
+  return result;
+}
+
+owlink_result_t owlink_get_network_state(const owlink_t *m, size_t index,
+                                         owlink_network_state_t *out)
+{
+  owlink_result_t result = OWLINK_ERR_NULL;
+
+  if (out != NULL)
+  {
+    (void)memset(out, 0, sizeof(*out));
+    result = owlink_check_manager(m);
+    if (result == OWLINK_OK)
+    {
+      result = owlink_take(m);
+    }
+    if (result == OWLINK_OK)
+    {
+      /* The slot and the clock copied under the lock (the list can change, so the index is
+       * checked here); the time left worked out after the give, as owlink_get_status() does. */
+      bool in_list = index < (size_t)m->network_count;
+      owlink_cooldown_slot_t slot;
+      uint32_t tick_ms = m->tick_ms;
+      uint64_t clock_ms = m->clock_ms;
+
+      (void)memset(&slot, 0, sizeof(slot));
+      if (in_list)
+      {
+        uint8_t s = owlink_select_slot_of(m->cooldown, (uint8_t)index);
+
+        if (s < OWLINK_COOLDOWN_SLOTS)
+        {
+          slot = m->cooldown[s];
+        }
+      }
+      else
+      {
+        result = OWLINK_ERR_NO_ENTRY;
+      }
+      result = owlink_give(m, result); /* OWLINK_ERR_UNLOCK: filled below when in the list */
+
+      if (in_list)
+      {
+        uint64_t now = clock_ms + (uint64_t)owlink_since(owlink_now(m), tick_ms);
+
+        out->failures = slot.failures;
+        out->cooling = slot.cooling && (slot.until_ms > now);
+        if (out->cooling)
+        {
+          uint64_t left = slot.until_ms - now;
+
+          out->cooldown_left_ms = (left > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)left;
+        }
+      }
     }
   }
 

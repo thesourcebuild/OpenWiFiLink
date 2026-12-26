@@ -93,6 +93,12 @@ static bool s_join_pinned[MAX_JOINS];
 static uint8_t s_join_bssid[MAX_JOINS][6];
 static uint8_t s_join_channel[MAX_JOINS];
 static bool s_info_bssid; /* fp_info() reports the BSSID 02:11:22:33:44:55 */
+static uint32_t s_join_at[MAX_JOINS]; /* the fake clock at each join */
+/* S46 on: the link reads FAILED with s_fail_why[i] while the latest join went to s_fail_ssid[i]
+ * (fail_joins_to()); otherwise it reads s_link. */
+#define MAX_FAIL 4
+static const char *s_fail_ssid[MAX_FAIL];
+static owlink_reason_t s_fail_why[MAX_FAIL];
 
 static owlink_t s_mgr;
 static uint32_t s_clock;
@@ -176,6 +182,7 @@ static bool fp_join(void *ctx, const char *ssid, const char *password)
                    (password != NULL) ? password : "");
     s_join_open[s_calls_join] = (password == NULL);
     s_join_pinned[s_calls_join] = false;
+    s_join_at[s_calls_join] = s_clock;
   }
   s_calls_join++;
   log_add("join;");
@@ -236,6 +243,20 @@ static void fp_link_status(void *ctx, owlink_link_status_t *out)
   port_call();
   s_calls_link++;
   *out = s_link;
+  if ((s_calls_join > 0) && (s_calls_join <= MAX_JOINS))
+  {
+    int i;
+
+    for (i = 0; i < MAX_FAIL; i++)
+    {
+      if ((s_fail_ssid[i] != NULL) && (strcmp(s_join_ssid[s_calls_join - 1], s_fail_ssid[i]) == 0))
+      {
+        out->link = OWLINK_LINK_FAILED;
+        out->reason = s_fail_why[i];
+        out->raw = 201;
+      }
+    }
+  }
   if (s_report_in_link &&
       (owlink_report_no_traffic(&s_mgr, s_mgr.connection + 1U) == OWLINK_OK))
   {
@@ -596,6 +617,7 @@ static void reset_at(const owlink_config_t *cfg, uint32_t clock)
   s_probe_start_ms = 0U;
   s_probe_failures_at_failed = 0U;
   s_info_bssid = false;
+  memset((void *)s_fail_ssid, 0, sizeof(s_fail_ssid));
   ASSERT_EQ(owlink_init(&s_mgr, &port, cfg, "TestNet", "secret-pass"), OWLINK_OK);
   after_init();
 }
@@ -2226,8 +2248,12 @@ static void test_S20_init_and_config(void)
                 cfg.health_target[3],
             0);
   ASSERT_FALSE(cfg.scan_bssid);
+  ASSERT_EQ(cfg.cooldown_ms, 0);
+  ASSERT_EQ(cfg.cooldown_failures, 3);
 
   ASSERT_EQ(owlink_init(&m, &port, NULL, "TestNet", NULL), OWLINK_OK);
+  ASSERT_EQ(m.cfg.cooldown_ms, 0);
+  ASSERT_EQ(m.cfg.cooldown_failures, 3);
   ASSERT_EQ(m.cfg.poll_period_ms, cfg.poll_period_ms);
   ASSERT_EQ(m.cfg.start_timeout_ms, cfg.start_timeout_ms);
   ASSERT_EQ(m.cfg.join_timeout_ms, cfg.join_timeout_ms);
@@ -5059,8 +5085,875 @@ static void test_S45_scan_chosen_ap(void)
   ASSERT_LOCKING();
 }
 
+/*=======================================================================================
+ * Cooldown helpers (S33, S46 on)
+ *=======================================================================================*/
+
+static const owlink_network_t s_four[4] = {
+    {"NetA", "pass-a"}, {"NetB", "pass-b"}, {"NetC", NULL}, {"NetD", "pass-d"}};
+static const owlink_network_t s_ten[10] = {
+    {"N0", "pass-0"}, {"N1", "pass-1"}, {"N2", "pass-2"}, {"N3", "pass-3"}, {"N4", "pass-4"},
+    {"N5", "pass-5"}, {"N6", "pass-6"}, {"N7", "pass-7"}, {"N8", "pass-8"}, {"N9", "pass-9"}};
+
+/* Cooldowns of @p ms after @p failures, with @p select; a fixed 1 s backoff, no restarts. */
+static owlink_config_t cooldown_cfg(owlink_select_t select, uint32_t ms, uint8_t failures)
+{
+  owlink_config_t cfg;
+
+  ASSERT_EQ(owlink_config_defaults(&cfg), OWLINK_OK);
+  cfg.select = (uint8_t)select;
+  cfg.cooldown_ms = ms;
+  cfg.cooldown_failures = failures;
+  cfg.backoff_max_ms = 1000U;
+  cfg.jitter_pct = 0U;
+  cfg.restart_after_failures = 0U;
+  return cfg;
+}
+
+/* Joins to @p ssid read FAILED with @p reason from now on (OWLINK_REASON_NONE: no longer). */
+static void fail_joins_to(const char *ssid, owlink_reason_t reason)
+{
+  int slot = -1;
+  int i;
+
+  for (i = 0; i < MAX_FAIL; i++)
+  {
+    if ((s_fail_ssid[i] != NULL) && (strcmp(s_fail_ssid[i], ssid) == 0))
+    {
+      s_fail_ssid[i] = NULL;
+    }
+  }
+  for (i = 0; (i < MAX_FAIL) && (slot < 0) && (reason != OWLINK_REASON_NONE); i++)
+  {
+    if (s_fail_ssid[i] == NULL)
+    {
+      slot = i;
+    }
+  }
+  if (slot >= 0)
+  {
+    s_fail_ssid[slot] = ssid;
+    s_fail_why[slot] = reason;
+  }
+  ASSERT_TRUE((slot >= 0) || (reason == OWLINK_REASON_NONE));
+}
+
+/* start() with every join failing (AP_NOT_FOUND): the first join has started and failed. */
+static void join_failing(void)
+{
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  set_link(OWLINK_LINK_FAILED, OWLINK_REASON_AP_NOT_FOUND, 201);
+  advance(100U);
+  ASSERT_EQ(last_event()->id, OWLINK_EVENT_FAILED);
+}
+
+/* Network @p index's failures and cooldown, read through the API. */
+static owlink_network_state_t net_state(size_t index)
+{
+  owlink_network_state_t ns;
+
+  ASSERT_EQ(owlink_get_network_state(&s_mgr, index, &ns), OWLINK_OK);
+  return ns;
+}
+
+/*=======================================================================================
+ * Cooldowns
+ *=======================================================================================*/
+
+/* Advance the fake clock by @p ms, then one owlink_poll(). */
+static void poll_after(uint32_t ms)
+{
+  s_clock += ms;
+  (void)owlink_poll(&s_mgr);
+}
+
+/* Poll 10 ms apart until the next join has started (its JOINING committed unless the take
+ * failed), and no further. */
+static void poll_until_join(void)
+{
+  int joins = s_calls_join;
+  int guard = 0;
+
+  while ((s_calls_join == joins) && (guard < 100000))
+  {
+    poll_after(10U);
+    guard++;
+  }
+  ASSERT_TRUE(s_calls_join > joins);
+}
+
+/* Run until the manager is in @p st (bounded). */
+static void run_until_state(owlink_state_t st)
+{
+  int guard = 0;
+
+  while ((state() != st) && (guard < 10000))
+  {
+    advance(10U);
+    guard++;
+  }
+  ASSERT_EQ(state(), st);
+}
+
+/* Joins @p from to @p from + @p n - 1 went to @p ssids, in order. */
+static void check_joins(int from, const char *const *ssids, int n)
+{
+  int k;
+
+  for (k = 0; k < n; k++)
+  {
+    ASSERT_TRUE(joined(from + k, ssids[k]));
+  }
+}
+
+/* report_no_traffic() on the current connection, then the poll that rejoins: FAILED. */
+static void no_traffic_now(void)
+{
+  ASSERT_EQ(owlink_report_no_traffic(&s_mgr, status().connection), OWLINK_OK);
+  advance(60U);
+  ASSERT_EQ(last_event()->reason, OWLINK_REASON_NO_TRAFFIC);
+}
+
+static void test_S46_cooldown(void)
+{
+  static const owlink_network_t two[2] = {{"NetA", "pass-a"}, {"NetB", "pass-b"}};
+  static const char *const first5[5] = {"NetA", "NetB", "NetC", "NetA", "NetB"};
+  static const char *const cba[9] = {"NetC", "NetB", "NetA", "NetC", "NetB",
+                                     "NetA", "NetC", "NetB", "NetA"};
+  static const char *const s29_order[6] = {"NetA", "NetB", "NetC", "NetA", "NetB", "NetC"};
+  static const char *const strongest[5] = {"NetC", "NetB", "NetA", "NetD", "NetB"};
+  static const char *const seen[5] = {"NetB", "NetC", "NetA", "NetD", "NetC"};
+  owlink_config_t cfg;
+  owlink_port_t port;
+  owlink_network_state_t ns;
+  uint32_t end;
+  bool a_again;
+  int i;
+  int k;
+
+  /* NetA not found, NetB and NetC unable to start (DRIVER_ERROR, which doesn't count): after
+   * two failed joins NetA cools, and the rounds skip it until its cooldown ends. */
+  cfg = cooldown_cfg(OWLINK_SELECT_ORDER, 10000U, 2U);
+  reset_networks(&cfg, s_three, 3U);
+  fail_joins_to("NetA", OWLINK_REASON_AP_NOT_FOUND);
+  fail_joins_to("NetB", OWLINK_REASON_DRIVER_ERROR);
+  fail_joins_to("NetC", OWLINK_REASON_DRIVER_ERROR);
+  join_now();
+  run_until_join();
+  ns = net_state(0U);
+  ASSERT_EQ(ns.failures, 1);
+  ASSERT_FALSE(ns.cooling);
+  ASSERT_EQ(ns.cooldown_left_ms, 0);
+  run_until_join();
+  run_until_join();
+  run_until_join();
+  check_joins(0, first5, 5);
+  ns = net_state(0U);
+  ASSERT_EQ(ns.failures, 0);
+  ASSERT_TRUE(ns.cooling);
+  ASSERT_TRUE((ns.cooldown_left_ms > 0U) && (ns.cooldown_left_ms <= 10000U));
+  end = s_clock + ns.cooldown_left_ms;
+  ASSERT_EQ(net_state(1U).failures, 0);
+  ASSERT_EQ(net_state(2U).failures, 0);
+  ASSERT_EQ(status().counters.cooldowns, 1);
+  ASSERT_EQ(status().networks_cooling, 1);
+  ASSERT_TRUE(status().cooldown_on);
+  a_again = false;
+  for (i = 0; (i < 30) && !a_again; i++)
+  {
+    run_until_join();
+    k = s_calls_join - 1;
+    if (joined(k, "NetA"))
+    {
+      a_again = true;
+      ASSERT_TRUE(s_join_at[k] >= end);        /* not while it cools */
+      ASSERT_TRUE(s_join_at[k] < end + 4000U); /* within the round after it */
+    }
+  }
+  ASSERT_TRUE(a_again);
+  ASSERT_LOCKING();
+
+  /* CONNECTED clears a network's count; LINK_LOST doesn't count; NO_TRAFFIC does. A hollow
+   * NetA (NO_TRAFFIC) keeps its count over its next CONNECTED, even after NetB proved traffic;
+   * an OK report on NetA then clears it. */
+  cfg = cooldown_cfg(OWLINK_SELECT_ORDER, 600000U, 3U);
+  reset_networks(&cfg, two, 2U);
+  fail_joins_to("NetA", OWLINK_REASON_AP_NOT_FOUND);
+  fail_joins_to("NetB", OWLINK_REASON_AP_NOT_FOUND);
+  join_now();
+  run_until_join();
+  run_until_join();
+  ASSERT_EQ(net_state(0U).failures, 1);
+  ASSERT_EQ(net_state(1U).failures, 1);
+  fail_joins_to("NetA", OWLINK_REASON_NONE);
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(net_state(0U).failures, 0);
+  ASSERT_EQ(net_state(1U).failures, 1);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(last_event()->reason, OWLINK_REASON_LINK_LOST);
+  ASSERT_EQ(net_state(0U).failures, 0);
+  run_until_join();
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  no_traffic_now();
+  ASSERT_EQ(net_state(0U).failures, 1);
+  fail_joins_to("NetB", OWLINK_REASON_NONE);
+  run_until_join();
+  ASSERT_TRUE(joined(s_calls_join - 1, "NetB"));
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(net_state(1U).failures, 0);
+  ASSERT_EQ(owlink_report_traffic_ok(&s_mgr, status().connection), OWLINK_OK);
+  advance(200U);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  fail_joins_to("NetB", OWLINK_REASON_DRIVER_ERROR);
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  run_until_join();
+  ASSERT_TRUE(joined(s_calls_join - 1, "NetB")); /* the plain retry */
+  run_until_join();
+  ASSERT_TRUE(joined(s_calls_join - 1, "NetA"));
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(net_state(0U).failures, 1); /* unproven: kept */
+  ASSERT_EQ(owlink_report_traffic_ok(&s_mgr, status().connection), OWLINK_OK);
+  advance(200U);
+  ASSERT_EQ(net_state(0U).failures, 0);
+  ASSERT_LOCKING();
+
+  /* An answered health probe clears the count too. */
+  cfg = health_cfg();
+  cfg.cooldown_ms = 600000U;
+  port = probe_port();
+  reset(NULL);
+  ASSERT_EQ(owlink_init_networks(&s_mgr, &port, &cfg, two, 2U), OWLINK_OK);
+  after_init();
+  fail_joins_to("NetB", OWLINK_REASON_DRIVER_ERROR);
+  connect_now();
+  no_traffic_now();
+  run_until_join();
+  run_until_join();
+  ASSERT_TRUE(joined(2, "NetA"));
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(net_state(0U).failures, 1);
+  s_probe_read = OWLINK_PROBE_OK;
+  run_until_probe(1);
+  advance(200U);
+  ASSERT_EQ(net_state(0U).failures, 0);
+  ASSERT_LOCKING();
+
+  /* Every network cooling: each tried once per round, the soonest-ending first (C, B, A, the
+   * order they first failed in: STRONGEST's), with no scan (none available to rank). */
+  cfg = cooldown_cfg(OWLINK_SELECT_STRONGEST, 600000U, 1U);
+  reset_scan(&cfg, s_three, 3U);
+  scan_add("NetA", -70);
+  scan_add("NetB", -60);
+  scan_add("NetC", -50);
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  set_link(OWLINK_LINK_FAILED, OWLINK_REASON_AP_NOT_FOUND, 201);
+  for (k = 0; k < 9; k++)
+  {
+    run_until_join();
+  }
+  check_joins(0, cba, 9);
+  ASSERT_EQ(s_calls_scan_start, 1);
+  ASSERT_EQ(status().counters.cooldowns, 8);
+  ASSERT_EQ(status().networks_cooling, 3);
+
+  /* Every network cooling, the soonest one's join failing uncounted (DRIVER_ERROR, so its
+   * cooldown still ends first): tried once in the round, then the next soonest. */
+  cfg = cooldown_cfg(OWLINK_SELECT_ORDER, 600000U, 1U);
+  reset_networks(&cfg, s_three, 3U);
+  join_failing();
+  run_until_join();
+  run_until_join();
+  fail_joins_to("NetA", OWLINK_REASON_DRIVER_ERROR);
+  run_until_join();
+  ASSERT_EQ(status().networks_cooling, 3);
+  ASSERT_TRUE(joined(3, "NetA"));
+  run_until_join();
+  ASSERT_TRUE(joined(4, "NetB"));
+  ASSERT_LOCKING();
+
+  /* stop() clears every network's count and cooldown (the counters stay); so does a change of
+   * networks, running or in IDLE. */
+  cfg = cooldown_cfg(OWLINK_SELECT_ORDER, 600000U, 1U);
+  reset_networks(&cfg, s_three, 3U);
+  join_failing();
+  run_until_join();
+  ASSERT_TRUE(net_state(0U).cooling);
+  ASSERT_EQ(owlink_stop(&s_mgr), OWLINK_OK);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_IDLE);
+  ASSERT_FALSE(net_state(0U).cooling);
+  ASSERT_EQ(status().networks_cooling, 0);
+  ASSERT_EQ(status().counters.cooldowns, 1);
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  run_until_join();
+  advance(100U);
+  ASSERT_TRUE(net_state(0U).cooling);
+  set_link(OWLINK_LINK_OFF, OWLINK_REASON_NONE, 0);
+  run_until_state(OWLINK_STATE_STARTING);
+  ASSERT_TRUE(net_state(0U).cooling);
+  ASSERT_EQ(owlink_set_networks(&s_mgr, s_three, 3U), OWLINK_OK);
+  advance(60U);
+  ASSERT_EQ(count_events(OWLINK_EVENT_NETWORK_CHANGED), 1);
+  ASSERT_FALSE(net_state(0U).cooling);
+  ASSERT_EQ(status().networks_cooling, 0);
+  ASSERT_EQ(owlink_stop(&s_mgr), OWLINK_OK);
+  advance(60U);
+  ASSERT_EQ(owlink_set_networks(&s_mgr, two, 2U), OWLINK_OK);
+  advance(60U);
+  ASSERT_EQ(status().network_count, 2);
+  ASSERT_FALSE(net_state(0U).cooling);
+  ASSERT_LOCKING();
+
+  /* A hung driver: NetA, NetB, NetA, NetB, NetA all time out, NetA cools at its third; the
+   * radio restart clears both (restartable failures), cooldown included. */
+  cfg = cooldown_cfg(OWLINK_SELECT_ORDER, 600000U, 3U);
+  cfg.join_timeout_ms = 1000U;
+  cfg.restart_after_failures = 5U;
+  reset_networks(&cfg, two, 2U);
+  join_now();
+  set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 1);
+  run_failures(5U);
+  ASSERT_TRUE(net_state(0U).cooling);
+  ASSERT_EQ(net_state(1U).failures, 2);
+  ASSERT_EQ(status().networks_cooling, 1);
+  run_restarts(1);
+  ns = net_state(0U);
+  ASSERT_EQ(ns.failures, 0);
+  ASSERT_FALSE(ns.cooling);
+  ASSERT_EQ(net_state(1U).failures, 0);
+  ASSERT_EQ(status().networks_cooling, 0);
+
+  /* NetA's password is wrong (AUTH_FAILED), NetB to NetD time out: the restart after the fifth
+   * timeout keeps NetA's two failures, and NetA cools at its third. */
+  reset_networks(&cfg, s_four, 4U);
+  fail_joins_to("NetA", OWLINK_REASON_AUTH_FAILED);
+  join_now();
+  set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 1);
+  run_restarts(1);
+  ASSERT_EQ(status().counters.failures, 7);
+  ASSERT_EQ(net_state(0U).failures, 2);
+  ASSERT_FALSE(net_state(0U).cooling);
+  ASSERT_EQ(net_state(1U).failures, 0);
+  ASSERT_EQ(net_state(2U).failures, 0);
+  ASSERT_EQ(net_state(3U).failures, 0);
+  run_failures(2U);
+  ASSERT_TRUE(joined(7, "NetD"));
+  ASSERT_TRUE(joined(8, "NetA"));
+  ASSERT_TRUE(net_state(0U).cooling);
+  ASSERT_LOCKING();
+
+  /* ORDER with cooldowns (in rounds), a radio restart, then STARTING's timeout: the next join is
+   * the one without cooldowns (NetC), also with prefer_last: STARTING's failure leaves the order
+   * where the last join left it. */
+  for (i = 0; i < 3; i++)
+  {
+    cfg = policy(OWLINK_SELECT_ORDER, i == 2);
+    cfg.join_timeout_ms = 1000U;
+    cfg.cooldown_ms = (i == 0) ? 0U : 600000U;
+    reset_networks(&cfg, s_three, 3U);
+    join_now();
+    set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 1);
+    run_failures(5U);
+    set_link(OWLINK_LINK_OFF, OWLINK_REASON_NONE, 0);
+    run_failures(1U);
+    ASSERT_EQ(s_calls_restart, 1);
+    ASSERT_EQ(status().counters.failures_by_reason[OWLINK_REASON_DRIVER_ERROR], 1);
+    set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 1);
+    run_until_join();
+    ASSERT_EQ(s_calls_join, 6);
+    ASSERT_TRUE(joined(5, "NetC"));
+  }
+
+  /* STRONGEST: the interface off during a scan, then a scan that fails: list order goes on
+   * from the last join (NetA failed: NetB next), not from the network it was on. */
+  cfg = policy(OWLINK_SELECT_STRONGEST, false);
+  reset_scan(&cfg, s_three, 3U);
+  scan_add("NetB", -50);
+  scan_add("NetC", -60);
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  set_link(OWLINK_LINK_FAILED, OWLINK_REASON_AP_NOT_FOUND, 201);
+  run_until_join();
+  run_until_join();
+  run_until_join();
+  ASSERT_TRUE(joined(2, "NetA"));
+  s_scan_poll = OWLINK_SCAN_RUNNING;
+  run_until_state(OWLINK_STATE_SCANNING);
+  set_link(OWLINK_LINK_OFF, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_BACKOFF);
+  ASSERT_EQ(last_event()->reason, OWLINK_REASON_DRIVER_ERROR);
+  set_link(OWLINK_LINK_FAILED, OWLINK_REASON_AP_NOT_FOUND, 201);
+  s_scan_poll = OWLINK_SCAN_FAILED;
+  run_until_join();
+  ASSERT_EQ(s_calls_scan_start, 3);
+  ASSERT_TRUE(joined(3, "NetB"));
+
+  /* ORDER with cooldowns and nothing cooling: S29's order; the status shows the latest tried. */
+  cfg = policy(OWLINK_SELECT_ORDER, false);
+  cfg.join_timeout_ms = 1000U;
+  cfg.cooldown_ms = 600000U;
+  cfg.cooldown_failures = 10U;
+  reset_networks(&cfg, s_three, 3U);
+  join_now();
+  set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 1);
+  run_failures(1U);
+  ASSERT_TRUE(ssid_is(status().ssid, "NetA"));
+  run_failures(4U);
+  run_restarts(1);
+  run_until_join();
+  ASSERT_EQ(s_calls_join, 6);
+  check_joins(0, s29_order, 6);
+  ASSERT_LOCKING();
+
+  /* prefer_last with the last connected network cooling: skipped, and the scan isn't skipped
+   * for it (a scan, then NetB, the strongest available). */
+  cfg = cooldown_cfg(OWLINK_SELECT_STRONGEST, 600000U, 1U);
+  cfg.prefer_last = true;
+  reset_scan(&cfg, s_three, 3U);
+  scan_add("NetA", -70);
+  scan_add("NetB", -60);
+  scan_add("NetC", -50);
+  fail_joins_to("NetA", OWLINK_REASON_DRIVER_ERROR);
+  fail_joins_to("NetB", OWLINK_REASON_DRIVER_ERROR);
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  run_until_join();
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_TRUE(ssid_is(status().ssid, "NetC"));
+  no_traffic_now();
+  ASSERT_TRUE(net_state(2U).cooling);
+  run_until_join();
+  run_until_join();
+  ASSERT_EQ(s_calls_scan_start, 2);
+  run_until_join();
+  ASSERT_EQ(s_calls_scan_start, 3);
+  ASSERT_TRUE(joined(1, "NetB"));
+  ASSERT_TRUE(joined(2, "NetA"));
+  ASSERT_TRUE(joined(3, "NetB"));
+
+  /* STRONGEST with the strongest seen network cooling: the next available seen one; none seen
+   * available: the first available in list order (NetA, not NetD after the last join). */
+  cfg = cooldown_cfg(OWLINK_SELECT_STRONGEST, 600000U, 1U);
+  reset_scan(&cfg, s_four, 4U);
+  scan_add("NetB", -60);
+  scan_add("NetC", -50);
+  fail_joins_to("NetC", OWLINK_REASON_AP_NOT_FOUND);
+  fail_joins_to("NetA", OWLINK_REASON_DRIVER_ERROR);
+  fail_joins_to("NetB", OWLINK_REASON_DRIVER_ERROR);
+  fail_joins_to("NetD", OWLINK_REASON_DRIVER_ERROR);
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  for (k = 0; k < 5; k++)
+  {
+    run_until_join();
+  }
+  check_joins(0, strongest, 5);
+  ASSERT_EQ(s_calls_scan_start, 2);
+
+  /* SEEN with the earliest seen network cooling: the next seen one, as above. */
+  cfg = cooldown_cfg(OWLINK_SELECT_SEEN, 600000U, 1U);
+  reset_scan(&cfg, s_four, 4U);
+  scan_add("NetC", -50);
+  scan_add("NetB", -60);
+  fail_joins_to("NetB", OWLINK_REASON_AP_NOT_FOUND);
+  fail_joins_to("NetA", OWLINK_REASON_DRIVER_ERROR);
+  fail_joins_to("NetC", OWLINK_REASON_DRIVER_ERROR);
+  fail_joins_to("NetD", OWLINK_REASON_DRIVER_ERROR);
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  for (k = 0; k < 5; k++)
+  {
+    run_until_join();
+  }
+  check_joins(0, seen, 5);
+  ASSERT_EQ(s_calls_scan_start, 2);
+
+  /* Without scan_bssid: one network cooling, two available: a scan; two cooling: none (list
+   * order). */
+  cfg = cooldown_cfg(OWLINK_SELECT_STRONGEST, 600000U, 1U);
+  reset_scan(&cfg, s_three, 3U);
+  scan_add("NetA", -70);
+  scan_add("NetB", -60);
+  scan_add("NetC", -50);
+  fail_joins_to("NetC", OWLINK_REASON_AP_NOT_FOUND);
+  fail_joins_to("NetA", OWLINK_REASON_DRIVER_ERROR);
+  fail_joins_to("NetB", OWLINK_REASON_DRIVER_ERROR);
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  run_until_join();
+  run_until_join();
+  run_until_join();
+  fail_joins_to("NetB", OWLINK_REASON_AP_NOT_FOUND);
+  run_until_join();
+  ASSERT_EQ(s_calls_scan_start, 2);
+  ASSERT_TRUE(joined(3, "NetB"));
+  run_until_join();
+  run_until_join();
+  ASSERT_EQ(s_calls_scan_start, 2);
+  ASSERT_TRUE(joined(4, "NetA"));
+  ASSERT_TRUE(joined(5, "NetA"));
+
+  /* A plain retry ignores cooldowns: NetB, cooling and unproven, connected through the
+   * fallback, drops: its plain retry is NetB. */
+  cfg = cooldown_cfg(OWLINK_SELECT_ORDER, 600000U, 1U);
+  reset_networks(&cfg, two, 2U);
+  fail_joins_to("NetA", OWLINK_REASON_AP_NOT_FOUND);
+  join_now();
+  run_until_join();
+  set_link(OWLINK_LINK_UP, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  no_traffic_now();
+  run_until_join();
+  ASSERT_TRUE(joined(2, "NetA")); /* every network cooling: the untried one */
+  run_until_join();
+  ASSERT_TRUE(joined(3, "NetB")); /* a new round: the soonest-ending */
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_TRUE(net_state(1U).cooling);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  advance(60U);
+  run_until_join();
+  ASSERT_TRUE(joined(4, "NetB"));
+  ASSERT_TRUE(net_state(1U).cooling);
+  ASSERT_LOCKING();
+}
+
+static void test_S47_cooldown_config_and_view(void)
+{
+  static const char *const order[5] = {"NetA", "NetB", "NetC", "NetA", "NetB"};
+  static owlink_t blank; /* zero-filled: not initialised */
+  owlink_config_t cfg;
+  owlink_port_t port = fake_port();
+  owlink_network_state_t ns;
+  owlink_t m;
+  uint32_t left;
+  uint32_t end;
+  int i;
+  int s;
+
+  /* cooldown_failures 0 with cooldowns on: OWLINK_ERR_CONFIG; with them off: valid. */
+  ASSERT_EQ(owlink_config_defaults(&cfg), OWLINK_OK);
+  cfg.cooldown_ms = 1000U;
+  cfg.cooldown_failures = 0U;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "TestNet", NULL), OWLINK_ERR_CONFIG);
+  cfg.cooldown_failures = 1U;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "TestNet", NULL), OWLINK_OK);
+  cfg.cooldown_ms = 0U;
+  cfg.cooldown_failures = 0U;
+  ASSERT_EQ(owlink_init(&m, &port, &cfg, "TestNet", NULL), OWLINK_OK);
+
+  /* Cooldowns off (cooldown_failures 3, then 0): every network failing writes no slot; no
+   * cooldown, every state zero, and list order as in 0.9.1 (the status on the next network). */
+  for (i = 0; i < 2; i++)
+  {
+    ASSERT_EQ(owlink_config_defaults(&cfg), OWLINK_OK);
+    cfg.cooldown_failures = (i == 0) ? 3U : 0U;
+    reset_networks(&cfg, s_three, 3U);
+    join_failing();
+    ASSERT_TRUE(ssid_is(status().ssid, "NetB"));
+    run_failures(4U);
+    ASSERT_EQ(status().counters.failures, 5);
+    check_joins(0, order, 5);
+    ASSERT_FALSE(status().cooldown_on);
+    ASSERT_EQ(status().networks_cooling, 0);
+    ASSERT_EQ(status().counters.cooldowns, 0);
+    for (s = 0; s < 3; s++)
+    {
+      ns = net_state((size_t)s);
+      ASSERT_TRUE(all_zero(&ns, sizeof(ns)));
+    }
+    for (s = 0; s < (int)OWLINK_COOLDOWN_SLOTS; s++)
+    {
+      ASSERT_EQ(s_mgr.cooldown[s].network, 0xFF);
+    }
+  }
+
+  /* owlink_get_network_state(): out NULL first (nothing written), then *out zeroed, the
+   * manager, the lock, and under it the index (past the list: OWLINK_ERR_NO_ENTRY); a failed
+   * give: OWLINK_ERR_UNLOCK, filled when the index was in the list. */
+  cfg = cooldown_cfg(OWLINK_SELECT_ORDER, 60000U, 1U);
+  reset_networks(&cfg, s_three, 3U);
+  join_failing();
+  run_until_join();
+  ASSERT_EQ(owlink_get_network_state(&s_mgr, 0U, NULL), OWLINK_ERR_NULL);
+  memset(&ns, 0xA5, sizeof(ns));
+  ASSERT_EQ(owlink_get_network_state(NULL, 0U, &ns), OWLINK_ERR_NULL);
+  ASSERT_TRUE(all_zero(&ns, sizeof(ns)));
+  memset(&ns, 0xA5, sizeof(ns));
+  ASSERT_EQ(owlink_get_network_state(&blank, 0U, &ns), OWLINK_ERR_NOT_INIT);
+  ASSERT_TRUE(all_zero(&ns, sizeof(ns)));
+  memset(&ns, 0xA5, sizeof(ns));
+  s_lock_fail_next = true;
+  ASSERT_EQ(owlink_get_network_state(&s_mgr, 9U, &ns), OWLINK_ERR_LOCK); /* before the index */
+  ASSERT_TRUE(all_zero(&ns, sizeof(ns)));
+  memset(&ns, 0xA5, sizeof(ns));
+  ASSERT_EQ(owlink_get_network_state(&s_mgr, 3U, &ns), OWLINK_ERR_NO_ENTRY);
+  ASSERT_TRUE(all_zero(&ns, sizeof(ns)));
+  ASSERT_EQ(owlink_get_network_state(&s_mgr, 256U, &ns), OWLINK_ERR_NO_ENTRY);
+  s_lock_fail_gives = true;
+  ASSERT_EQ(owlink_get_network_state(&s_mgr, 0U, &ns), OWLINK_ERR_UNLOCK);
+  ASSERT_TRUE(ns.cooling);
+  memset(&ns, 0xA5, sizeof(ns));
+  ASSERT_EQ(owlink_get_network_state(&s_mgr, 3U, &ns), OWLINK_ERR_UNLOCK);
+  ASSERT_TRUE(all_zero(&ns, sizeof(ns)));
+  s_lock_fail_gives = false;
+  ASSERT_TRUE(net_state(0U).cooling);
+
+  /* The values (NetA failing, NetB and NetC uncounted): the time left counts down with the
+   * clock; at its end, not cooling. */
+  cfg = cooldown_cfg(OWLINK_SELECT_ORDER, 10000U, 2U);
+  reset_networks(&cfg, s_three, 3U);
+  fail_joins_to("NetA", OWLINK_REASON_AP_NOT_FOUND);
+  fail_joins_to("NetB", OWLINK_REASON_DRIVER_ERROR);
+  fail_joins_to("NetC", OWLINK_REASON_DRIVER_ERROR);
+  join_now();
+  run_until_join();
+  ns = net_state(0U);
+  ASSERT_EQ(ns.failures, 1);
+  ASSERT_FALSE(ns.cooling);
+  ASSERT_EQ(ns.cooldown_left_ms, 0);
+  run_until_join();
+  run_until_join();
+  run_until_join();
+  ns = net_state(0U);
+  ASSERT_EQ(ns.failures, 0);
+  ASSERT_TRUE(ns.cooling);
+  left = ns.cooldown_left_ms;
+  ASSERT_TRUE((left > 1000U) && (left <= 10000U));
+  s_clock += 1000U;
+  ASSERT_EQ(net_state(0U).cooldown_left_ms, left - 1000U);
+  s_clock += left - 1000U;
+  ns = net_state(0U);
+  ASSERT_FALSE(ns.cooling);
+  ASSERT_EQ(ns.cooldown_left_ms, 0);
+  ASSERT_EQ(status().networks_cooling, 0);
+  ASSERT_EQ(status().counters.cooldowns, 1);
+
+  /* The cooldown ends cooldown_ms after the failure's commit, exactly; a choice at that very
+   * clock reading takes NetA (no longer cooling), where one a ms earlier would take NetB. */
+  cfg = cooldown_cfg(OWLINK_SELECT_ORDER, 10000U, 1U);
+  reset_networks(&cfg, s_three, 3U);
+  fail_joins_to("NetA", OWLINK_REASON_AP_NOT_FOUND);
+  fail_joins_to("NetB", OWLINK_REASON_DRIVER_ERROR);
+  fail_joins_to("NetC", OWLINK_REASON_DRIVER_ERROR);
+  join_now();
+  end = must_first(OWLINK_EVENT_FAILED)->at + 10000U;
+  ASSERT_EQ(net_state(0U).cooldown_left_ms, end - s_clock);
+  run_until_join();
+  run_until_join();
+  ASSERT_TRUE(joined(2, "NetC"));
+  poll_after(50U); /* NetC fails: BACKOFF, every network tried */
+  ASSERT_EQ(state(), OWLINK_STATE_BACKOFF);
+  ASSERT_TRUE(s_clock + 1000U < end);
+  s_clock = end;
+  (void)owlink_poll(&s_mgr);
+  ASSERT_EQ(s_calls_join, 4);
+  ASSERT_TRUE(joined(3, "NetA"));
+  ASSERT_LOCKING();
+}
+
+/* S48: commits retried with the cooldown state. */
+static void test_S48_cooldown_commits_retried(void)
+{
+  static const owlink_network_t two[2] = {{"NetA", "pass-a"}, {"NetB", "pass-b"}};
+  static const owlink_bssid_t pins[2] = {{{0x02U, 0U, 0U, 0U, 0U, 0x01U}},
+                                         {{0U, 0U, 0U, 0U, 0U, 0U}}};
+  owlink_config_t cfg;
+  owlink_network_state_t ns;
+  const event_t *e;
+  int i;
+
+  /* A reset on proven traffic, kept through a failed take, applied at the next good one. */
+  cfg = cooldown_cfg(OWLINK_SELECT_ORDER, 600000U, 3U);
+  reset_networks(&cfg, two, 2U);
+  fail_joins_to("NetB", OWLINK_REASON_DRIVER_ERROR);
+  connect_now();
+  no_traffic_now();
+  run_until_join();
+  run_until_join();
+  ASSERT_TRUE(joined(2, "NetA"));
+  advance(60U);
+  ASSERT_EQ(state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(net_state(0U).failures, 1);
+  ASSERT_EQ(owlink_report_traffic_ok(&s_mgr, status().connection), OWLINK_OK);
+  fail_take_at(3); /* the poll's take, the report's, then the next poll's */
+  poll_after(50U);
+  poll_after(50U);
+  ASSERT_EQ(net_state(0U).failures, 1);
+  poll_after(50U);
+  ASSERT_EQ(net_state(0U).failures, 0);
+  ASSERT_TRUE(status().counters.lock_failures >= 1U);
+
+  /* A retried FAILED commit counts the failure, and then the cooldown, once. */
+  cfg = cooldown_cfg(OWLINK_SELECT_ORDER, 600000U, 2U);
+  reset_networks(&cfg, two, 2U);
+  fail_joins_to("NetA", OWLINK_REASON_AP_NOT_FOUND);
+  fail_joins_to("NetB", OWLINK_REASON_DRIVER_ERROR);
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  for (i = 0; i < 2; i++)
+  {
+    poll_until_join();
+    if (i == 1)
+    {
+      poll_until_join();
+    }
+    ASSERT_TRUE(joined(s_calls_join - 1, "NetA"));
+    ASSERT_EQ(state(), OWLINK_STATE_JOINING);
+    s_lock_fail_after_port = true;
+    poll_after(50U); /* FAILED read: leave(), then the commit's take fails */
+    ASSERT_EQ(state(), OWLINK_STATE_JOINING);
+    ASSERT_EQ(net_state(0U).failures, i);
+    poll_after(50U); /* the retry */
+    ASSERT_EQ(state(), OWLINK_STATE_BACKOFF);
+  }
+  ns = net_state(0U);
+  ASSERT_EQ(ns.failures, 0);
+  ASSERT_TRUE(ns.cooling);
+  ASSERT_EQ(status().counters.cooldowns, 1);
+  ASSERT_EQ(status().counters.failures, 3);
+
+  /* A retried JOINING commit keeps the event's BSSID. */
+  cfg = cooldown_cfg(OWLINK_SELECT_ORDER, 600000U, 3U);
+  reset_pins(&cfg, pin_port(), two, pins, 2U);
+  ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+  set_link(OWLINK_LINK_DOWN, OWLINK_REASON_NONE, 0);
+  (void)owlink_poll(&s_mgr);
+  s_lock_fail_after_port = true;
+  poll_after(50U); /* join_bssid(), then JOINING's take fails */
+  ASSERT_EQ(state(), OWLINK_STATE_STARTING);
+  ASSERT_EQ(count_events(OWLINK_EVENT_JOINING), 0);
+  poll_after(50U);
+  ASSERT_EQ(state(), OWLINK_STATE_JOINING);
+  e = latest_event(OWLINK_EVENT_JOINING);
+  ASSERT_TRUE(e->has_bssid);
+  ASSERT_TRUE(memcmp(e->bssid, pins[0].addr, 6U) == 0);
+  ASSERT_EQ(s_calls_join, 1);
+
+  /* Retried RADIO_RESTARTED, NETWORK_CHANGED and STOPPED commits clear the slots, as their
+   * first attempts would have. */
+  cfg = cooldown_cfg(OWLINK_SELECT_ORDER, 600000U, 3U);
+  cfg.join_timeout_ms = 1000U;
+  cfg.restart_after_failures = 2U;
+  reset_networks(&cfg, two, 2U);
+  join_now();
+  set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 1);
+  run_failures(2U);
+  ASSERT_EQ(net_state(0U).failures, 1);
+  s_lock_fail_after_port = true;
+  run_restarts(1);
+  advance(100U);
+  ASSERT_EQ(count_events(OWLINK_EVENT_RADIO_RESTARTED), 1);
+  ASSERT_EQ(net_state(0U).failures, 0);
+  ASSERT_EQ(net_state(1U).failures, 0);
+  ASSERT_TRUE(status().counters.lock_failures >= 1U);
+  for (i = 0; i < 2; i++)
+  {
+    cfg = cooldown_cfg(OWLINK_SELECT_ORDER, 600000U, 3U);
+    reset_networks(&cfg, two, 2U);
+    join_failing();
+    set_link(OWLINK_LINK_JOINING, OWLINK_REASON_NONE, 1);
+    run_until_join();
+    ASSERT_EQ(net_state(0U).failures, 1);
+    if (i == 0)
+    {
+      ASSERT_EQ(owlink_set_networks(&s_mgr, two, 2U), OWLINK_OK);
+    }
+    else
+    {
+      ASSERT_EQ(owlink_stop(&s_mgr), OWLINK_OK);
+    }
+    s_lock_fail_after_port = true;
+    poll_after(50U); /* leave(), then the commit's take fails */
+    ASSERT_EQ(net_state(0U).failures, 1);
+    poll_after(50U); /* the retry */
+    ASSERT_EQ(count_events((i == 0) ? OWLINK_EVENT_NETWORK_CHANGED : OWLINK_EVENT_STOPPED), 1);
+    ASSERT_EQ(net_state(0U).failures, 0);
+  }
+  ASSERT_LOCKING();
+}
+
+/* S49: the eight slots, through the API. */
+static void test_S49_cooldown_slots(void)
+{
+  owlink_config_t cfg;
+  int named;
+  int k;
+  int s;
+
+  /* A fresh manager: eight free slots. Network 0's first failure takes one, which every read
+   * then finds. */
+  cfg = cooldown_cfg(OWLINK_SELECT_ORDER, 600000U, 3U);
+  reset_networks(&cfg, s_ten, 9U);
+  for (s = 0; s < (int)OWLINK_COOLDOWN_SLOTS; s++)
+  {
+    ASSERT_EQ(s_mgr.cooldown[s].network, 0xFF);
+  }
+  fail_joins_to("N1", OWLINK_REASON_DRIVER_ERROR);
+  fail_joins_to("N8", OWLINK_REASON_DRIVER_ERROR);
+  join_failing();
+  run_until_join();
+  named = 0;
+  for (s = 0; s < (int)OWLINK_COOLDOWN_SLOTS; s++)
+  {
+    named += (s_mgr.cooldown[s].network == 0U) ? 1 : 0;
+  }
+  ASSERT_EQ(named, 1);
+  ASSERT_EQ(net_state(0U).failures, 1);
+
+  /* Nine networks, N1 and N8 not counted in the first round: seven slots taken. In the second,
+   * N1 takes the free slot; N8 then replaces the slot not cooling with the fewest failures
+   * (N1's, not the lowest slot). */
+  for (k = 2; k <= 9; k++)
+  {
+    run_until_join();
+  }
+  ASSERT_TRUE(joined(9, "N0"));
+  fail_joins_to("N1", OWLINK_REASON_NONE);
+  fail_joins_to("N8", OWLINK_REASON_NONE);
+  for (k = 10; k <= 18; k++)
+  {
+    run_until_join();
+  }
+  ASSERT_TRUE(joined(17, "N8"));
+  ASSERT_TRUE(joined(18, "N0"));
+  ASSERT_EQ(net_state(8U).failures, 1);
+  ASSERT_EQ(net_state(1U).failures, 0);
+  ASSERT_EQ(net_state(0U).failures, 2);
+  ASSERT_EQ(net_state(2U).failures, 2);
+  ASSERT_EQ(net_state(7U).failures, 2);
+
+  /* Ten networks, each failure a cooldown: the slots fill, then (all eight cooling) N8 and N9
+   * replace the slots whose cooldowns end soonest (N0's and N1's). */
+  cfg = cooldown_cfg(OWLINK_SELECT_ORDER, 600000U, 1U);
+  reset_networks(&cfg, s_ten, 10U);
+  join_failing();
+  for (k = 1; k <= 10; k++)
+  {
+    run_until_join();
+  }
+  ASSERT_TRUE(net_state(8U).cooling);
+  ASSERT_TRUE(net_state(9U).cooling);
+  ASSERT_TRUE(net_state(2U).cooling);
+  ASSERT_FALSE(net_state(0U).cooling);
+  ASSERT_FALSE(net_state(1U).cooling);
+  ASSERT_EQ(status().networks_cooling, 8);
+  ASSERT_EQ(status().counters.cooldowns, 10);
+  ASSERT_TRUE(joined(10, "N0"));
+  ASSERT_LOCKING();
+}
+
 static void test_C07_status_bssid(void)
 {
+  owlink_config_t cfg;
+
   /* The BSSID line where the port reports one, after Channel. */
   reset(NULL);
   s_info_bssid = true;
@@ -5070,6 +5963,16 @@ static void test_C07_status_bssid(void)
   s_info_bssid = false;
   ASSERT_EQ(status_lines(&s_mgr, collect_line), OWLINK_OK);
   ASSERT_NOT_OUT("BSSID");
+  ASSERT_NOT_OUT("Cooldown");
+
+  /* The Cooldown line with cooldowns on: the networks cooling now, the cooldowns so far. */
+  cfg = cooldown_cfg(OWLINK_SELECT_ORDER, 60000U, 1U);
+  reset_networks(&cfg, s_three, 3U);
+  join_failing();
+  run_until_join();
+  run_until_join();
+  ASSERT_EQ(status_lines(&s_mgr, collect_line), OWLINK_OK);
+  ASSERT_OUT("Cooldown    : 2 cooling, 2 cooldowns\n");
   ASSERT_LOCKING();
 }
 
@@ -5140,6 +6043,10 @@ int main(void)
   RUN(test_C04_status_null_arguments);
   RUN(test_C05_status_several_networks);
   RUN(test_C06_status_health);
+  RUN(test_S46_cooldown);
+  RUN(test_S47_cooldown_config_and_view);
+  RUN(test_S48_cooldown_commits_retried);
+  RUN(test_S49_cooldown_slots);
   RUN(test_C07_status_bssid);
   printf("%d tests, %d asserts, %d failures\n", s_tests_run, s_asserts, s_tests_fail);
   return (s_tests_fail == 0) ? 0 : 1;

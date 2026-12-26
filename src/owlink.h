@@ -227,6 +227,10 @@ typedef struct
   uint8_t health_target[4];   /**< the address probed (0.0.0.0: the gateway, the default) */
   /** After a scan, join the chosen network's strongest access point by its BSSID (false). */
   bool scan_bssid;
+  /** A network's cooldown after cooldown_failures failed joins in a row (0: off, the default);
+   *  the choice skips it while another network is available. docs/api.md#cooldown */
+  uint32_t cooldown_ms;
+  uint8_t cooldown_failures; /**< failed joins in a row before a cooldown (3; 1 or more) */
 } owlink_config_t;
 
 /** Counters since owlink_init(). */
@@ -246,6 +250,7 @@ typedef struct
   uint32_t probes;          /**< health probes sent (abandoned ones included) */
   uint32_t probe_failures;  /**< health probes that failed or timed out */
   uint32_t probes_skipped;  /**< health probes that couldn't be sent (no gateway, no buffer) */
+  uint32_t cooldowns;       /**< cooldowns started (a network's failed joins in a row) */
 } owlink_counters_t;
 
 /** A consistent copy of the manager's status. Durations are 64-bit: the manager's clock runs
@@ -268,13 +273,23 @@ typedef struct
   /** The latest failure's network (a copy), or "" when unknown (after a change of networks). */
   char failure_ssid[OWLINK_SSID_MAX_LEN + 1U];
   /** A change of networks recorded, not yet carried out; once false after the latest request,
-   *  no earlier list or string is in use. docs/api.md#owlink_set_network */
+   *  no earlier list, string or pin array is in use. docs/api.md#owlink_set_network */
   bool network_change_pending;
   /** In CONNECTED: the connection's number, which a traffic report names; 0 in every other
    *  state. docs/api.md#owlink_report_no_traffic */
   uint32_t connection;
-  bool health_on; /**< health probes are on (health_period_ms not 0) */
+  bool health_on;           /**< health probes are on (health_period_ms not 0) */
+  bool cooldown_on;         /**< cooldowns are on (cooldown_ms not 0) */
+  uint8_t networks_cooling; /**< networks in a cooldown now */
 } owlink_status_t;
+
+/** One network's failures and cooldown (owlink_get_network_state()). */
+typedef struct
+{
+  uint8_t failures;          /**< failed joins in a row, since its latest reset or cooldown */
+  bool cooling;              /**< in a cooldown now */
+  uint32_t cooldown_left_ms; /**< the time to the cooldown's end, else 0 */
+} owlink_network_state_t;
 
 /** What happened: one event per transition, each implying the state it enters; leaving
  *  CONNECTED also raises DISCONNECTED first. */
@@ -318,6 +333,20 @@ typedef struct
 /** Event callback: once per event, from owlink_poll() (its task, without the lock, after the
  *  transition's port call); @p event valid during the call. docs/api.md#owlink_event_cb_t */
 typedef void (*owlink_event_cb_t)(void *user, const owlink_event_t *event);
+
+/** The networks whose failures and cooldown the manager tracks at once. */
+#define OWLINK_COOLDOWN_SLOTS 8U
+
+/* A tracked network's failures and cooldown (owlink_select.c); network 0xFF: a free slot. */
+typedef struct
+{
+  uint8_t network;
+  uint8_t failures;  /* failed joins in a row */
+  bool cooling;      /* a cooldown until until_ms */
+  bool unproven;     /* since a NO_TRAFFIC failure counted, until traffic proves it */
+  bool restartable;  /* the latest counted failure is one a radio restart answers */
+  uint64_t until_ms; /* on the manager's clock */
+} owlink_cooldown_slot_t;
 
 /** The manager. Caller-owned, so it can be static; its fields are private. */
 typedef struct
@@ -389,6 +418,10 @@ typedef struct
   uint32_t probes_unsaved;   /* the counters' deltas, stored at the poller's next good take */
   uint32_t probe_failures_unsaved;
   uint32_t probes_skipped_unsaved;
+  /* Written under the lock (owlink_select.c): the networks' failures and cooldowns. */
+  owlink_cooldown_slot_t cooldown[OWLINK_COOLDOWN_SLOTS];
+  bool cooldown_reset_unsaved;    /* traffic proven: that network reset at the next good take */
+  uint8_t cooldown_reset_network;
 } owlink_t;
 
 /** Fill @p cfg with the documented defaults. docs/api.md#owlink_config_defaults */
@@ -456,6 +489,11 @@ owlink_result_t owlink_get_info(const owlink_t *m, owlink_info_t *out);
 /** Result @p index of the port's latest (or current) scan into *out, zeroed first; without the
  *  lock. OWLINK_ERR_NO_ENTRY past the last. docs/api.md#owlink_get_scan_entry */
 owlink_result_t owlink_get_scan_entry(const owlink_t *m, uint16_t index, owlink_scan_entry_t *out);
+
+/** Copy network @p index's failures and cooldown, read under the lock; *out is zeroed first.
+ *  OWLINK_ERR_NO_ENTRY past the list. docs/api.md#owlink_get_network_state */
+owlink_result_t owlink_get_network_state(const owlink_t *m, size_t index,
+                                         owlink_network_state_t *out);
 
 /** True in CONNECTED only; false also when it can't tell (owlink_get_status() says why).
  *  docs/api.md#owlink_is_connected */

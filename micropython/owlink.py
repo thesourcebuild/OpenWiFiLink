@@ -150,6 +150,11 @@ _PASSWORD_MAX_LEN = 64
 
 # The most networks a list can hold (the C core counts them in a uint8_t)
 _NETWORKS_MAX = 255
+# The networks whose failures and cooldown are tracked at once (the C OWLINK_COOLDOWN_SLOTS);
+# a slot is [network, failures, cooling, unproven, restartable, until_ms], network
+# _SLOT_FREE when free
+_COOLDOWN_SLOTS = 8
+_SLOT_FREE = 0xFF
 
 # The clocks (the long clock, the ms in the state) take in the ticks at least this often, so
 # a ticks_diff() over the ticks since is always in range
@@ -775,7 +780,11 @@ class OWLink:
 
     health_period_ms (0: off) pings health_target ((0, 0, 0, 0): the gateway) through the
     link's probe while connected; health_failures failed in a row rejoin with NO_TRAFFIC.
-    A link without a probe raises ValueError then."""
+    A link without a probe raises ValueError then.
+
+    cooldown_ms (0: off; at most 2^28 ms) skips a network for that long after
+    cooldown_failures failed joins in a row, while another network is available.
+    scan_bssid needs a link that scans: on Cyw43Link and Esp32Link it does nothing."""
 
     def __init__(self, link, ssid=None, password=None, poll_period_ms=50, start_timeout_ms=5000,
                  join_timeout_ms=20000, recovery_timeout_ms=20000, backoff_base_ms=1000,
@@ -783,7 +792,8 @@ class OWLink:
                  now_ms=None, ticks_diff=None, rand32=None, networks=None,
                  leave_timeout_ms=300, select=SELECT_ORDER, prefer_last=False,
                  scan_timeout_ms=10000, health_period_ms=0, health_timeout_ms=5000,
-                 health_failures=2, health_target=(0, 0, 0, 0), scan_bssid=False):
+                 health_failures=2, health_target=(0, 0, 0, 0), scan_bssid=False,
+                 cooldown_ms=0, cooldown_failures=3):
         if networks is None:
             _check_credentials(ssid, password)
             networks = ((ssid, password, None),)
@@ -832,6 +842,10 @@ class OWLink:
                              "health_failures from 1 to 255")
         if health_period_ms and not probe_methods:
             raise ValueError("health_period_ms with a link that can't probe")
+        if not 0 <= cooldown_ms <= _MAX_TIMER_MS or not 0 <= cooldown_failures <= 255:
+            raise ValueError("cooldown_ms from 0 (off) to 2^28 ms, cooldown_failures to 255")
+        if cooldown_ms and cooldown_failures < 1:
+            raise ValueError("with cooldown on: cooldown_failures from 1 to 255")
         self._can_join_bssid = getattr(link, "join_bssid", None) is not None
         if scan_bssid and not self._can_join_bssid:
             raise ValueError("scan_bssid with a link that can't join a BSSID")
@@ -875,6 +889,10 @@ class OWLink:
         self._order_next = 0        # list order's next network
         self._last_connected = None  # the network that last connected (forgotten on a change)
         self._join_index = 0        # the network the latest join started on
+        self.cooldown_ms = cooldown_ms
+        self.cooldown_failures = cooldown_failures
+        # Each tracked network's failed joins in a row and cooldown, until on the long clock
+        self._slots = [[_SLOT_FREE, 0, False, False, False, 0] for _ in range(_COOLDOWN_SLOTS)]
         self._now = now_ms or time.ticks_ms
         self._ticks_diff = ticks_diff or time.ticks_diff
         self._rand32 = rand32 or _urandom32
@@ -899,6 +917,7 @@ class OWLink:
             "join_attempts": 0, "join_successes": 0, "failures": 0, "disconnects": 0,
             "radio_restarts": 0, "failures_by_reason": [0] * len(REASON_NAMES),
             "last_connect_ms": None, "probes": 0, "probe_failures": 0, "probes_skipped": 0,
+            "cooldowns": 0,
         }
         self._connection = 0          # the latest entry to CONNECTED's number (0: none yet)
         self._traffic_report = None   # the application's latest traffic report
@@ -986,6 +1005,17 @@ class OWLink:
             return None
         return self.link.scan_entry(index)
 
+    def get_network_state(self, index):
+        """Network index's failed joins in a row and cooldown: a dict with failures, cooling
+        and cooldown_left_ms; None unless 0 <= index < the number of networks."""
+        if not 0 <= index < len(self._networks):
+            return None
+        now = self._clock_at(self._now())
+        slot = self._slot_of(index)
+        cooling = slot is not None and slot[2] and slot[5] > now
+        return {"failures": slot[1] if slot is not None else 0, "cooling": cooling,
+                "cooldown_left_ms": slot[5] - now if cooling else 0}
+
     def is_connected(self):
         return self._state == CONNECTED
 
@@ -1045,6 +1075,9 @@ class OWLink:
             "network_change_pending": self._pending_networks is not None,
             "connection": self._connection if self._state == CONNECTED else 0,
             "health_on": self.health_period_ms != 0,
+            "cooldown_on": self.cooldown_ms != 0,
+            "networks_cooling": sum(1 for slot in self._slots
+                                    if slot[0] != _SLOT_FREE and slot[2] and slot[5] > now),
         }
 
     def info(self):
@@ -1097,6 +1130,7 @@ class OWLink:
             self._health_enter(tick)  # the first probe a period from now
             self._new_round()  # a new round, this network tried in it
             self._mark(self._network_index)
+            self._slot_reset(self._network_index, True)
             self._last_connected = self._network_index
             counters["last_connect_ms"] = now
             if from_state == JOINING:
@@ -1117,12 +1151,18 @@ class OWLink:
             counters["failures"] += 1
             counters["failures_by_reason"][reason] += 1
             self._failure_network = self._network_index
+            if self._count_failure(from_state, reason, now):
+                counters["cooldowns"] += 1
             moves = from_state == JOINING or reason == NO_TRAFFIC
             if self._rounds():
                 # In rounds the next join chooses: list order would go on from _order_next,
-                # and a failure after a connection (not NO_TRAFFIC) retries this network
+                # and a failure after a connection (not NO_TRAFFIC) retries this network.
+                # STARTING's and SCANNING's leave _order_next.
                 index = self._network_index
-                self._order_next = (index + 1) % len(self._networks) if moves else index
+                if moves:
+                    self._order_next = (index + 1) % len(self._networks)
+                elif from_state in (CONNECTED, RECOVERING):
+                    self._order_next = index
                 self._plain_retry = (from_state in (CONNECTED, RECOVERING) and
                                      reason != NO_TRAFFIC)
             elif moves:
@@ -1133,6 +1173,7 @@ class OWLink:
             counters["radio_restarts"] += 1
             self._restartable = 0
             self._new_round()
+            self._slots_restart_clear()  # a hung driver's timeouts say little of the networks
         elif event_id == EVENT_INTERFACE_OFF:
             self._new_round()
         elif event_id == EVENT_STOPPED:
@@ -1142,6 +1183,7 @@ class OWLink:
             self._traffic_unproven = False
             self._network_index = 0  # the next start() begins with the first network
             self._order_next = 0
+            self._slots_clear()
             self._swap_networks()    # of a pending change of networks, carried out now
         elif event_id == EVENT_STARTED:
             self._new_round()
@@ -1177,13 +1219,14 @@ class OWLink:
             self._failure_network = None
             self._last_connected = None
             self._new_round()
+            self._slots_clear()  # the indices change
             self._pending_networks = None
 
     # ---- The choice of network (the C owlink_select.c) ----
 
     def _rounds(self):
-        """Joins go in rounds: a policy other than SELECT_ORDER, or prefer_last."""
-        return self.select != SELECT_ORDER or self.prefer_last
+        """Joins go in rounds: a policy other than SELECT_ORDER, prefer_last, or cooldowns."""
+        return self.select != SELECT_ORDER or self.prefer_last or self.cooldown_ms != 0
 
     def _new_round(self):
         for i in range(len(self._tried)):
@@ -1200,23 +1243,46 @@ class OWLink:
     def _untried_count(self):
         return sum(1 for i in range(len(self._networks)) if not self._is_tried(i))
 
-    def _last_applies(self):
+    def _cooling_now(self, now):
+        """The networks in a cooldown at now (none with cooldowns off)."""
+        if not self.cooldown_ms:
+            return ()
+        count = len(self._networks)
+        return {slot[0] for slot in self._slots if slot[0] < count and slot[2] and slot[5] > now}
+
+    def _is_available(self, cooling, index):
+        return not self._is_tried(index) and index not in cooling
+
+    def _available_count(self, cooling):
+        return sum(1 for i in range(len(self._networks)) if self._is_available(cooling, i))
+
+    def _last_applies(self, cooling):
         last = self._last_connected
         return (self.prefer_last and last is not None and last < len(self._networks) and
-                not self._is_tried(last))
+                self._is_available(cooling, last))
 
     def _scan_policy(self):
         return self.select in (SELECT_STRONGEST, SELECT_SEEN)
 
-    def _first_untried(self, start):
-        """The first untried network at or after start, wrapping."""
+    def _first_available(self, cooling, start):
+        """The first available network at or after start, wrapping."""
         count = len(self._networks)
         index = start % count
         n = 0
-        while n < count and self._is_tried(index):
+        while n < count and not self._is_available(cooling, index):
             index = (index + 1) % count
             n += 1
         return index
+
+    def _soonest_cooling(self):
+        """Every untried network cooling: the one whose cooldown ends soonest (ties: the
+        earlier in the list); none untried: _order_next."""
+        best = None
+        for slot in self._slots:
+            if slot[0] < len(self._networks) and slot[2] and not self._is_tried(slot[0]):
+                if best is None or (slot[5], slot[0]) < (best[5], best[0]):
+                    best = slot
+        return self._order_next % len(self._networks) if best is None else best[0]
 
     def _entry_is(self, entry, index):
         """Whether scan entry is an eligible access point of network index: its pinned BSSID
@@ -1259,10 +1325,10 @@ class OWLink:
         else:
             self._join_bssid = None
 
-    def _from_scan(self, by_signal):
-        """Over the scan's results, each read once: among the untried networks seen (through
-        their eligible entries), the strongest (ties: the earlier) or the earliest; none seen:
-        the first untried."""
+    def _from_scan(self, cooling, by_signal):
+        """Over the scan's results, each read once: among the available networks seen
+        (through their eligible entries), the strongest (ties: the earlier) or the earliest;
+        none seen: the first available."""
         best = None
         best_rssi = 0
         i = 0
@@ -1271,7 +1337,7 @@ class OWLink:
             if entry is None:
                 break
             for n in range(len(self._networks)):
-                if self._is_tried(n) or not self._entry_is(entry, n):
+                if not self._is_available(cooling, n) or not self._entry_is(entry, n):
                     continue
                 if best is None:
                     better = True
@@ -1284,36 +1350,115 @@ class OWLink:
                     best = n
                     best_rssi = entry["rssi_dbm"]
             i += 1
-        return self._first_untried(0) if best is None else best
+        return self._first_available(cooling, 0) if best is None else best
 
-    def _prepare_choice(self):
-        """Before a choice: a new round when every network has been tried."""
-        if self._rounds() and not self._plain_retry and self._untried_count() == 0:
-            self._new_round()
+    def _prepare_choice(self, now):
+        """Before a choice: a new round when none is available, unless every network is
+        cooling and some is still untried (the soonest-ending of those goes next)."""
+        if self._rounds() and not self._plain_retry:
+            cooling = self._cooling_now(now)
+            if self._available_count(cooling) == 0:
+                all_cooling = len(cooling) == len(self._networks)
+                if not all_cooling or self._untried_count() == 0:
+                    self._new_round()
 
-    def _wants_scan(self):
-        # With scan_bssid even one network is worth a scan (its strongest access point), and
-        # a prefer_last pick still takes its target from it
+    def _wants_scan(self, now):
+        # With scan_bssid even one candidate is worth a scan (its strongest access point), and
+        # a prefer_last pick still takes its target from it. Without, two available networks.
+        cooling = self._cooling_now(now)
         if self.scan_bssid:
             worth = self._untried_count() >= 1
         else:
-            worth = not self._last_applies() and self._untried_count() >= 2
+            worth = not self._last_applies(cooling) and self._available_count(cooling) >= 2
         return (self._rounds() and not self._plain_retry and self._scan_policy() and
                 self._can_scan and self._round_scan == _ROUND_SCAN_NONE and worth)
 
-    def _next_network(self):
+    def _next_network(self, now):
         """The network to join next, and its target in _join_bssid / _join_channel."""
         chooses = self._rounds() and not self._plain_retry
+        cooling = self._cooling_now(now)
         if not chooses:
-            index = self._network_index
-        elif self._last_applies():
+            index = self._network_index  # a plain retry ignores cooldowns: it just connected
+        elif self._available_count(cooling) == 0:
+            index = self._soonest_cooling()
+        elif self._last_applies(cooling):
             index = self._last_connected
         elif self._scan_policy() and self._round_scan == _ROUND_SCAN_DONE:
-            index = self._from_scan(self.select == SELECT_STRONGEST)
+            index = self._from_scan(cooling, self.select == SELECT_STRONGEST)
         else:
-            index = self._first_untried(self._order_next)
+            index = self._first_available(cooling, self._order_next)
         self._target(index, chooses and self._round_scan == _ROUND_SCAN_DONE)
         return index
+
+    # ---- The cooldown slots (the C owlink_select.c), written only with cooldowns on ----
+
+    def _slot_of(self, index):
+        for slot in self._slots:
+            if slot[0] == index:
+                return slot
+        return None
+
+    @staticmethod
+    def _slot_free(slot):
+        slot[0] = _SLOT_FREE
+        slot[1] = 0
+        slot[2] = False
+        slot[3] = False
+        slot[4] = False
+        slot[5] = 0
+
+    def _slot_take(self, index, now):
+        """Network index's slot: its own, or a free one, else the slot not cooling at now with
+        the fewest failures, else the one whose cooldown ends soonest (ties: the lower)."""
+        slot = self._slot_of(index)
+        if slot is None:
+            slot = self._slot_of(_SLOT_FREE)
+            if slot is None:
+                idle = [s for s in self._slots if not s[2] or s[5] <= now]
+                if idle:
+                    slot = min(idle, key=lambda s: s[1])
+                else:
+                    slot = min(self._slots, key=lambda s: s[5])
+            self._slot_free(slot)
+            slot[0] = index
+        return slot
+
+    def _count_failure(self, from_state, reason, now):
+        """A FAILED counted against _network_index when it counts (a join that didn't
+        connect, not the driver's error, or NO_TRAFFIC); True when it started a cooldown."""
+        no_traffic = from_state == CONNECTED and reason == NO_TRAFFIC
+        if not self.cooldown_ms or not ((from_state == JOINING and reason != DRIVER_ERROR) or
+                                        no_traffic):
+            return False
+        slot = self._slot_take(self._network_index, now)
+        slot[4] = reason in _RESTARTABLE
+        if no_traffic:
+            slot[3] = True
+        slot[1] += 1
+        if slot[1] < self.cooldown_failures:
+            return False
+        slot[1] = 0
+        slot[2] = True
+        slot[5] = now + self.cooldown_ms
+        return True
+
+    def _slot_reset(self, index, connected):
+        """Network index connected (connected; not after NO_TRAFFIC) or proved traffic."""
+        if self.cooldown_ms:
+            slot = self._slot_of(index)
+            if slot is not None and not (connected and slot[3]):
+                self._slot_free(slot)
+
+    def _slots_restart_clear(self):
+        if self.cooldown_ms:
+            for slot in self._slots:
+                if slot[0] != _SLOT_FREE and slot[4]:
+                    self._slot_free(slot)
+
+    def _slots_clear(self):
+        if self.cooldown_ms:
+            for slot in self._slots:
+                self._slot_free(slot)
 
     def _backoff_delay(self):
         """nominal = min(max, base << n), drawn from nominal +/- jitter."""
@@ -1330,21 +1475,22 @@ class OWLink:
         where the transition table says so."""
         self._transition(EVENT_FAILED, reason, raw, self._backoff_delay())
 
-    def _join_or_scan(self):
+    def _join_or_scan(self, tick):
         """A join is due: a scan first when the policy wants one and the link starts it
         (SCANNING), else the join of the network chosen now. A scan that couldn't start leaves
         the round in list order."""
-        self._prepare_choice()
-        if not self._wants_scan():
-            self._begin_join()
+        now = self._clock_at(tick)
+        self._prepare_choice(now)
+        if not self._wants_scan(now):
+            self._begin_join(now)
         elif self.link.scan_start():
             self._transition(EVENT_SCANNING)
         else:
             self._round_scan = _ROUND_SCAN_UNUSED
-            self._begin_join()
+            self._begin_join(now)
 
-    def _begin_join(self):
-        self._join_index = self._next_network()
+    def _begin_join(self, now):
+        self._join_index = self._next_network(now)
         ssid, password, _ = self._networks[self._join_index]
         if self._join_bssid is not None:
             started = self.link.join_bssid(ssid, password, self._join_bssid, self._join_channel)
@@ -1423,7 +1569,7 @@ class OWLink:
         if self._join_waits(reading, self._elapsed(tick)):
             return True  # the previous association is still leaving: join at a later poll
         elif reading[0] != LINK_OFF:
-            self._join_or_scan()
+            self._join_or_scan(tick)
         elif self._elapsed(tick) >= self.start_timeout_ms:
             self._fail(DRIVER_ERROR, reading[2])
         return False
@@ -1444,11 +1590,13 @@ class OWLink:
 
     def _traffic_proven(self):
         """Traffic proven on this connection (the application's OK, or a probe's): after a
-        NO_TRAFFIC failure the escalation starts over, and the failed probes count from 0."""
+        NO_TRAFFIC failure the escalation starts over, the failed probes count from 0, and
+        the network's count and cooldown are cleared."""
         if self._traffic_unproven:
             self._traffic_unproven = False
             self._restartable = 0
         self._probe_fails = 0
+        self._slot_reset(self._network_index, False)
 
     def _step_connected(self, tick):
         reading = self._leaving_is_down(self.link.read())
@@ -1560,7 +1708,7 @@ class OWLink:
         elif self._join_waits(reading, elapsed - self._backoff_ms):
             return True  # the previous association is still leaving: join at a later poll
         else:
-            self._join_or_scan()
+            self._join_or_scan(tick)
         return False
 
     def _step_scanning(self, tick):
@@ -1575,10 +1723,10 @@ class OWLink:
         scan = self.link.scan_poll()
         if scan == SCAN_DONE:
             self._round_scan = _ROUND_SCAN_DONE
-            self._begin_join()
+            self._begin_join(self._clock_at(tick))
         elif scan == SCAN_FAILED or self._elapsed(tick) >= self.scan_timeout_ms:
             self._round_scan = _ROUND_SCAN_UNUSED
-            self._begin_join()
+            self._begin_join(self._clock_at(tick))
 
     def _next_wait(self, tick, join_deferred):
         """The poll period or next deadline, using the leave timeout if a join was deferred."""
@@ -1699,6 +1847,9 @@ def status_lines(wifi):
     if st["health_on"]:
         lines.append("Health      : %d probes, %d failed, %d skipped" % (
             counters["probes"], counters["probe_failures"], counters["probes_skipped"]))
+    if st["cooldown_on"]:
+        lines.append("Cooldown    : %d cooling, %d cooldowns" % (
+            st["networks_cooling"], counters["cooldowns"]))
     if st["state"] == BACKOFF:
         retry = st["next_retry_ms"]
         lines.append("Next retry  : in %d.%d s" % (retry // 1000, (retry % 1000) // 100))

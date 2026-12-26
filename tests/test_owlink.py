@@ -672,6 +672,7 @@ def test_S20_init_and_config():
             m.health_target, m.scan_bssid) == \
         (50, 5000, 20000, 20000, 1000, 30000, 50, 5, 300, w.SELECT_ORDER, False, 10000, 0,
          5000, 2, (0, 0, 0, 0), False)
+    assert (m.cooldown_ms, m.cooldown_failures) == (0, 3)
     assert not rejects(leave_timeout_ms=0)        # no wait
     assert rejects(leave_timeout_ms=-1)
     assert rejects(leave_timeout_ms=(1 << 28) + 1)
@@ -3604,6 +3605,460 @@ def test_S45_scan_chosen_ap():
             pass
 
 
+# ---- Cooldowns ----
+
+FOUR = [("NetA", "pass-a"), ("NetB", "pass-b"), ("NetC", None), ("NetD", "pass-d")]
+TEN = [("N%d" % i, "pass-%d" % i) for i in range(10)]
+TWO = [("NetA", "pass-a"), ("NetB", "pass-b")]
+
+
+def fail_table(r):
+    """Joins to an SSID in r.fail read FAILED with its reason; the others r.link.reading. Each
+    join's fake clock goes into r.join_at."""
+    r.fail = {}
+    r.join_at = []
+    plain_read = r.link.read
+    plain_join = r.link.join
+
+    def read():
+        reading = plain_read()
+        if r.link.joined and r.link.joined[-1][0] in r.fail:
+            return (w.LINK_FAILED, r.fail[r.link.joined[-1][0]], 201)
+        return reading
+
+    def join(ssid, password):
+        r.join_at.append(r.clock.t)
+        return plain_join(ssid, password)
+
+    r.link.read = read
+    r.link.join = join
+    return r
+
+
+def cool_rig(select=w.SELECT_ORDER, networks=None, cooldown_ms=600000, cooldown_failures=3,
+             **config):
+    """Cooldowns on, with a fixed 1 s backoff and no restarts unless config says otherwise."""
+    config.setdefault("backoff_max_ms", 1000)
+    config.setdefault("jitter_pct", 0)
+    config.setdefault("restart_after_failures", 0)
+    r = Rig(networks=THREE if networks is None else networks, select=select,
+            cooldown_ms=cooldown_ms, cooldown_failures=cooldown_failures, **config)
+    return fail_table(r)
+
+
+def join_failing(r):
+    """start() with every join failing (AP_NOT_FOUND): the first join started and failed."""
+    r.mgr.start()
+    r.set_link(w.LINK_FAILED, w.AP_NOT_FOUND, 201)
+    r.advance(100)
+    assert r.last_event().id == w.EVENT_FAILED
+
+
+def net(r, index):
+    return r.mgr.get_network_state(index)
+
+
+def run_until_state(r, state):
+    guard = 0
+    while r.state() != state and guard < 10000:
+        r.advance(10)
+        guard += 1
+    assert r.state() == state
+
+
+def no_traffic_now(r):
+    assert r.mgr.report_no_traffic(r.status()["connection"])
+    r.advance(60)
+    assert r.last_event().reason == w.NO_TRAFFIC
+
+
+def joins(r, n):
+    for _ in range(n):
+        run_until_join(r)
+
+
+def test_S46_cooldown():
+    # NetA not found, NetB and NetC unable to start (DRIVER_ERROR, which doesn't count): after
+    # two failed joins NetA cools, and the rounds skip it until its cooldown ends
+    r = cool_rig(cooldown_ms=10000, cooldown_failures=2)
+    r.fail = {"NetA": w.AP_NOT_FOUND, "NetB": w.DRIVER_ERROR, "NetC": w.DRIVER_ERROR}
+    r.join_now()
+    run_until_join(r)
+    assert net(r, 0) == {"failures": 1, "cooling": False, "cooldown_left_ms": 0}
+    joins(r, 3)
+    assert joined(r) == ["NetA", "NetB", "NetC", "NetA", "NetB"]
+    st = net(r, 0)
+    assert st["failures"] == 0 and st["cooling"] and 0 < st["cooldown_left_ms"] <= 10000
+    end = r.clock.t + st["cooldown_left_ms"]
+    assert net(r, 1)["failures"] == 0 and net(r, 2)["failures"] == 0
+    s = r.status()
+    assert s["counters"]["cooldowns"] == 1 and s["networks_cooling"] == 1 and s["cooldown_on"]
+    for _ in range(30):
+        run_until_join(r)
+        if joined(r)[-1] == "NetA":
+            assert 0 <= fake_ticks_diff(r.join_at[-1], end) < 4000
+            break
+    else:
+        assert False, "NetA never tried again"
+
+    # CONNECTED clears a network's count; LINK_LOST doesn't count; NO_TRAFFIC does. A hollow
+    # NetA keeps its count over its next CONNECTED, even after NetB proved traffic; an OK
+    # report on NetA then clears it
+    r = cool_rig(networks=TWO)
+    r.fail = {"NetA": w.AP_NOT_FOUND, "NetB": w.AP_NOT_FOUND}
+    r.join_now()
+    joins(r, 2)
+    assert net(r, 0)["failures"] == 1 and net(r, 1)["failures"] == 1
+    del r.fail["NetA"]
+    r.set_link(w.LINK_UP)
+    r.advance(60)
+    assert r.state() == w.CONNECTED
+    assert net(r, 0)["failures"] == 0 and net(r, 1)["failures"] == 1
+    r.set_link(w.LINK_DOWN)
+    r.advance(60)
+    assert r.last_event().reason == w.LINK_LOST and net(r, 0)["failures"] == 0
+    run_until_join(r)
+    r.set_link(w.LINK_UP)
+    r.advance(60)
+    no_traffic_now(r)
+    assert net(r, 0)["failures"] == 1
+    del r.fail["NetB"]
+    run_until_join(r)
+    assert joined(r)[-1] == "NetB"
+    r.advance(60)
+    assert r.state() == w.CONNECTED and net(r, 1)["failures"] == 0
+    assert r.mgr.report_traffic_ok(r.status()["connection"])
+    r.advance(200)
+    r.set_link(w.LINK_DOWN)
+    r.advance(60)
+    r.fail["NetB"] = w.DRIVER_ERROR
+    r.set_link(w.LINK_UP)
+    run_until_join(r)
+    assert joined(r)[-1] == "NetB"  # the plain retry
+    run_until_join(r)
+    assert joined(r)[-1] == "NetA"
+    r.advance(60)
+    assert r.state() == w.CONNECTED and net(r, 0)["failures"] == 1  # unproven: kept
+    assert r.mgr.report_traffic_ok(r.status()["connection"])
+    r.advance(200)
+    assert net(r, 0)["failures"] == 0
+
+    # An answered health probe clears the count too
+    r = fail_table(health_rig(networks=TWO, cooldown_ms=600000))
+    r.fail = {"NetB": w.DRIVER_ERROR}
+    r.connect_now()
+    no_traffic_now(r)
+    joins(r, 2)
+    assert joined(r)[2] == "NetA"
+    r.advance(60)
+    assert r.state() == w.CONNECTED and net(r, 0)["failures"] == 1
+    r.link.probe_answer = w.PROBE_OK
+    run_until_probe(r, 1)
+    r.advance(200)
+    assert net(r, 0)["failures"] == 0
+
+    # Every network cooling: each tried once per round, the soonest-ending first (C, B, A),
+    # with no scan (none available to rank)
+    r = fail_table(Rig(scan=True, networks=THREE, select=w.SELECT_STRONGEST, cooldown_ms=600000,
+                       cooldown_failures=1, backoff_max_ms=1000, jitter_pct=0,
+                       restart_after_failures=0))
+    r.link.add("NetA", -70)
+    r.link.add("NetB", -60)
+    r.link.add("NetC", -50)
+    r.mgr.start()
+    r.set_link(w.LINK_FAILED, w.AP_NOT_FOUND, 201)
+    joins(r, 9)
+    assert joined(r) == ["NetC", "NetB", "NetA"] * 3
+    assert r.link.scan_starts == 1
+    assert r.counter("cooldowns") == 8 and r.status()["networks_cooling"] == 3
+
+    # Every network cooling, the soonest one's join failing uncounted (DRIVER_ERROR, so its
+    # cooldown still ends first): tried once in the round, then the next soonest
+    r = cool_rig(cooldown_failures=1)
+    join_failing(r)
+    joins(r, 2)
+    r.fail["NetA"] = w.DRIVER_ERROR
+    run_until_join(r)
+    assert r.status()["networks_cooling"] == 3 and joined(r)[3] == "NetA"
+    run_until_join(r)
+    assert joined(r)[4] == "NetB"
+
+    # stop() clears every network's count and cooldown (the counters stay); so does a change
+    # of networks, running or in IDLE
+    r = cool_rig(cooldown_failures=1)
+    join_failing(r)
+    run_until_join(r)
+    assert net(r, 0)["cooling"]
+    r.mgr.stop()
+    r.advance(60)
+    assert r.state() == w.IDLE and not net(r, 0)["cooling"]
+    assert r.status()["networks_cooling"] == 0 and r.counter("cooldowns") == 1
+    r.mgr.start()
+    run_until_join(r)
+    r.advance(100)
+    assert net(r, 0)["cooling"]
+    r.set_link(w.LINK_OFF)
+    run_until_state(r, w.STARTING)
+    assert net(r, 0)["cooling"]
+    r.mgr.set_networks(THREE)
+    r.advance(60)
+    assert count_events(r, w.EVENT_NETWORK_CHANGED) == 1
+    assert not net(r, 0)["cooling"] and r.status()["networks_cooling"] == 0
+    r.mgr.stop()
+    r.advance(60)
+    r.mgr.set_networks(TWO)
+    r.advance(60)
+    assert r.status()["network_count"] == 2 and not net(r, 0)["cooling"]
+
+    # A hung driver: NetA, NetB, NetA, NetB, NetA all time out, NetA cools at its third; the
+    # radio restart clears both (restartable failures), cooldown included
+    r = cool_rig(networks=TWO, join_timeout_ms=1000, restart_after_failures=5)
+    r.join_now()
+    r.set_link(w.LINK_JOINING, w.NONE, 1)
+    r.run_failures(5)
+    assert net(r, 0)["cooling"] and net(r, 1)["failures"] == 2
+    assert r.status()["networks_cooling"] == 1
+    r.run_restarts(1)
+    assert net(r, 0) == {"failures": 0, "cooling": False, "cooldown_left_ms": 0}
+    assert net(r, 1)["failures"] == 0 and r.status()["networks_cooling"] == 0
+
+    # NetA's password is wrong (AUTH_FAILED), NetB to NetD time out: the restart after the
+    # fifth timeout keeps NetA's two failures, and NetA cools at its third
+    r = cool_rig(networks=FOUR, join_timeout_ms=1000, restart_after_failures=5)
+    r.fail = {"NetA": w.AUTH_FAILED}
+    r.join_now()
+    r.set_link(w.LINK_JOINING, w.NONE, 1)
+    r.run_restarts(1)
+    assert r.counter("failures") == 7
+    assert net(r, 0)["failures"] == 2 and not net(r, 0)["cooling"]
+    assert [net(r, i)["failures"] for i in (1, 2, 3)] == [0, 0, 0]
+    r.run_failures(2)
+    assert joined(r)[7:9] == ["NetD", "NetA"] and net(r, 0)["cooling"]
+
+    # ORDER with cooldowns (in rounds), a radio restart, then STARTING's timeout: the next
+    # join is the one without cooldowns (NetC), also with prefer_last
+    for cooldown_ms, prefer_last in ((0, False), (600000, False), (600000, True)):
+        r = Rig(networks=THREE, join_timeout_ms=1000, cooldown_ms=cooldown_ms,
+                prefer_last=prefer_last)
+        r.join_now()
+        r.set_link(w.LINK_JOINING, w.NONE, 1)
+        r.run_failures(5)
+        r.set_link(w.LINK_OFF)
+        r.run_failures(1)
+        assert r.link.restarts == 1
+        assert r.counter("failures_by_reason")[w.DRIVER_ERROR] == 1
+        r.set_link(w.LINK_JOINING, w.NONE, 1)
+        run_until_join(r)
+        assert len(joined(r)) == 6 and joined(r)[5] == "NetC", (cooldown_ms, prefer_last)
+
+    # STRONGEST: the interface off during a scan, then a scan that fails: list order goes on
+    # from the last join (NetA failed: NetB next)
+    r = Rig(scan=True, networks=THREE, select=w.SELECT_STRONGEST)
+    r.link.add("NetB", -50)
+    r.link.add("NetC", -60)
+    r.mgr.start()
+    r.set_link(w.LINK_FAILED, w.AP_NOT_FOUND, 201)
+    joins(r, 3)
+    assert joined(r)[2] == "NetA"
+    r.link.scan_answer = w.SCAN_RUNNING
+    run_until_state(r, w.SCANNING)
+    r.set_link(w.LINK_OFF)
+    r.advance(60)
+    assert r.state() == w.BACKOFF and r.last_event().reason == w.DRIVER_ERROR
+    r.set_link(w.LINK_FAILED, w.AP_NOT_FOUND, 201)
+    r.link.scan_answer = w.SCAN_FAILED
+    run_until_join(r)
+    assert r.link.scan_starts == 3 and joined(r)[3] == "NetB"
+
+    # ORDER with cooldowns and nothing cooling: S29's order; the status shows the latest tried
+    r = Rig(networks=THREE, join_timeout_ms=1000, cooldown_ms=600000, cooldown_failures=10)
+    r.join_now()
+    r.set_link(w.LINK_JOINING, w.NONE, 1)
+    r.run_failures(1)
+    assert r.status()["ssid"] == "NetA"
+    r.run_failures(4)
+    r.run_restarts(1)
+    run_until_join(r)
+    assert joined(r) == ["NetA", "NetB", "NetC", "NetA", "NetB", "NetC"]
+
+    # prefer_last with the last connected network cooling: skipped, and the scan isn't skipped
+    # for it
+    r = fail_table(Rig(scan=True, networks=THREE, select=w.SELECT_STRONGEST, prefer_last=True,
+                       cooldown_ms=600000, cooldown_failures=1, backoff_max_ms=1000,
+                       jitter_pct=0, restart_after_failures=0))
+    r.link.add("NetA", -70)
+    r.link.add("NetB", -60)
+    r.link.add("NetC", -50)
+    r.fail = {"NetA": w.DRIVER_ERROR, "NetB": w.DRIVER_ERROR}
+    r.mgr.start()
+    r.set_link(w.LINK_UP)
+    run_until_join(r)
+    r.advance(60)
+    assert r.state() == w.CONNECTED and r.status()["ssid"] == "NetC"
+    no_traffic_now(r)
+    assert net(r, 2)["cooling"]
+    joins(r, 2)
+    assert r.link.scan_starts == 2
+    run_until_join(r)
+    assert r.link.scan_starts == 3
+    assert joined(r)[1:4] == ["NetB", "NetA", "NetB"]
+
+    # STRONGEST / SEEN with the strongest / earliest seen network cooling: the next available
+    # seen one; none seen available: the first available in list order (NetA, not NetD)
+    for select, results, cools, expect in (
+            (w.SELECT_STRONGEST, (("NetB", -60), ("NetC", -50)), "NetC",
+             ["NetC", "NetB", "NetA", "NetD", "NetB"]),
+            (w.SELECT_SEEN, (("NetC", -50), ("NetB", -60)), "NetB",
+             ["NetB", "NetC", "NetA", "NetD", "NetC"])):
+        r = fail_table(Rig(scan=True, networks=FOUR, select=select, cooldown_ms=600000,
+                           cooldown_failures=1, backoff_max_ms=1000, jitter_pct=0,
+                           restart_after_failures=0))
+        for ssid, rssi in results:
+            r.link.add(ssid, rssi)
+        r.fail = {ssid: w.DRIVER_ERROR for ssid, _ in FOUR}
+        r.fail[cools] = w.AP_NOT_FOUND
+        r.mgr.start()
+        joins(r, 5)
+        assert joined(r) == expect, select
+        assert r.link.scan_starts == 2
+
+    # Without scan_bssid: one network cooling, two available: a scan; two cooling: none
+    r = fail_table(Rig(scan=True, networks=THREE, select=w.SELECT_STRONGEST, cooldown_ms=600000,
+                       cooldown_failures=1, backoff_max_ms=1000, jitter_pct=0,
+                       restart_after_failures=0))
+    r.link.add("NetA", -70)
+    r.link.add("NetB", -60)
+    r.link.add("NetC", -50)
+    r.fail = {"NetC": w.AP_NOT_FOUND, "NetA": w.DRIVER_ERROR, "NetB": w.DRIVER_ERROR}
+    r.mgr.start()
+    joins(r, 3)
+    r.fail["NetB"] = w.AP_NOT_FOUND
+    run_until_join(r)
+    assert r.link.scan_starts == 2 and joined(r)[3] == "NetB"
+    joins(r, 2)
+    assert r.link.scan_starts == 2 and joined(r)[4:6] == ["NetA", "NetA"]
+
+    # A plain retry ignores cooldowns: NetB, cooling and unproven, connected through the
+    # fallback, drops: its plain retry is NetB
+    r = cool_rig(networks=TWO, cooldown_failures=1)
+    r.fail = {"NetA": w.AP_NOT_FOUND}
+    r.join_now()
+    run_until_join(r)
+    r.set_link(w.LINK_UP)
+    r.advance(60)
+    assert r.state() == w.CONNECTED
+    no_traffic_now(r)
+    run_until_join(r)
+    assert joined(r)[2] == "NetA"  # every network cooling: the untried one
+    run_until_join(r)
+    assert joined(r)[3] == "NetB"  # a new round: the soonest-ending
+    r.advance(60)
+    assert r.state() == w.CONNECTED and net(r, 1)["cooling"]
+    r.set_link(w.LINK_DOWN)
+    r.advance(60)
+    run_until_join(r)
+    assert joined(r)[4] == "NetB" and net(r, 1)["cooling"]
+
+
+def test_S47_cooldown_config_and_view():
+    # cooldown_failures 0 with cooldowns on: ValueError; with them off: valid. cooldown_ms at
+    # most 2^28
+    assert rejects(cooldown_ms=1000, cooldown_failures=0)
+    assert not rejects(cooldown_ms=1000, cooldown_failures=1)
+    assert not rejects(cooldown_ms=0, cooldown_failures=0)
+    assert not rejects(cooldown_ms=1 << 28)
+    assert rejects(cooldown_ms=(1 << 28) + 1)
+    assert rejects(cooldown_ms=-1)
+    assert rejects(cooldown_failures=256)
+    assert rejects(cooldown_failures=-1)
+
+    # Cooldowns off (cooldown_failures 3, then 0): every network failing writes no slot; no
+    # cooldown, every state zero, and list order as in 0.9.1 (the status on the next network)
+    for failures in (3, 0):
+        r = Rig(networks=THREE, cooldown_failures=failures)
+        join_failing(r)
+        assert r.status()["ssid"] == "NetB"
+        r.run_failures(4)
+        assert r.counter("failures") == 5
+        assert joined(r) == ["NetA", "NetB", "NetC", "NetA", "NetB"]
+        s = r.status()
+        assert not s["cooldown_on"] and s["networks_cooling"] == 0
+        assert s["counters"]["cooldowns"] == 0
+        for i in range(3):
+            assert net(r, i) == {"failures": 0, "cooling": False, "cooldown_left_ms": 0}
+        assert all(slot[0] == 0xFF for slot in r.mgr._slots)
+
+    # get_network_state(): None unless 0 <= index < the number of networks
+    r = cool_rig(cooldown_ms=60000, cooldown_failures=1)
+    join_failing(r)
+    assert net(r, 0)["cooling"]
+    assert net(r, 3) is None and net(r, -1) is None and net(r, 256) is None
+
+    # The values (NetA failing, NetB and NetC uncounted): the time left counts down with the
+    # clock; at its end, not cooling
+    r = cool_rig(cooldown_ms=10000, cooldown_failures=2)
+    r.fail = {"NetA": w.AP_NOT_FOUND, "NetB": w.DRIVER_ERROR, "NetC": w.DRIVER_ERROR}
+    r.join_now()
+    run_until_join(r)
+    assert net(r, 0) == {"failures": 1, "cooling": False, "cooldown_left_ms": 0}
+    joins(r, 3)
+    st = net(r, 0)
+    left = st["cooldown_left_ms"]
+    assert st["failures"] == 0 and st["cooling"] and 1000 < left <= 10000
+    r.clock.add(1000)
+    assert net(r, 0)["cooldown_left_ms"] == left - 1000
+    r.clock.add(left - 1000)
+    assert net(r, 0) == {"failures": 0, "cooling": False, "cooldown_left_ms": 0}
+    assert r.status()["networks_cooling"] == 0 and r.counter("cooldowns") == 1
+
+    # The cooldown ends cooldown_ms after the failure's commit, exactly; a choice at that very
+    # clock reading takes NetA (no longer cooling), where one a ms earlier would take NetB
+    r = cool_rig(cooldown_ms=10000, cooldown_failures=1)
+    r.fail = {"NetA": w.AP_NOT_FOUND, "NetB": w.DRIVER_ERROR, "NetC": w.DRIVER_ERROR}
+    r.join_now()
+    end = r.first_event(w.EVENT_FAILED).tick + 10000
+    assert net(r, 0)["cooldown_left_ms"] == fake_ticks_diff(end, r.clock.t)
+    joins(r, 2)
+    assert joined(r)[2] == "NetC"
+    r.clock.add(50)
+    r.mgr.poll()  # NetC fails: BACKOFF, every network tried
+    assert r.state() == w.BACKOFF and fake_ticks_diff(end, r.clock.t) > 1000
+    r.clock.add(fake_ticks_diff(end, r.clock.t))
+    r.mgr.poll()
+    assert joined(r) == ["NetA", "NetB", "NetC", "NetA"]
+
+
+def test_S49_cooldown_slots():
+    # A fresh manager: eight free slots. Network 0's first failure takes one, which every read
+    # then finds
+    r = cool_rig(networks=TEN[:9])
+    assert [slot[0] for slot in r.mgr._slots] == [0xFF] * 8
+    r.fail = {"N1": w.DRIVER_ERROR, "N8": w.DRIVER_ERROR}
+    join_failing(r)
+    run_until_join(r)
+    assert sum(1 for slot in r.mgr._slots if slot[0] == 0) == 1
+    assert net(r, 0)["failures"] == 1
+
+    # Nine networks, N1 and N8 not counted in the first round: seven slots taken. In the
+    # second, N1 takes the free slot; N8 then replaces the slot not cooling with the fewest
+    # failures (N1's, not the lowest slot)
+    joins(r, 8)
+    assert joined(r)[9] == "N0"
+    r.fail = {}
+    joins(r, 9)
+    assert joined(r)[17:19] == ["N8", "N0"]
+    assert [net(r, i)["failures"] for i in (8, 1, 0, 2, 7)] == [1, 0, 2, 2, 2]
+
+    # Ten networks, each failure a cooldown: the slots fill, then (all eight cooling) N8 and N9
+    # replace the slots whose cooldowns end soonest (N0's and N1's)
+    r = cool_rig(networks=TEN, cooldown_failures=1)
+    join_failing(r)
+    joins(r, 10)
+    assert [net(r, i)["cooling"] for i in (8, 9, 2, 0, 1)] == [True, True, True, False, False]
+    assert r.status()["networks_cooling"] == 8 and r.counter("cooldowns") == 10
+    assert joined(r)[10] == "N0"
+
+
 def test_C07_status_bssid():
     # The BSSID line where the link reports one, after Channel; a link whose info() has no
     # "bssid" key (FakeLink's) shows none
@@ -3615,6 +4070,14 @@ def test_C07_status_bssid():
     r = Rig()
     r.connect_now()
     assert not any(line.startswith("BSSID") for line in w.status_lines(r.mgr))
+    assert not any(line.startswith("Cooldown") for line in w.status_lines(r.mgr))
+
+    # The Cooldown line with cooldowns on: the networks cooling now, the cooldowns so far
+    r = cool_rig(cooldown_ms=60000, cooldown_failures=1)
+    join_failing(r)
+    run_until_join(r)
+    run_until_join(r)
+    assert "Cooldown    : 2 cooling, 2 cooldowns" in w.status_lines(r.mgr)
 
 
 def test_P15_link_join_bssid():

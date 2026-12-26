@@ -555,6 +555,9 @@ static void fresh_manager(bool health)
   {
     cfg.health_period_ms = 200U;
     cfg.health_timeout_ms = 100U;
+    cfg.cooldown_ms = 300U; /* every counted failure a short cooldown */
+    cfg.cooldown_failures = 1U;
+    cfg.join_timeout_ms = 15U; /* a join that outlasts two flips fails, on any host's timing */
   }
 
   set_link(OWLINK_LINK_DOWN);
@@ -600,19 +603,29 @@ static void status_reader(void)
 {
   owlink_status_t st;
   owlink_scan_entry_t entry;
+  owlink_network_state_t first;
+  owlink_network_state_t second;
   owlink_result_t result;
   owlink_result_t scan_result;
+  owlink_result_t first_result;
+  owlink_result_t second_result;
 
   while (!stop_requested())
   {
     result = owlink_get_status(&s_wifi, &st);
     scan_result = owlink_get_scan_entry(&s_wifi, 1U, &entry);
+    first_result = owlink_get_network_state(&s_wifi, 0U, &first);
+    second_result = owlink_get_network_state(&s_wifi, 1U, &second); /* lists of 1 or 2 */
     test_lock_take();
     s_status_reads++;
     if ((result != OWLINK_OK) || (st.network_count == 0U) || (st.network >= st.network_count) ||
         (st.state >= OWLINK_STATE_COUNT) || !known_ssid(st.ssid) ||
         (scan_result != OWLINK_OK) || !known_ssid(entry.ssid) || !st.health_on ||
-        (st.counters.probe_failures > st.counters.probes))
+        (st.counters.probe_failures > st.counters.probes) || !st.cooldown_on ||
+        (st.networks_cooling > st.network_count) || (first_result != OWLINK_OK) ||
+        (first.cooling != (first.cooldown_left_ms != 0U)) || (first.cooldown_left_ms > 300U) ||
+        ((second_result != OWLINK_OK) && (second_result != OWLINK_ERR_NO_ENTRY)) ||
+        (second.cooldown_left_ms > 300U))
     {
       s_status_bad++;
     }
@@ -670,13 +683,14 @@ static void requester(void)
 /* The driver's side: the link flips, and the port's hook wakes the poller each time. */
 static void flipper(void)
 {
-  static const owlink_link_t links[4] = {OWLINK_LINK_UP, OWLINK_LINK_NO_IP, OWLINK_LINK_DOWN,
-                                         OWLINK_LINK_JOINING};
+  /* FAILED: a join that fails counts towards a cooldown. */
+  static const owlink_link_t links[5] = {OWLINK_LINK_UP, OWLINK_LINK_NO_IP, OWLINK_LINK_DOWN,
+                                         OWLINK_LINK_JOINING, OWLINK_LINK_FAILED};
   unsigned int i = 0U;
 
   while (!stop_requested())
   {
-    set_link(links[i % 4U]);
+    set_link(links[i % 5U]);
     ext_wake();
     test_lock_take();
     s_flips++;
@@ -805,6 +819,7 @@ static void test_T02_stress(void)
   int status_reads;
   int requests;
   int flips;
+  owlink_status_t st;
 
   printf("T02 the lock under requests, reports, status reads and wakes from four threads\n");
   fresh_manager(true);
@@ -834,13 +849,16 @@ static void test_T02_stress(void)
   requests = s_requests;
   flips = s_flips;
   test_lock_give();
-  printf("  %d lock takes, %d polls, %d status reads, %d requests, %d flips, %d events\n",
-         takes, polls, status_reads, requests, flips, event_count());
+  CHECK(owlink_get_status(&s_wifi, &st) == OWLINK_OK);
+  printf("  %d lock takes, %d polls, %d status reads, %d requests, %d flips, %d events, "
+         "%lu cooldowns\n",
+         takes, polls, status_reads, requests, flips, event_count(),
+         (unsigned long)st.counters.cooldowns);
   /* Each thread worked through the manager: every request kind once, every link twice. */
   CHECK(polls > 10);
   CHECK(status_reads > 10);
   CHECK(requests >= 8);
-  CHECK(flips >= 8);
+  CHECK(flips >= 10);
   CHECK(event_count() > 10);
 }
 
