@@ -1247,11 +1247,10 @@ static size_t owlink_text_len(const char *text, size_t limit)
 
 /* An SSID of 1 to OWLINK_SSID_MAX_LEN bytes (else OWLINK_ERR_SSID), and no password or one of
  * at most OWLINK_PASSWORD_MAX_LEN bytes (else OWLINK_ERR_PASSWORD); a @p pin (NULL or all zero:
- * none) that isn't a group address (else OWLINK_ERR_BSSID), on a port with join_bssid; no
- * password only on a @p port that can join an open network (else OWLINK_ERR_UNSUPPORTED). A
+ * none) that isn't a group address (else OWLINK_ERR_BSSID). The checks that need no port. A
  * driver copies them into fixed fields: cyw43 copies the SSID into a 36-byte buffer unchecked. */
-static owlink_result_t owlink_check_credentials(const owlink_port_t *port, const char *ssid,
-                                                const char *password, const owlink_bssid_t *pin)
+static owlink_result_t owlink_check_entry(const char *ssid, const char *password,
+                                          const owlink_bssid_t *pin)
 {
   owlink_result_t result = OWLINK_OK;
   bool pinned = (pin != NULL) && !owlink_bssid_is_zero(pin->addr);
@@ -1269,6 +1268,26 @@ static owlink_result_t owlink_check_credentials(const owlink_port_t *port, const
   else if (pinned && ((pin->addr[0] & 1U) != 0U))
   {
     result = OWLINK_ERR_BSSID;
+  }
+  else
+  {
+    /* Valid without a port. */
+  }
+
+  return result;
+}
+
+/* owlink_check_entry()'s checks, then a pin only on a port with join_bssid and no password only
+ * on a @p port that can join an open network (else OWLINK_ERR_UNSUPPORTED). */
+static owlink_result_t owlink_check_credentials(const owlink_port_t *port, const char *ssid,
+                                                const char *password, const owlink_bssid_t *pin)
+{
+  owlink_result_t result = owlink_check_entry(ssid, password, pin);
+  bool pinned = (pin != NULL) && !owlink_bssid_is_zero(pin->addr);
+
+  if (result != OWLINK_OK)
+  {
+    /* The entry's own code. */
   }
   else if (pinned && (port->join_bssid == NULL))
   {
@@ -1416,8 +1435,8 @@ owlink_result_t owlink_check_manager(const owlink_t *m)
  * API
  *-------------------------------------------------------------------------------------*/
 
-/* The number of owlink_result_t codes, OWLINK_OK to OWLINK_ERR_BSSID. */
-#define OWLINK_RESULT_COUNT 16U
+/* The number of owlink_result_t codes, OWLINK_OK to OWLINK_ERR_STORAGE. */
+#define OWLINK_RESULT_COUNT 17U
 
 owlink_result_t owlink_config_defaults(owlink_config_t *cfg)
 {
@@ -2014,13 +2033,53 @@ owlink_result_t owlink_report_traffic_ok(owlink_t *m, uint32_t connection)
   return owlink_report_traffic(m, connection, OWLINK_TRAFFIC_OK);
 }
 
+owlink_result_t owlink_config_check(const owlink_config_t *cfg)
+{
+  owlink_result_t result = OWLINK_ERR_NULL;
+
+  if (cfg != NULL)
+  {
+    result = owlink_check_config(cfg);
+  }
+
+  return result;
+}
+
+owlink_result_t owlink_networks_check(const owlink_network_t *networks,
+                                      const owlink_bssid_t *bssids, size_t count)
+{
+  owlink_result_t result = OWLINK_OK;
+
+  if (networks == NULL)
+  {
+    result = OWLINK_ERR_NULL;
+  }
+  else if ((count == 0U) || (count > OWLINK_NETWORKS_MAX))
+  {
+    result = OWLINK_ERR_NETWORKS;
+  }
+  else
+  {
+    size_t i = 0U;
+
+    while ((result == OWLINK_OK) && (i < count))
+    {
+      result = owlink_check_entry(networks[i].ssid, networks[i].password,
+                                  (bssids != NULL) ? &bssids[i] : NULL);
+      i++;
+    }
+  }
+
+  return result;
+}
+
 const char *owlink_result_name(owlink_result_t result)
 {
   static const char *const names[OWLINK_RESULT_COUNT] = {
       "OK", "ERR_NULL", "ERR_NOT_INIT", "ERR_SSID", "ERR_PASSWORD",
       "ERR_NETWORKS", "ERR_CONFIG", "ERR_PORT", "ERR_LOCK", "ERR_UNLOCK",
       "ERR_NOT_CONNECTED", "ERR_STALE", "ERR_UNSUPPORTED", "ERR_PLATFORM", "ERR_NO_ENTRY",
-      "ERR_BSSID"};
+      "ERR_BSSID", "ERR_STORAGE"};
   const char *name = "?";
 
   /* Compared unsigned: a negative value (MSVC's enums are signed) is out of range too. */

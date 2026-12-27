@@ -658,6 +658,15 @@ const char *owlink_state_name(owlink_state_t state);
 const char *owlink_reason_name(owlink_reason_t reason);
 const char *owlink_event_name(owlink_event_id_t id);
 
+/** The configuration checks owlink_init() makes that need no port: OWLINK_ERR_CONFIG for a bad
+ *  value. Any context. docs/api.md#owlink_config_check */
+owlink_result_t owlink_config_check(const owlink_config_t *cfg);
+
+/** The checks of a list that need no port (count, SSIDs, passwords, pins), each entry in turn.
+ *  Any context. docs/api.md#owlink_networks_check */
+owlink_result_t owlink_networks_check(const owlink_network_t *networks,
+                                      const owlink_bssid_t *bssids, size_t count);
+
 #ifdef __cplusplus
 }
 #endif

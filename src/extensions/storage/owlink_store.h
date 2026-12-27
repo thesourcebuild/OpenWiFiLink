@@ -1,0 +1,163 @@
+/**
+ * @file owlink_store.h
+ * @brief The store: up to 8 networks and the whole configuration in two slots of non-volatile
+ *        storage, through a backend of four functions; a power cut in a save loses nothing.
+ *
+ * Open loads; save writes the slot that isn't current and reads it back; erase forgets. Each
+ * call blocks for the storage, so the application makes it, never owlink_poll(); one task per
+ * store. The record and the backends: docs/storage.md.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef OWLINK_STORE_H
+#define OWLINK_STORE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "owlink.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** The most networks a record holds; more is OWLINK_ERR_NETWORKS. */
+#define OWLINK_STORE_NETWORKS_MAX 8U
+
+/** A record's size: the 16-byte header and version 1's 1316-byte body; a slot holds at least it. */
+#define OWLINK_STORE_RECORD_SIZE 1332U
+
+/** The longest inet_host and inet_path a record holds, in bytes; longer is OWLINK_ERR_CONFIG. */
+#define OWLINK_STORE_HOST_MAX 253U
+#define OWLINK_STORE_PATH_MAX 128U
+
+/** Storage of two slots (0 and 1), each erased and written as a unit; false: the storage failed.
+ *  The contract (erase, reads, a reopen): docs/storage.md#the-backend-contract */
+typedef struct
+{
+  void *ctx;                                                /**< passed to every function */
+  bool (*init)(void *ctx);                                  /**< at every open */
+  bool (*read)(void *ctx, uint8_t slot, uint32_t offset, uint8_t *buf, size_t len);
+  bool (*write)(void *ctx, uint8_t slot, const uint8_t *data, size_t len); /**< from 0 */
+  bool (*erase)(void *ctx, uint8_t slot); /**< after true the slot no longer reads as a record */
+  uint32_t slot_size;                     /**< at least OWLINK_STORE_RECORD_SIZE */
+} owlink_store_backend_t;
+
+/* Internal: the record's layout, written raw (little-endian, no padding). Applications never
+ * touch it; owlink_store_t holds one. docs/storage.md#the-record */
+typedef struct
+{
+  uint8_t magic[4];  /* "OWLS" */
+  uint16_t version;  /* 1: changes only if the layout must break */
+  uint16_t length;   /* the body bytes this writer filled */
+  uint32_t sequence; /* one up per save */
+  uint32_t crc;      /* CRC-32 of bytes 0 to 11 and the body's length bytes */
+} owlink_store_header_t;
+
+typedef struct
+{
+  char ssid[OWLINK_SSID_MAX_LEN + 1U];         /* 1 to 32 bytes and a NUL */
+  char password[OWLINK_PASSWORD_MAX_LEN + 1U]; /* 0 to 64 bytes and a NUL; unused when open */
+  uint8_t bssid[6];                            /* all zero: no pin */
+  uint8_t flags;                               /* bit 0: has a password (clear: open) */
+} owlink_store_net_t;
+
+typedef struct
+{
+  uint32_t poll_period_ms;
+  uint32_t start_timeout_ms;
+  uint32_t join_timeout_ms;
+  uint32_t recovery_timeout_ms;
+  uint32_t backoff_base_ms;
+  uint32_t backoff_max_ms;
+  uint32_t leave_timeout_ms;
+  uint32_t scan_timeout_ms;
+  uint32_t health_period_ms;
+  uint32_t health_timeout_ms;
+  uint32_t cooldown_ms;
+  uint32_t roam_check_ms;
+  uint32_t roam_scan_ms;
+  uint32_t roam_scan_min_ms;
+  uint32_t inet_period_ms;
+  uint32_t inet_timeout_ms;
+  int16_t roam_rssi_dbm;
+  uint16_t inet_port;
+  uint16_t inet_status;
+  uint8_t jitter_pct;
+  uint8_t restart_after_failures;
+  uint8_t select;
+  uint8_t prefer_last;
+  uint8_t health_failures;
+  uint8_t scan_bssid;
+  uint8_t cooldown_failures;
+  uint8_t roam_margin_db;
+  uint8_t roam_scope;
+  uint8_t inet_kind;
+  uint8_t inet_failures;
+  uint8_t inet_rejoin;
+  uint8_t health_target[4];
+  uint8_t inet_dns_server[4];
+  uint8_t flags; /* bit 0: a configuration; 1: inet_host not NULL; 2: inet_path not NULL */
+  uint8_t count; /* networks, 1 to 8 */
+  char inet_host[OWLINK_STORE_HOST_MAX + 1U];
+  char inet_path[OWLINK_STORE_PATH_MAX + 1U];
+  owlink_store_net_t net[OWLINK_STORE_NETWORKS_MAX]; /* count used; the rest zero */
+  uint8_t reserved[1];                               /* to a multiple of 4 */
+} owlink_store_body_t;
+
+typedef struct
+{
+  owlink_store_header_t header;
+  owlink_store_body_t body;
+} owlink_store_record_t;
+
+/** A store (static, the application's): its backend and the record a save fills. */
+typedef struct
+{
+  owlink_store_backend_t backend;
+  bool opened;
+  int8_t current;   /**< the slot holding the loaded or saved record; -1: none */
+  uint32_t highest; /**< the highest sequence seen; a save writes one past it */
+  owlink_store_record_t record;
+} owlink_store_t;
+
+/** What open loaded (static, the application's): pointers into its own text, so it is never
+ *  copied, and the manager borrows it like any list. */
+typedef struct
+{
+  owlink_network_t networks[OWLINK_STORE_NETWORKS_MAX];
+  owlink_bssid_t bssids[OWLINK_STORE_NETWORKS_MAX];
+  size_t count;            /**< 0 when nothing loaded */
+  bool has_config;         /**< false: config holds the defaults */
+  owlink_config_t config;
+  uint32_t sequence;       /**< the record's; 0 when nothing loaded */
+  char ssid[OWLINK_STORE_NETWORKS_MAX][OWLINK_SSID_MAX_LEN + 1U];
+  char password[OWLINK_STORE_NETWORKS_MAX][OWLINK_PASSWORD_MAX_LEN + 1U];
+  char inet_host[OWLINK_STORE_HOST_MAX + 1U];
+  char inet_path[OWLINK_STORE_PATH_MAX + 1U];
+} owlink_store_data_t;
+
+/** Open @p s on @p backend (copied) and load the newest valid record into @p out (empty on
+ *  anything but OWLINK_OK); OWLINK_ERR_NO_ENTRY leaves the store open. docs/storage.md#open */
+owlink_result_t owlink_store_open(owlink_store_t *s, const owlink_store_backend_t *backend,
+                                  owlink_store_data_t *out);
+
+/** Save @p count networks (@p bssids NULL: no pins) and @p cfg (NULL: none) into the slot that
+ *  isn't current, read back. docs/storage.md#save */
+owlink_result_t owlink_store_save(owlink_store_t *s, const owlink_network_t *networks,
+                                  const owlink_bssid_t *bssids, size_t count,
+                                  const owlink_config_t *cfg);
+
+/** Erase both slots, the current one last. docs/storage.md#erase */
+owlink_result_t owlink_store_erase(owlink_store_t *s);
+
+/* Internal, for the tests: zlib's CRC-32, continued from @p crc (0 to start). */
+uint32_t owlink_store_crc32(uint32_t crc, const uint8_t *data, size_t len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* OWLINK_STORE_H */

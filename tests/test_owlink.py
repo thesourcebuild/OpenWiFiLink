@@ -6091,6 +6091,488 @@ def test_P18_link_http_probe():
     assert mod.udp().closes == 1 and mod.tcp().closes == 1
 
 
+# ---------------------------------------------------------------------------------------
+#  The store (micropython/owlink_store.py): P19 to P21, the C K01 to K08's cases
+# ---------------------------------------------------------------------------------------
+
+import owlink_store as ws  # noqa: E402
+import struct  # noqa: E402
+
+_ST_SLOT = 2048
+_ST_NET0 = 16 + 475
+
+
+class RamBackend:
+    """Two 2 KB slots in RAM that can fail, tear or change each step on command."""
+
+    slot_size = _ST_SLOT
+
+    def __init__(self):
+        self.mem = [bytearray(b"\xff" * _ST_SLOT), bytearray(b"\xff" * _ST_SLOT)]
+        self.inits = 0
+        self.reads = 0
+        self.erases = 0
+        self.writes = 0
+        self.bad = False
+        self.clear()
+
+    def clear(self):
+        self.init_ok = True
+        self.fail_read = 0        # this read call (from 1) returns False
+        self.short_read = False   # reads return one byte fewer
+        self.fail_erase_from = 0  # erase calls from this one return False
+        self.fail_erase_only = 0  # this erase call returns False
+        self.raise_erase_only = 0  # this erase call raises
+        self.tear = 0             # a write stores this many bytes and returns False
+        self.write_false = False  # a write stores everything and returns False
+        self.write_raises = False
+        self.corrupt = False      # a write stores byte 200 inverted
+        self.flip_read_slot = -1  # reads of this slot return byte 300 inverted
+        self.flip_body_slot = -1  # this slot's flip_body_nth body read returns a byte inverted
+        self.flip_body_nth = 0
+        self.body_reads = [0, 0]
+        self.header_only = False  # erase() sets only the header to 0xFF
+
+    def init(self):
+        self.inits += 1
+        return self.init_ok
+
+    def read(self, slot, offset, n):
+        self.reads += 1
+        if slot not in (0, 1) or offset + n > _ST_SLOT:
+            self.bad = True
+            return False
+        if self.reads == self.fail_read:
+            return False
+        data = bytearray(self.mem[slot][offset:offset + n])
+        if self.flip_read_slot == slot and offset <= 300 < offset + n:
+            data[300 - offset] ^= 0xFF
+        if offset == 16 and self.flip_body_slot == slot:
+            self.body_reads[slot] += 1
+            if self.body_reads[slot] == self.flip_body_nth:
+                data[5] ^= 0xFF
+        if self.short_read:
+            data = data[:-1]
+        return bytes(data)
+
+    def write(self, slot, data):
+        self.writes += 1
+        if self.write_raises:
+            raise OSError(28)
+        if self.tear:
+            self.mem[slot][:self.tear] = data[:self.tear]
+            return False
+        self.mem[slot][:len(data)] = data
+        if self.corrupt:
+            self.mem[slot][200] ^= 0xFF
+        return not self.write_false
+
+    def erase(self, slot):
+        self.erases += 1
+        if self.erases == self.raise_erase_only:
+            raise OSError(99)
+        if self.erases == self.fail_erase_only or (self.fail_erase_from and
+                                                   self.erases >= self.fail_erase_from):
+            return False
+        n = 16 if self.header_only else _ST_SLOT
+        self.mem[slot][:n] = b"\xff" * n
+        return True
+
+
+def _st_fix_crc(b, slot):
+    m = b.mem[slot]
+    length = m[6] | (m[7] << 8)
+    m[12:16] = struct.pack("<I", ws.crc32(bytes(m[16:16 + length]), ws.crc32(bytes(m[:12]))))
+
+
+def _st_set_seq(b, slot, seq):
+    b.mem[slot][8:12] = struct.pack("<I", seq)
+    _st_fix_crc(b, slot)
+
+
+def _st_poke(b, offset, value, slot=1):
+    b.mem[slot][16 + offset] = value
+    _st_fix_crc(b, slot)
+
+
+def _st_seq(b, slot):
+    return struct.unpack_from("<I", b.mem[slot], 8)[0]
+
+
+def _st_setup(two=False):
+    """A fresh backend, a store on it with "A" saved (slot 0, sequence 1), and "B" with two."""
+    b = RamBackend()
+    s = ws.Store(b)
+    assert s.data is None
+    s.save([("A", "passA")])
+    if two:
+        s.save([("B", "passB")])
+    return b, s
+
+
+def _st_loads(b, ssid):
+    """A new store on b; it when it loaded a record whose first SSID is ssid, else None."""
+    s = ws.Store(b)
+    if s.data is not None and s.data.networks[0][0] == ssid:
+        return s
+    return None
+
+
+def _st_raises(exc, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except exc:
+        return True
+    return False
+
+
+def _st_full_config(host=None, path=None):
+    """Every configuration keyword away from its default, the strings at their longest."""
+    if host is None:
+        host = ".".join(("a" * 63, "a" * 63, "a" * 63, "a" * 61))
+    if path is None:
+        path = "/" + "".join(chr(ord("A") + i % 26) for i in range(1, 128))
+    return dict(
+        poll_period_ms=40, start_timeout_ms=6000, join_timeout_ms=21000,
+        recovery_timeout_ms=22000, backoff_base_ms=1500, backoff_max_ms=31000, jitter_pct=40,
+        restart_after_failures=6, leave_timeout_ms=350, select=w.SELECT_STRONGEST,
+        prefer_last=True, scan_timeout_ms=11000, health_period_ms=30000,
+        health_timeout_ms=4000, health_failures=3, health_target=(10, 0, 0, 1),
+        scan_bssid=True, cooldown_ms=60000, cooldown_failures=4, roam_rssi_dbm=-70,
+        roam_check_ms=6000, roam_scan_ms=120000, roam_scan_min_ms=70000, roam_margin_db=9,
+        roam_scope=w.ROAM_LIST, inet_period_ms=60000, inet_kind=w.INET_HTTP, inet_host=host,
+        inet_path=path, inet_port=8080, inet_status=200, inet_dns_server=(8, 8, 4, 4),
+        inet_timeout_ms=4500, inet_failures=3, inet_rejoin=True)
+
+
+def _st_eight():
+    nets = [("net%d" % i, "pass%d" % i) for i in range(8)]
+    nets[0] = ("net0", None)
+    nets[1] = ("net1", "")
+    nets[2] = ("S" * 32, "P" * 64, b"\x02\x00\x00\x00\x00\x22")
+    nets[3] = ("net3", "pass3", b"\x0a\x33\x00\x00\x00\x00")
+    nets[7] = ("net7", "pass7", b"\x02\x00\x00\x00\x77\x00")
+    return nets
+
+
+def test_P19_store_round_trip():
+    b = RamBackend()
+    s = ws.Store(b)
+    cfg = _st_full_config()
+    nets = _st_eight()
+    s.save(nets, cfg)
+    s2 = ws.Store(b)
+    d = s2.data
+    assert d.sequence == 1 and d.config == cfg
+    assert d.networks == [(e[0], e[1], e[2] if len(e) == 3 else None) for e in nets]
+    w.OWLink(w._CheckLink(), networks=d.networks, now_ms=lambda: 0,
+             ticks_diff=fake_ticks_diff, rand32=lambda: 0, **d.config)
+    # One network, no configuration; {} writes the same bytes as None
+    s2.save([("net0", None)])
+    d = ws.Store(b).data
+    assert d.config == {} and d.networks == [("net0", None, None)] and d.sequence == 2
+    first = bytes(b.mem[1][:ws.RECORD_SIZE])
+    s2.save([("net0", None)], {})
+    b.mem[0][8:12] = b.mem[1][8:12]  # the sequences apart, the bytes equal
+    _st_fix_crc(b, 0)
+    assert bytes(b.mem[0][:ws.RECORD_SIZE]) == first
+    # "" and None kept apart with the probe off; the data never changes after open
+    s3 = ws.Store(b)
+    loaded = s3.data
+    s3.save([("x", None)], {"inet_host": "", "inet_path": None})
+    assert s3.data is loaded
+    d = ws.Store(b).data
+    assert d.config["inet_host"] == "" and d.config["inet_path"] is None
+    assert not b.bad
+
+
+def test_P19_store_slots():
+    b, s = _st_setup()
+    assert _st_seq(b, 0) == 1
+    s.save([("A", "passA")])
+    assert _st_seq(b, 1) == 2
+    s.save([("C", None)])
+    assert _st_seq(b, 0) == 3 and _st_loads(b, "C").data.sequence == 3
+    inits = b.inits
+    s2 = _st_loads(b, "C")
+    assert b.inits == inits + 1
+    s2.save([("A", "passA")])  # slot 0 the newer: the save outranks both
+    assert _st_seq(b, 1) == 4 and _st_loads(b, "A")
+    b, s = _st_setup(True)
+    _st_set_seq(b, 0, 0xFFFFFFFF)
+    _st_set_seq(b, 1, 1)
+    assert _st_loads(b, "B")
+    _st_set_seq(b, 0, 1)
+    _st_set_seq(b, 1, 0xFFFFFFFF)
+    assert _st_loads(b, "A")
+    _st_set_seq(b, 0, 5)
+    _st_set_seq(b, 1, 5)
+    assert _st_loads(b, "A")
+    b, s = _st_setup()
+    _st_set_seq(b, 0, 0x80000000)
+    s2 = _st_loads(b, "A")
+    assert s2.data.sequence == 0x80000000
+    s2.save([("C", None)])
+    assert _st_seq(b, 1) == 0x80000001 and _st_loads(b, "C")
+    assert ws.Store(RamBackend()).data is None
+    b, s = _st_setup()
+    b.mem[0][6:8] = b"\xff\xff"
+    assert ws.Store(b).data is None
+    b.mem[0][6:8] = struct.pack("<H", _ST_SLOT - 15)
+    assert ws.Store(b).data is None
+    b.mem[0][6:8] = struct.pack("<H", _ST_SLOT - 16)
+    b.mem[0][16 + 1316:_ST_SLOT] = bytes(_ST_SLOT - 16 - 1316)
+    _st_fix_crc(b, 0)
+    assert _st_loads(b, "A") and not b.bad
+
+
+def test_P19_store_failures():
+    n = [("N", "passN")]
+
+    def failed(b, s):
+        try:
+            s.save(n)
+        except OSError:
+            b.clear()
+            return True
+        return False
+
+    b, s = _st_setup()
+    b.fail_erase_from = b.erases + 1
+    assert failed(b, s) and _st_loads(b, "A")
+    b, s = _st_setup()
+    b.tear = 100
+    assert failed(b, s) and b.mem[1][0] == 0xFF and _st_loads(b, "A")
+    for second_fails, new in ((False, "A"), (True, "N")):
+        b, s = _st_setup()
+        b.write_false = True
+        b.fail_erase_only = b.erases + 2 if second_fails else 0
+        assert failed(b, s) and _st_loads(b, new)
+        b, s = _st_setup()
+        b.flip_read_slot = 1
+        b.fail_erase_only = b.erases + 2 if second_fails else 0
+        assert failed(b, s) and _st_loads(b, new)
+        b, s = _st_setup()
+        b.corrupt = True
+        b.fail_erase_only = b.erases + 2 if second_fails else 0
+        assert failed(b, s) and _st_loads(b, "A")
+    # The same target next time
+    b, s = _st_setup()
+    b.write_false = True
+    assert failed(b, s)
+    s.save([("C", "passC")])
+    assert _st_seq(b, 1) == 2 and _st_loads(b, "C")
+    # A torn erase, a flipped header byte, a flipped body byte
+    b, s = _st_setup(True)
+    b.mem[1][16 + 500:16 + 700] = b"\xff" * 200
+    assert _st_loads(b, "A")
+    b, s = _st_setup(True)
+    b.mem[1][9] ^= 1
+    assert _st_loads(b, "A")
+    b, s = _st_setup(True)
+    b.mem[1][19] ^= 0x40
+    assert _st_loads(b, "A")
+    # erase() cut after its first slot; then the current slot's erase failing and a save
+    b, s = _st_setup(True)
+    b.fail_erase_from = b.erases + 2
+    assert _st_raises(OSError, s.erase)
+    b.clear()
+    assert _st_loads(b, "B")
+    b, s = _st_setup(True)
+    b.fail_erase_from = b.erases + 2
+    assert _st_raises(OSError, s.erase)
+    b.clear()
+    s.save([("C", "passC")])
+    assert _st_seq(b, 0) == 3 and _st_loads(b, "C")
+    # At open, the newer body reads differently the second time
+    b, s = _st_setup(True)
+    b.flip_body_slot = 1
+    b.flip_body_nth = 2
+    s2 = _st_loads(b, "A")
+    assert s2 and s2.current == 0
+    b.clear()
+    s2.save([("C", "passC")])
+    assert _st_seq(b, 1) == 3 and _st_loads(b, "C")
+    # A write that raises, whose second erase raises too: the write's error is seen
+    b, s = _st_setup()
+    b.write_raises = True
+    b.raise_erase_only = b.erases + 2
+    try:
+        s.save(n)
+        assert False, "no error"
+    except OSError as e:
+        assert e.args[0] == 28
+    assert not b.bad
+
+
+def test_P19_store_checks():
+    def invalid(patch):
+        """Slot 1 patched: it is skipped and slot 0 loads."""
+        b, s = _st_setup(True)
+        patch(b)
+        _st_fix_crc(b, 1)
+        return _st_loads(b, "A") is not None
+
+    b, s = _st_setup(True)
+    b.mem[1][6:8] = struct.pack("<H", 1316 + 20)
+    b.mem[1][16 + 1316:16 + 1336] = b"\x5a" * 20
+    _st_fix_crc(b, 1)
+    assert _st_loads(b, "B")
+    assert invalid(lambda b: b.mem[1].__setitem__(slice(6, 8), struct.pack("<H", 1300)))
+    assert invalid(lambda b: b.mem[1].__setitem__(4, 2))
+    assert invalid(lambda b: b.mem[1].__setitem__(0, ord("X")))
+    assert invalid(lambda b: b.mem[1].__setitem__(slice(_ST_NET0, _ST_NET0 + 33), b"x" * 33))
+    assert invalid(lambda b: b.mem[1].__setitem__(slice(_ST_NET0 + 33, _ST_NET0 + 98),
+                                                  b"x" * 65))
+    assert invalid(lambda b: b.mem[1].__setitem__(16 + 91, 0))
+    assert invalid(lambda b: b.mem[1].__setitem__(16 + 91, 9))
+    assert invalid(lambda b: b.mem[1].__setitem__(_ST_NET0, 0))
+    for offset, value in ((73, 2), (0, 0)):  # a boolean of 2; poll_period_ms 0
+        b, s = _st_setup()
+        s.save(_st_eight(), _st_full_config())
+        _st_poke(b, offset, value)
+        assert _st_loads(b, "A")
+    b, s = _st_setup()
+    cfg = _st_full_config()
+    cfg["inet_period_ms"] = 0  # the host unchecked by the configuration: only its NUL counts
+    s.save(_st_eight(), cfg)
+    b.mem[1][16 + 92:16 + 346] = b"h" * 254
+    _st_fix_crc(b, 1)
+    assert _st_loads(b, "A")
+    # Flag bit 0 clear: nothing of the configuration area is read
+    b, s = _st_setup(True)
+    _st_poke(b, 73, 2)
+    _st_poke(b, 0, 0)
+    b.mem[1][16 + 92:16 + 346] = b"h" * 254
+    _st_poke(b, 90, 0x06)
+    assert _st_loads(b, "B").data.config == {}
+    # Unknown flag bits ignored
+    b, s = _st_setup(True)
+    _st_poke(b, 90, 0x80)
+    _st_poke(b, 475 + 104, 0x81)
+    assert _st_loads(b, "B").data.networks == [("B", "passB", None)]
+    # A newer record whose body fails is skipped, then outranked and replaced
+    b, s = _st_setup(True)
+    _st_poke(b, 91, 0)
+    s2 = _st_loads(b, "A")
+    s2.save([("C", None)])
+    assert _st_seq(b, 1) == 3 and _st_loads(b, "C")
+
+
+def test_P19_store_results():
+    class Missing(RamBackend):
+        def __init__(self, name):
+            RamBackend.__init__(self)
+            setattr(self, name, None)
+
+    for name in ("init", "read", "write", "erase"):
+        assert _st_raises(ValueError, ws.Store, Missing(name))
+    small = RamBackend()
+    small.slot_size = ws.RECORD_SIZE - 1
+    assert _st_raises(ValueError, ws.Store, small)
+    b, s = _st_setup(True)
+    b.init_ok = False
+    assert _st_raises(OSError, ws.Store, b)
+    b.clear()
+    b.fail_read = b.reads + 1
+    assert _st_raises(OSError, ws.Store, b)
+    b.clear()
+    b.short_read = True
+    assert _st_raises(OSError, ws.Store, b)
+    b.clear()
+    s = ws.Store(RamBackend())
+    one = [("X", None)]
+    for networks in ([], [("n%d" % i, None) for i in range(9)], [("", None)],
+                     [("X", "p" * 65)], [("X", None, b"\x01\x00\x00\x00\x00\x00")]):
+        assert _st_raises(ValueError, s.save, networks)
+    for config in ({"poll_period_ms": 0}, {"poll_period_ms": 1.5}, {"poll_period_ms": "50"},
+                   {"health_timeout_ms": -1}, {"restart_after_failures": 256},
+                   {"inet_host": 5}, {"inet_host": "a" * 254}, {"inet_path": "/" + "p" * 128},
+                   {"prefer_last": 2}, {"health_target": (1, 2, 3)},
+                   {"scan_timeout_ms": 1 << 32}, {"inet_port": 65536}):
+        assert _st_raises(ValueError, s.save, one, config), config
+    assert _st_raises(TypeError, s.save, one, {"now_ms": 0})
+    assert _st_raises(TypeError, s.save, one, {"networks": 0})
+    assert s.highest == 0
+    s.save(one)
+    s.erase()
+    assert s.current == -1 and ws.Store(s._backend).data is None
+
+
+def test_P20_store_bytes():
+    assert struct.calcsize(ws._HEADER) == 16
+    assert struct.calcsize("<" + ws._NET) == 105
+    assert struct.calcsize(ws._BODY) == 1316
+    assert ws.crc32(b"123456789") == 0xCBF43926
+    saved = ws._binascii_crc32
+    ws._binascii_crc32 = None
+    try:
+        assert ws.crc32(b"123456789") == 0xCBF43926
+        assert ws.crc32(b"56789", ws.crc32(b"1234")) == 0xCBF43926
+    finally:
+        ws._binascii_crc32 = saved
+    b = RamBackend()
+    s = ws.Store(b)
+    s.save([("home", "secret-pass", b"\x02\x11\x22\x33\x44\x55"), ("cafe", None)],
+           _st_full_config("example.com", "/generate_204"))
+    m = b.mem[0]
+    assert struct.unpack_from("<I", m, 12)[0] == 0x0C69A7A4  # K06's constant
+    assert bytes(m[:4]) == b"OWLS" and m[6] == 0x24 and m[7] == 0x05
+    assert m[16 + 90] == 0x07 and m[16 + 91] == 2 and m[_ST_NET0 + 104] == 1
+
+
+def test_P21_file_backend_and_checks():
+    import os
+    try:
+        import tempfile
+        folder = tempfile.mkdtemp()
+    except ImportError:  # MicroPython's unix and windows ports
+        folder = "owlink_store_test"
+        try:
+            os.mkdir(folder)
+        except OSError:
+            pass
+    prefix = folder + "/owlink"
+    try:
+        f = ws.FileBackend(prefix)
+        assert f.read(0, 0, 4) == b"\xff" * 4  # missing
+        assert f.erase(1) is True              # missing
+        s = ws.Store(f)
+        assert s.data is None
+        s.save([("A", "passA")])               # a first save
+        with open(prefix + ".0", "wb") as out:
+            out.write(b"OW")                   # short
+        assert f.read(0, 0, 4) == b"OW\xff\xff"
+        assert ws.Store(f).data is None
+        s = ws.Store(f)
+        s.save([("B", None)])
+        assert ws.Store(f).data.networks == [("B", None, None)]
+        s.erase()
+        assert ws.Store(f).data is None
+    finally:
+        for slot in (0, 1):
+            try:
+                os.remove("%s.%d" % (prefix, slot))
+            except OSError:
+                pass
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
+    # check_config(), check_networks() and the defaults
+    w.check_config()
+    w.check_config(**_st_full_config())
+    assert _st_raises(TypeError, w.check_config, ssid="x")
+    assert _st_raises(ValueError, w.check_config, poll_period_ms=0)
+    assert w.check_networks([("a", None)]) == (("a", None, None),)
+    assert _st_raises(ValueError, w.check_networks, [("", None)])
+    link = w.OWLink(w._CheckLink(), networks=(("x", None),), now_ms=lambda: 0,
+                    ticks_diff=fake_ticks_diff, rand32=lambda: 0)
+    for key, value in w._CONFIG_DEFAULTS.items():
+        got = getattr(link, key)
+        assert (tuple(got) if key in ("health_target", "inet_dns_server") else got) == value, key
+
+
 def main():
     failures = 0
     tests = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_")]

@@ -3303,16 +3303,17 @@ static bool is_pattern(const owlink_t *m)
 /* S33: every function's result codes, in the order it checks (docs/api.md); C only. */
 static void test_S33_result_codes(void)
 {
-  static const char *const names[16] = {
+  static const char *const names[17] = {
       "OK",         "ERR_NULL", "ERR_NOT_INIT", "ERR_SSID",         "ERR_PASSWORD",
       "ERR_NETWORKS", "ERR_CONFIG", "ERR_PORT",  "ERR_LOCK",         "ERR_UNLOCK",
       "ERR_NOT_CONNECTED", "ERR_STALE", "ERR_UNSUPPORTED", "ERR_PLATFORM", "ERR_NO_ENTRY",
-      "ERR_BSSID"};
-  static const owlink_result_t codes[16] = {
+      "ERR_BSSID", "ERR_STORAGE"};
+  static const owlink_result_t codes[17] = {
       OWLINK_OK,          OWLINK_ERR_NULL,     OWLINK_ERR_NOT_INIT, OWLINK_ERR_SSID,
       OWLINK_ERR_PASSWORD, OWLINK_ERR_NETWORKS, OWLINK_ERR_CONFIG,   OWLINK_ERR_PORT,
       OWLINK_ERR_LOCK,    OWLINK_ERR_UNLOCK,   OWLINK_ERR_NOT_CONNECTED, OWLINK_ERR_STALE,
-      OWLINK_ERR_UNSUPPORTED, OWLINK_ERR_PLATFORM, OWLINK_ERR_NO_ENTRY, OWLINK_ERR_BSSID};
+      OWLINK_ERR_UNSUPPORTED, OWLINK_ERR_PLATFORM, OWLINK_ERR_NO_ENTRY, OWLINK_ERR_BSSID,
+      OWLINK_ERR_STORAGE};
   static const owlink_bssid_t group_pins[3] = {
       {{0U, 0U, 0U, 0U, 0U, 0U}}, {{0x01U, 0U, 0U, 0U, 0U, 1U}}, {{0U, 0U, 0U, 0U, 0U, 0U}}};
   static const owlink_network_t two[2] = {{"NetA", "pass-a"}, {"NetB", "pass-b"}};
@@ -3334,14 +3335,14 @@ static void test_S33_result_codes(void)
   int mode;
   int i;
 
-  /* owlink_result_name(): the numbers are fixed (OWLINK_OK 0, then 1 to 15 as listed); each
+  /* owlink_result_name(): the numbers are fixed (OWLINK_OK 0, then 1 to 16 as listed); each
    * name is the constant's without OWLINK_; "?" out of range, a negative value too. */
-  for (i = 0; i < 16; i++)
+  for (i = 0; i < 17; i++)
   {
     ASSERT_EQ(codes[i], i);
     ASSERT_TRUE(strcmp(owlink_result_name(codes[i]), names[i]) == 0);
   }
-  ASSERT_TRUE(strcmp(owlink_result_name((owlink_result_t)16), "?") == 0);
+  ASSERT_TRUE(strcmp(owlink_result_name((owlink_result_t)17), "?") == 0);
   ASSERT_TRUE(strcmp(owlink_result_name((owlink_result_t)-1), "?") == 0);
 
   /* The reasons: OWLINK_REASON_ROAMING appended (the count grows by one), its name. Read from

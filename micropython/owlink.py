@@ -1274,6 +1274,54 @@ def link_for(wlan, platform=None):
     raise ValueError("no WiFi link for the %s driver" % driver)
 
 
+# The 35 configuration keywords with OWLink's defaults (the C owlink_config_t's fields).
+_CONFIG_DEFAULTS = {
+    "poll_period_ms": 50, "start_timeout_ms": 5000, "join_timeout_ms": 20000,
+    "recovery_timeout_ms": 20000, "backoff_base_ms": 1000, "backoff_max_ms": 30000,
+    "jitter_pct": 50, "restart_after_failures": 5, "leave_timeout_ms": 300,
+    "select": SELECT_ORDER, "prefer_last": False, "scan_timeout_ms": 10000,
+    "health_period_ms": 0, "health_timeout_ms": 5000, "health_failures": 2,
+    "health_target": (0, 0, 0, 0), "scan_bssid": False, "cooldown_ms": 0,
+    "cooldown_failures": 3, "roam_rssi_dbm": 0, "roam_check_ms": 5000, "roam_scan_ms": 0,
+    "roam_scan_min_ms": 60000, "roam_margin_db": 8, "roam_scope": ROAM_SAME_SSID,
+    "inet_period_ms": 0, "inet_kind": INET_DNS, "inet_host": None, "inet_path": None,
+    "inet_port": 80, "inet_status": 204, "inet_dns_server": (0, 0, 0, 0),
+    "inet_timeout_ms": 5000, "inet_failures": 2, "inet_rejoin": False,
+}
+
+
+class _CheckLink:
+    """A link with every method, never called: check_config() builds an OWLink on it."""
+
+    def _none(self, *args):
+        return None
+
+    join = leave = read = radio_restart = info = _none
+    scan_start = scan_poll = scan_entry = probe_start = probe_read = join_bssid = _none
+    dns_start = dns_read = http_start = http_read = _none
+
+
+def _check_zero(*args):
+    return 0
+
+
+def check_config(**config):
+    """Raise as OWLink would for these configuration keywords, without a link (the C
+    owlink_config_check()): TypeError for a keyword that isn't one of the 35, ValueError for a
+    bad value."""
+    for key in config:
+        if key not in _CONFIG_DEFAULTS:
+            raise TypeError("not a configuration keyword: " + str(key))
+    OWLink(_CheckLink(), networks=(("check", None),), now_ms=_check_zero,
+           ticks_diff=lambda a, b: a - b, rand32=_check_zero, **config)
+
+
+def check_networks(networks):
+    """The checks of a list that need no link (the C owlink_networks_check()): ValueError, else
+    the entries as (ssid, password, bssid or None)."""
+    return _freeze_networks(networks)
+
+
 class OWLink:
     """The manager (README.md describes the transition table this class implements row by
     row). now_ms, ticks_diff and rand32 can be injected, for the

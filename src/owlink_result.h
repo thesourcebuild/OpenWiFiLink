@@ -35,7 +35,8 @@ typedef enum
   OWLINK_ERR_UNSUPPORTED,   /**< not in this build or port (an open network, a pin it can't join) */
   OWLINK_ERR_PLATFORM,      /**< the SDK refused a step of the port's setup */
   OWLINK_ERR_NO_ENTRY,      /**< no entry at that index (owlink_get_scan_entry()) */
-  OWLINK_ERR_BSSID          /**< a pinned BSSID that is a group (broadcast, multicast) address */
+  OWLINK_ERR_BSSID,         /**< a pinned BSSID that is a group (broadcast, multicast) address */
+  OWLINK_ERR_STORAGE        /**< the storage refused a read, write or erase, or read back wrong */
 } owlink_result_t;
 
 /** The code's name without OWLINK_ ("OK", "ERR_LOCK", ...); "?" for a value out of range.

@@ -141,7 +141,8 @@ add_library(owlink STATIC
   src/owlink_roam.c
   src/owlink_scan.c
   src/owlink_select.c
-  src/owlink_status.c)
+  src/owlink_status.c
+  src/extensions/storage/owlink_store.c)
 add_library(OpenWiFiLink::owlink ALIAS owlink)
 target_include_directories(owlink PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 set_target_properties(owlink PROPERTIES
@@ -191,6 +192,20 @@ if(OWLINK_BUILD_TESTS)
     target_compile_options(test_owlink PRIVATE -Wall -Wextra -Wpedantic -Werror)
   endif()
   add_test(NAME test_owlink COMMAND test_owlink)
+
+  # The store (K01 to K08) on a RAM fake backend.
+  add_executable(test_owlink_store tests/test_owlink_store.c)
+  target_link_libraries(test_owlink_store PRIVATE owlink)
+  set_target_properties(test_owlink_store PROPERTIES
+    C_STANDARD 99
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF)
+  if(MSVC)
+    target_compile_options(test_owlink_store PRIVATE /W4 /WX)
+  else()
+    target_compile_options(test_owlink_store PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  add_test(NAME test_owlink_store COMMAND test_owlink_store)
 
   # The core under real threads, through the host's OpenRTOSAL adapter: Win32 on Windows
   # (MinGW included, whose posix thread model has pthreads too), else pthreads. The choice
