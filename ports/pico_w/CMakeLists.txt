@@ -44,3 +44,19 @@ target_compile_definitions(owlink_pico_w INTERFACE OWLINK_LWIP_ICMP=1 OWLINK_LWI
 
 # rand32 = get_rand_32()
 target_link_libraries(owlink_pico_w INTERFACE pico_rand)
+
+# The store on the board's flash (src/extensions/storage): link owlink_store_pico beside
+# owlink_pico_w. hardware_flash is linked here, not left to arrive through the cyw43 driver.
+# The region and the FreeRTOS settings: docs/storage.md#pico-sdk
+add_library(owlink_store_pico INTERFACE)
+
+target_sources(owlink_store_pico INTERFACE
+        ${CMAKE_CURRENT_LIST_DIR}/../../src/extensions/storage/owlink_store.c
+        ${CMAKE_CURRENT_LIST_DIR}/../../src/extensions/storage/pico_sdk/owlink_store_pico_flash.c
+        )
+
+target_include_directories(owlink_store_pico INTERFACE ${CMAKE_CURRENT_LIST_DIR}/../../src)
+
+target_compile_definitions(owlink_store_pico INTERFACE OWLINK_STORE_PICO_FLASH=1)
+
+target_link_libraries(owlink_store_pico INTERFACE pico_flash hardware_flash)

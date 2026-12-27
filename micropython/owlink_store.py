@@ -2,8 +2,8 @@
 through a backend of four methods; the same record, bytes and slot rules as the C
 owlink_store (docs/storage.md).
 
-    store = owlink_store.Store(owlink_store.FileBackend())
-    d = store.data          # None: nothing stored
+    store = owlink_store.Store(owlink_store.FileBackend(), load_default)
+    d = store.data          # a record (store.loaded), or load_default()'s defaults
     store.save(networks, config)
 
 A backend has init(), write(slot, data) and erase(slot), each returning True (False: the
@@ -119,9 +119,12 @@ class StoreData:
 
 
 class Store:
-    """Opens and loads at construction; store.data is what it loaded (None: nothing valid)."""
+    """Opens and loads at construction. store.data is the record loaded (store.loaded True), or
+    with nothing valid stored the defaults load_default() returns as (networks, config),
+    checked as save() checks them and never saved (store.loaded False, sequence 0); None
+    without load_default. An exception from load_default() or its checks passes through."""
 
-    def __init__(self, backend):
+    def __init__(self, backend, load_default=None):
         for name in ("init", "read", "write", "erase"):
             if not callable(getattr(backend, name, None)):
                 raise ValueError("the backend has no " + name + "()")
@@ -133,9 +136,17 @@ class Store:
         self.current = -1   # the slot holding the loaded or saved record
         self.highest = 0    # the highest sequence seen; a save writes one past it
         self.data = None
+        self.loaded = False  # store.data came from storage (the C OWLINK_OK)
         if backend.init() is not True:
             raise OSError(_EIO)
         self._open()
+        if self.data is not None:
+            self.loaded = True
+        elif load_default is not None:
+            networks, config = load_default()
+            entries, cfg = self._checked(networks, config)
+            # As a save and a load would give it, from the same bytes: nothing aliased
+            self.data = self._load_body(self._record(entries, cfg, 0)[16:], 0)
 
     def _read(self, slot, offset, n):
         data = self._backend.read(slot, offset, n)
@@ -265,10 +276,8 @@ class Store:
                 return False
         return True
 
-    def save(self, networks, config=None):
-        """Save 1 to 8 networks and config (None or {}: no configuration) into the slot that
-        isn't current, read back. ValueError or TypeError for bad arguments; OSError when the
-        storage fails (the current record is untouched)."""
+    def _checked(self, networks, config):
+        """save()'s checks, in its order: (entries, the full config or None)."""
         try:
             count = len(networks)
         except TypeError:
@@ -282,6 +291,13 @@ class Store:
             cfg.update(config)
             _check_fields(cfg)
             owlink.check_config(**cfg)  # TypeError for an unknown keyword
+        return entries, cfg
+
+    def save(self, networks, config=None):
+        """Save 1 to 8 networks and config (None or {}: no configuration) into the slot that
+        isn't current, read back. ValueError or TypeError for bad arguments; OSError when the
+        storage fails (the current record is untouched)."""
+        entries, cfg = self._checked(networks, config)
         sequence = (self.highest + 1) & 0xFFFFFFFF
         target = 1 if self.current == 0 else 0
         record = self._record(entries, cfg, sequence)

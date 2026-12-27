@@ -123,26 +123,37 @@ typedef struct
   owlink_store_record_t record;
 } owlink_store_t;
 
-/** What open loaded (static, the application's): pointers into its own text, so it is never
- *  copied, and the manager borrows it like any list. */
+/** What open loaded, or the application's defaults (static, the application's): pointers into
+ *  its own text, so it is never copied, and the manager borrows it like any list. */
 typedef struct
 {
   owlink_network_t networks[OWLINK_STORE_NETWORKS_MAX];
   owlink_bssid_t bssids[OWLINK_STORE_NETWORKS_MAX];
-  size_t count;            /**< 0 when nothing loaded */
+  size_t count;            /**< 0: neither a record nor defaults */
   bool has_config;         /**< false: config holds the defaults */
   owlink_config_t config;
-  uint32_t sequence;       /**< the record's; 0 when nothing loaded */
+  uint32_t sequence;       /**< the record's; 0 for the defaults or nothing */
   char ssid[OWLINK_STORE_NETWORKS_MAX][OWLINK_SSID_MAX_LEN + 1U];
   char password[OWLINK_STORE_NETWORKS_MAX][OWLINK_PASSWORD_MAX_LEN + 1U];
   char inet_host[OWLINK_STORE_HOST_MAX + 1U];
   char inet_path[OWLINK_STORE_PATH_MAX + 1U];
 } owlink_store_data_t;
 
-/** Open @p s on @p backend (copied) and load the newest valid record into @p out (empty on
- *  anything but OWLINK_OK); OWLINK_ERR_NO_ENTRY leaves the store open. docs/storage.md#open */
+/** Fill @p out with the application's defaults through owlink_store_data_fill(), and nothing
+ *  else (no store function: no recursion). docs/storage.md#defaults */
+typedef owlink_result_t (*owlink_store_default_fn)(void *user, owlink_store_data_t *out);
+
+/** Open @p s on @p backend (copied) and load the newest valid record into @p out; with none,
+ *  OWLINK_ERR_NO_ENTRY and @p load_default's defaults (NULL: none). docs/storage.md#open */
 owlink_result_t owlink_store_open(owlink_store_t *s, const owlink_store_backend_t *backend,
+                                  owlink_store_default_fn load_default, void *user,
                                   owlink_store_data_t *out);
+
+/** Check @p count networks and @p cfg as a save does, then copy them into @p out (which they
+ *  must not point into); *out empty on an error. docs/storage.md#defaults */
+owlink_result_t owlink_store_data_fill(owlink_store_data_t *out, const owlink_network_t *networks,
+                                       const owlink_bssid_t *bssids, size_t count,
+                                       const owlink_config_t *cfg);
 
 /** Save @p count networks (@p bssids NULL: no pins) and @p cfg (NULL: none) into the slot that
  *  isn't current, read back. docs/storage.md#save */

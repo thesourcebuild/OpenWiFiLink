@@ -71,6 +71,32 @@
       }
     },
     {
+      "name": "pico-w-storage",
+      "displayName": "Pico W, storage",
+      "description": "examples/pico/storage for the Pico W: the store on the board's flash, bare metal and under FreeRTOS (two targets; the kernel as for pico-w-freertos)",
+      "generator": "Ninja",
+      "binaryDir": "build/pico-w-storage",
+      "cacheVariables": {
+        "PICO_BOARD": "pico_w",
+        "OWLINK_PICO_EXAMPLE": "storage",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "pico2-w-storage",
+      "displayName": "Pico 2 W, storage",
+      "description": "examples/pico/storage for the Pico 2 W: the store on the board's flash, bare metal and under FreeRTOS (two targets; the kernel as for pico2-w-freertos)",
+      "generator": "Ninja",
+      "binaryDir": "build/pico2-w-storage",
+      "cacheVariables": {
+        "PICO_BOARD": "pico2_w",
+        "OWLINK_PICO_EXAMPLE": "storage",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
       "name": "desktop",
       "displayName": "Desktop",
       "description": "The owlink library and the tests (C, and the MicroPython twin under Python), with the host's compiler",
@@ -97,6 +123,8 @@
     { "name": "pico2-w", "configurePreset": "pico2-w" },
     { "name": "pico-w-freertos", "configurePreset": "pico-w-freertos" },
     { "name": "pico2-w-freertos", "configurePreset": "pico2-w-freertos" },
+    { "name": "pico-w-storage", "configurePreset": "pico-w-storage" },
+    { "name": "pico2-w-storage", "configurePreset": "pico2-w-storage" },
     { "name": "desktop", "configurePreset": "desktop", "configuration": "Debug" },
     { "name": "sanitize", "configurePreset": "sanitize" }
   ],

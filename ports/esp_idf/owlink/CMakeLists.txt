@@ -1,5 +1,6 @@
 # ESP-IDF component `owlink` (a project adds this folder through EXTRA_COMPONENT_DIRS):
-# the core, the port rules, the status lines and the ESP-IDF port. The lock and the wake come
+# the core, the port rules, the status lines, the ESP-IDF port and the store with its NVS
+# backend (src/extensions/storage). The lock and the wake come
 # from OpenRTOSAL's own component (lib/OpenRTOSAL; REQUIRES OpenRTOSAL in the component that
 # uses them). The component is this
 # folder, named after it, which holds only this file: ESP-IDF counts every file under a
@@ -15,6 +16,8 @@ idf_component_register(SRCS "../../../src/owlink.c"
                             "../../../src/owlink_scan.c"
                             "../../../src/owlink_select.c"
                             "../../../src/owlink_status.c"
+                            "../../../src/extensions/storage/owlink_store.c"
+                            "../../../src/extensions/storage/esp_idf/owlink_store_nvs.c"
                             "../../../src/probes/esp_idf/owlink_esp_idf_dns.c"
                             "../../../src/probes/esp_idf/owlink_esp_idf_http.c"
                             "../../../src/probes/esp_idf/owlink_esp_idf_ping.c"
@@ -24,5 +27,6 @@ idf_component_register(SRCS "../../../src/owlink.c"
                        INCLUDE_DIRS "../../../src" ".."
                        REQUIRES esp_wifi esp_netif esp_event
                        # esp_timer_get_time(): only a private requirement of esp_wifi;
-                       # esp_ping (the health probe) is lwIP's
-                       PRIV_REQUIRES esp_timer lwip)
+                       # esp_ping (the health probe) is lwIP's; nvs_flash for the store's NVS
+                       # backend
+                       PRIV_REQUIRES esp_timer lwip nvs_flash)

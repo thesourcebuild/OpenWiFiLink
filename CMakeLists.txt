@@ -71,7 +71,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   elseif(PICO_BOARD)
     # basic: bare metal, lwIP in the background. freertos: under FreeRTOS (the presets
     # pico-w-freertos and pico2-w-freertos; the kernel is the submodule lib/FreeRTOS-Kernel).
-    set(OWLINK_PICO_EXAMPLES basic freertos)
+    # storage: the store on the board's flash, bare metal and under FreeRTOS (pico-w-storage,
+    # pico2-w-storage).
+    set(OWLINK_PICO_EXAMPLES basic freertos storage)
     set(OWLINK_PICO_EXAMPLE basic CACHE STRING "The Pico example to build")
     set_property(CACHE OWLINK_PICO_EXAMPLE PROPERTY STRINGS ${OWLINK_PICO_EXAMPLES})
     if(NOT OWLINK_PICO_EXAMPLE IN_LIST OWLINK_PICO_EXAMPLES)

@@ -6499,6 +6499,51 @@ def test_P19_store_results():
     assert s.current == -1 and ws.Store(s._backend).data is None
 
 
+def test_P22_store_defaults():
+    calls = []
+    nets = [("D0", "pd0", b"\x02\x10\x20\x30\x40\x50"), ("D1", None)]
+    cfg = {"cooldown_ms": 60000, "inet_host": "example.com", "health_target": [10, 0, 0, 1],
+           "prefer_last": 1}
+
+    def load_default():
+        calls.append(1)
+        return nets, cfg
+
+    # Nothing stored: the defaults, as a save and a load give them, never saved
+    b = RamBackend()
+    s = ws.Store(b, load_default)
+    d = s.data
+    assert calls == [1] and not s.loaded and d.sequence == 0 and b.writes == 0
+    assert d.networks == [("D0", "pd0", b"\x02\x10\x20\x30\x40\x50"), ("D1", None, None)]
+    assert len(d.config) == 35 and d.config["health_target"] == (10, 0, 0, 1)
+    assert d.config["prefer_last"] is True and d.config["cooldown_ms"] == 60000
+    nets.append(("X", None))  # the caller's objects changed afterwards
+    cfg["cooldown_ms"] = 1
+    assert len(d.networks) == 2 and d.config["cooldown_ms"] == 60000
+    nets.pop()
+    cfg["cooldown_ms"] = 60000
+    s.save(nets, cfg)
+    s2 = ws.Store(b, load_default)
+    assert s2.loaded and calls == [1] and s2.data.sequence == 1
+    assert s2.data.networks == d.networks and s2.data.config == d.config
+    # Only a record whose CRC fails: called; no load_default: None
+    b.mem[0][19] ^= 0x40
+    s3 = ws.Store(b, load_default)
+    assert calls == [1, 1] and not s3.loaded and s3.data.networks == d.networks
+    assert ws.Store(b).data is None
+    # load_default raising, or giving what save() refuses: the error from Store()
+    def raises():
+        raise OSError(5)
+    assert _st_raises(OSError, ws.Store, RamBackend(), raises)
+    for bad in (([("", None)], None), ([("n%d" % i, None) for i in range(9)], None),
+                ([("ok", None)], {"poll_period_ms": 0}), ([("ok", None)], {"now_ms": 0})):
+        b = RamBackend()
+        assert _st_raises((ValueError, TypeError), ws.Store, b, lambda: bad)
+        s = ws.Store(b)  # then, without it, the store saves
+        s.save([("ok", None)])
+        assert ws.Store(b).loaded
+
+
 def test_P20_store_bytes():
     assert struct.calcsize(ws._HEADER) == 16
     assert struct.calcsize("<" + ws._NET) == 105

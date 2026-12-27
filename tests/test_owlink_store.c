@@ -541,7 +541,7 @@ static owlink_store_backend_t setup(bool two)
   owlink_network_t bb = {"B", "passB"};
 
   fk_reset();
-  ASSERT_EQ(owlink_store_open(&s_store, &b, &s_data), OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
   ASSERT_EQ(owlink_store_save(&s_store, &a, NULL, 1U, NULL), OWLINK_OK);
   if (two)
   {
@@ -553,7 +553,7 @@ static owlink_store_backend_t setup(bool two)
 /* Reopen a new store on @p b; true when it loads a record whose first SSID is @p ssid. */
 static bool loads(const owlink_store_backend_t *b, const char *ssid)
 {
-  owlink_result_t r = owlink_store_open(&s_store2, b, &s_data);
+  owlink_result_t r = owlink_store_open(&s_store2, b, NULL, NULL, &s_data);
 
   return (r == OWLINK_OK) && (s_data.count >= 1U) && (strcmp(s_data.networks[0].ssid, ssid) == 0);
 }
@@ -576,11 +576,11 @@ static void test_K01_round_trip(void)
   cfg_full(&cfg);
   ASSERT_EQ(owlink_config_check(&cfg), OWLINK_OK);
   fk_reset();
-  ASSERT_EQ(owlink_store_open(&s_store, &b, &s_data), OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
   ASSERT_EQ(owlink_store_save(&s_store, nets, pins, 8U, &cfg), OWLINK_OK);
 
   /* A new store on the same backend loads it whole, every pointer into its own data. */
-  ASSERT_EQ(owlink_store_open(&s_store2, &b, &s_data), OWLINK_OK);
+  ASSERT_EQ(owlink_store_open(&s_store2, &b, NULL, NULL, &s_data), OWLINK_OK);
   ASSERT_EQ(s_data.count, 8);
   ASSERT_EQ(s_data.sequence, 1);
   ASSERT_TRUE(s_data.has_config);
@@ -602,7 +602,7 @@ static void test_K01_round_trip(void)
 
   /* One network, no configuration: the defaults, no pins. */
   ASSERT_EQ(owlink_store_save(&s_store2, nets, NULL, 1U, NULL), OWLINK_OK);
-  ASSERT_EQ(owlink_store_open(&s_store, &b, &s_data), OWLINK_OK);
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_OK);
   (void)owlink_config_defaults(&def);
   ASSERT_EQ(s_data.count, 1);
   ASSERT_EQ(s_data.sequence, 2);
@@ -617,14 +617,14 @@ static void test_K01_round_trip(void)
   def.inet_host = "";
   def.inet_path = NULL;
   ASSERT_EQ(owlink_store_save(&s_store, nets, NULL, 1U, &def), OWLINK_OK);
-  ASSERT_EQ(owlink_store_open(&s_store2, &b, &s_data), OWLINK_OK);
+  ASSERT_EQ(owlink_store_open(&s_store2, &b, NULL, NULL, &s_data), OWLINK_OK);
   ASSERT_TRUE(s_data.has_config);
   ASSERT_TRUE((s_data.config.inet_host != NULL) && (s_data.config.inet_host[0] == '\0'));
   ASSERT_TRUE(s_data.config.inet_path == NULL);
   def.inet_host = NULL;
   def.inet_path = "";
   ASSERT_EQ(owlink_store_save(&s_store2, nets, NULL, 1U, &def), OWLINK_OK);
-  ASSERT_EQ(owlink_store_open(&s_store, &b, &s_data), OWLINK_OK);
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_OK);
   ASSERT_TRUE(s_data.config.inet_host == NULL);
   ASSERT_TRUE((s_data.config.inet_path != NULL) && (s_data.config.inet_path[0] == '\0'));
   ASSERT_FALSE(fk.bad);
@@ -683,12 +683,12 @@ static void test_K02_slots_and_sequence(void)
   /* Erased flash is invalid; a torn header (good magic, length 0xFFFF) is invalid without a
    * read past the slot. */
   fk_reset();
-  ASSERT_EQ(owlink_store_open(&s_store, &b, &s_data), OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
   b = setup(false);
   set_length(0, 0xFFFFU);
-  ASSERT_EQ(owlink_store_open(&s_store2, &b, &s_data), OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(owlink_store_open(&s_store2, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
   set_length(0, (uint16_t)(SLOT_SIZE - 15U));
-  ASSERT_EQ(owlink_store_open(&s_store2, &b, &s_data), OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(owlink_store_open(&s_store2, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
   set_length(0, (uint16_t)(SLOT_SIZE - 16U));
   (void)memset(&fk.mem[0][BODY + 1316U], 0, SLOT_SIZE - 16U - 1316U);
   fix_crc(0U);
@@ -960,9 +960,18 @@ static void test_K05_results(void)
   /* open: NULL, a backend lacking a function or with a small slot, init() false, a read false
    * (the store stays closed), and *out empty after each. */
   fk_reset();
-  ASSERT_EQ(owlink_store_open(NULL, &b, &s_data), OWLINK_ERR_NULL);
-  ASSERT_EQ(owlink_store_open(&s_store, NULL, &s_data), OWLINK_ERR_NULL);
-  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL), OWLINK_ERR_NULL);
+  (void)memset(&s_data, 0x5A, sizeof(s_data));
+  ASSERT_EQ(owlink_store_open(NULL, &b, NULL, NULL, &s_data), OWLINK_ERR_NULL);
+  ASSERT_TRUE(data_empty(&s_data));
+  /* One NULL argument closes an open store and empties a non-NULL out. */
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
+  (void)memset(&s_data, 0x5A, sizeof(s_data));
+  ASSERT_EQ(owlink_store_open(&s_store, NULL, NULL, NULL, &s_data), OWLINK_ERR_NULL);
+  ASSERT_TRUE(data_empty(&s_data));
+  ASSERT_EQ(owlink_store_save(&s_store, nets, NULL, 1U, NULL), OWLINK_ERR_NOT_INIT);
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, NULL), OWLINK_ERR_NULL);
+  ASSERT_EQ(owlink_store_save(&s_store, nets, NULL, 1U, NULL), OWLINK_ERR_NOT_INIT);
   for (i = 0U; i < 5U; i++)
   {
     bad = b;
@@ -987,29 +996,29 @@ static void test_K05_results(void)
       bad.slot_size = OWLINK_STORE_RECORD_SIZE - 1U;
     }
     (void)memset(&s_data, 0x5A, sizeof(s_data));
-    ASSERT_EQ(owlink_store_open(&s_store, &bad, &s_data), OWLINK_ERR_PORT);
+    ASSERT_EQ(owlink_store_open(&s_store, &bad, NULL, NULL, &s_data), OWLINK_ERR_PORT);
     ASSERT_TRUE(data_empty(&s_data));
   }
   (void)setup(true);
   fk.init_fail = true;
   (void)memset(&s_data, 0x5A, sizeof(s_data));
-  ASSERT_EQ(owlink_store_open(&s_store, &b, &s_data), OWLINK_ERR_STORAGE);
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_ERR_STORAGE);
   ASSERT_TRUE(data_empty(&s_data));
   ASSERT_EQ(owlink_store_save(&s_store, nets, NULL, 1U, NULL), OWLINK_ERR_NOT_INIT);
   fk_clear_faults();
   fk.fail_read_call = fk.read_calls + 1;
   (void)memset(&s_data, 0x5A, sizeof(s_data));
-  ASSERT_EQ(owlink_store_open(&s_store, &b, &s_data), OWLINK_ERR_STORAGE);
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_ERR_STORAGE);
   ASSERT_TRUE(data_empty(&s_data));
   ASSERT_EQ(owlink_store_save(&s_store, nets, NULL, 1U, NULL), OWLINK_ERR_NOT_INIT);
   ASSERT_EQ(owlink_store_erase(&s_store), OWLINK_ERR_NOT_INIT);
   fk_clear_faults();
   fk.fail_read_call = fk.read_calls + 5; /* the second pass's first read */
-  ASSERT_EQ(owlink_store_open(&s_store, &b, &s_data), OWLINK_ERR_STORAGE);
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_ERR_STORAGE);
   fk_clear_faults();
   fk_reset();
   (void)memset(&s_data, 0x5A, sizeof(s_data));
-  ASSERT_EQ(owlink_store_open(&s_store, &b, &s_data), OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
   ASSERT_TRUE(data_empty(&s_data));
 
   /* save, in order: NULL, not opened, the list, the configuration and its strings. */
@@ -1054,7 +1063,7 @@ static void test_K05_results(void)
   ASSERT_EQ(owlink_store_erase(&s_store2), OWLINK_ERR_NOT_INIT);
   ASSERT_EQ(owlink_store_erase(&s_store), OWLINK_OK);
   ASSERT_EQ(s_store.current, -1);
-  ASSERT_EQ(owlink_store_open(&s_store, &b, &s_data), OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
   ASSERT_FALSE(fk.bad);
 }
 
@@ -1076,7 +1085,7 @@ static void test_K06_golden_bytes(void)
   cfg.inet_host = host;
   cfg.inet_path = "/generate_204";
   fk_reset();
-  ASSERT_EQ(owlink_store_open(&s_store, &b, &s_data), OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
   ASSERT_EQ(owlink_store_save(&s_store, nets, pins, 2U, &cfg), OWLINK_OK);
   m = fk.mem[0];
   ASSERT_TRUE(memcmp(m, "OWLS", 4U) == 0);
@@ -1132,7 +1141,7 @@ static void test_K07_backend_contract(void)
   fk.erase_header_only = true;
   ASSERT_EQ(owlink_store_erase(&s_store), OWLINK_OK);
   fk_clear_faults();
-  ASSERT_EQ(owlink_store_open(&s_store2, &b, &s_data), OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(owlink_store_open(&s_store2, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
   ASSERT_FALSE(fk.bad);
 }
 
@@ -1179,6 +1188,173 @@ static void test_K08_core_checks(void)
   ASSERT_TRUE(strcmp(owlink_result_name((owlink_result_t)17), "?") == 0);
 }
 
+/* K09's callback: how it behaves, and what it saw. */
+static int s_default_calls;
+static void *s_default_user;
+static int s_default_mode; /* 0 fills; 1 fills, then fails; 2 bad data; 3 OK without filling */
+static owlink_store_data_t s_data2;
+
+/* The defaults, built in locals (so the copy must not point at them). */
+static owlink_result_t app_owlink_store_load_default(void *user, owlink_store_data_t *out)
+{
+  char ssid0[8] = "D0";
+  char pass0[8] = "pd0";
+  char host[16] = "example.com";
+  owlink_network_t nets[2];
+  owlink_bssid_t pins[2] = {{{0x02U, 0x10U, 0x20U, 0x30U, 0x40U, 0x50U}}, {{0U}}};
+  owlink_config_t cfg;
+  owlink_result_t result = OWLINK_OK;
+
+  s_default_calls++;
+  s_default_user = user;
+  nets[0].ssid = ssid0;
+  nets[0].password = pass0;
+  nets[1].ssid = "D1";
+  nets[1].password = NULL;
+  (void)owlink_config_defaults(&cfg);
+  cfg.cooldown_ms = 60000U;
+  cfg.inet_host = host;
+  if (s_default_mode == 2)
+  {
+    nets[1].ssid = "";
+  }
+  if (s_default_mode != 3)
+  {
+    result = owlink_store_data_fill(out, nets, pins, 2U, &cfg);
+  }
+  if (s_default_mode == 1)
+  {
+    result = OWLINK_ERR_CONFIG;
+  }
+  (void)memset(ssid0, 'x', sizeof(ssid0) - 1U);
+  (void)memset(pass0, 'x', sizeof(pass0) - 1U);
+  (void)memset(host, 'x', sizeof(host) - 1U);
+  return result;
+}
+
+static void test_K09_defaults(void)
+{
+  owlink_store_backend_t b = fk_backend();
+  owlink_network_t nets[8];
+  owlink_bssid_t pins[8];
+  owlink_network_t nine[9];
+  owlink_network_t one[1];
+  owlink_bssid_t group[1] = {{{0x01U, 0U, 0U, 0U, 0U, 0U}}};
+  owlink_config_t cfg;
+  int marker = 0;
+  int calls;
+  size_t i;
+
+  make_nets(nets, pins);
+  for (i = 0U; i < 9U; i++)
+  {
+    nine[i] = nets[i % 8U];
+  }
+
+  /* Nothing stored: ERR_NO_ENTRY with a copy of the defaults (the callback's locals gone),
+   * sequence 0, the store open. */
+  fk_reset();
+  s_default_mode = 0;
+  s_default_calls = 0;
+  ASSERT_EQ(owlink_store_open(&s_store, &b, app_owlink_store_load_default, &marker, &s_data),
+            OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(s_default_calls, 1);
+  ASSERT_TRUE(s_default_user == &marker);
+  ASSERT_EQ(s_data.count, 2);
+  ASSERT_EQ(s_data.sequence, 0);
+  ASSERT_TRUE(s_data.networks[0].ssid == s_data.ssid[0]);
+  ASSERT_TRUE(strcmp(s_data.networks[0].ssid, "D0") == 0);
+  ASSERT_TRUE(strcmp(s_data.networks[0].password, "pd0") == 0);
+  ASSERT_TRUE(s_data.networks[1].password == NULL);
+  ASSERT_EQ(s_data.bssids[0].addr[5], 0x50);
+  ASSERT_TRUE(s_data.has_config);
+  ASSERT_EQ(s_data.config.cooldown_ms, 60000);
+  ASSERT_TRUE(s_data.config.inet_host == s_data.inet_host);
+  ASSERT_TRUE(strcmp(s_data.config.inet_host, "example.com") == 0);
+  ASSERT_EQ(fk.write_calls, 0); /* never saved by open */
+
+  /* The copy equals a save and a load of the same input, but for the sequence. */
+  ASSERT_EQ(owlink_store_save(&s_store, s_data.networks, s_data.bssids, s_data.count,
+                              &s_data.config),
+            OWLINK_OK);
+  s_default_mode = 0;
+  ASSERT_EQ(app_owlink_store_load_default(NULL, &s_data2), OWLINK_OK);
+  calls = s_default_calls;
+  ASSERT_EQ(owlink_store_open(&s_store2, &b, app_owlink_store_load_default, NULL, &s_data),
+            OWLINK_OK);
+  ASSERT_EQ(s_default_calls, calls); /* a valid record: not called */
+  ASSERT_EQ(s_data.count, s_data2.count);
+  for (i = 0U; i < s_data.count; i++)
+  {
+    ASSERT_TRUE(text_same(s_data.networks[i].ssid, s_data2.networks[i].ssid));
+    ASSERT_TRUE(text_same(s_data.networks[i].password, s_data2.networks[i].password));
+    ASSERT_TRUE(memcmp(s_data.bssids[i].addr, s_data2.bssids[i].addr, 6U) == 0);
+  }
+  ASSERT_TRUE(cfg_same(&s_data.config, &s_data2.config));
+  ASSERT_TRUE(s_data.has_config == s_data2.has_config);
+  ASSERT_EQ(s_data.sequence, 1);
+  ASSERT_EQ(s_data2.sequence, 0);
+
+  /* Only a record whose CRC fails: called. No callback: count 0. */
+  (void)setup(false);
+  fk.mem[0][BODY + 3U] ^= 0x40U;
+  calls = s_default_calls;
+  ASSERT_EQ(owlink_store_open(&s_store2, &b, app_owlink_store_load_default, NULL, &s_data),
+            OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(s_default_calls, calls + 1);
+  ASSERT_EQ(s_data.count, 2);
+  ASSERT_EQ(owlink_store_open(&s_store2, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
+  ASSERT_TRUE(data_empty(&s_data));
+
+  /* A callback that fills and then fails, one that passes bad data, one that fills nothing:
+   * ERR_NO_ENTRY, count 0, and the store still saves. */
+  for (s_default_mode = 1; s_default_mode <= 3; s_default_mode++)
+  {
+    fk_reset();
+    ASSERT_EQ(owlink_store_open(&s_store, &b, app_owlink_store_load_default, NULL, &s_data),
+              OWLINK_ERR_NO_ENTRY);
+    ASSERT_TRUE(data_empty(&s_data));
+    ASSERT_EQ(owlink_store_save(&s_store, nets, NULL, 1U, NULL), OWLINK_OK);
+  }
+
+  /* A read false: ERR_STORAGE, the callback not called. */
+  (void)setup(true);
+  fk.fail_read_call = fk.read_calls + 1;
+  calls = s_default_calls;
+  ASSERT_EQ(owlink_store_open(&s_store2, &b, app_owlink_store_load_default, NULL, &s_data),
+            OWLINK_ERR_STORAGE);
+  ASSERT_EQ(s_default_calls, calls);
+  fk_clear_faults();
+
+  /* owlink_store_data_fill(): the save's checks in order, *out empty after each error. */
+  (void)owlink_config_defaults(&cfg);
+  (void)memset(&s_data, 0x5A, sizeof(s_data));
+  ASSERT_EQ(owlink_store_data_fill(NULL, nets, NULL, 1U, NULL), OWLINK_ERR_NULL);
+  ASSERT_EQ(owlink_store_data_fill(&s_data, NULL, NULL, 1U, NULL), OWLINK_ERR_NULL);
+  ASSERT_TRUE(data_empty(&s_data));
+  (void)memset(&s_data, 0x5A, sizeof(s_data));
+  ASSERT_EQ(owlink_store_data_fill(&s_data, nets, NULL, 0U, NULL), OWLINK_ERR_NETWORKS);
+  ASSERT_TRUE(data_empty(&s_data));
+  ASSERT_EQ(owlink_store_data_fill(&s_data, nine, NULL, 9U, NULL), OWLINK_ERR_NETWORKS);
+  one[0].ssid = "";
+  one[0].password = NULL;
+  ASSERT_EQ(owlink_store_data_fill(&s_data, one, NULL, 1U, NULL), OWLINK_ERR_SSID);
+  ASSERT_EQ(owlink_store_data_fill(&s_data, nets, group, 1U, NULL), OWLINK_ERR_BSSID);
+  cfg.poll_period_ms = 0U;
+  ASSERT_EQ(owlink_store_data_fill(&s_data, nets, NULL, 1U, &cfg), OWLINK_ERR_CONFIG);
+  cfg_full(&cfg);
+  cfg.inet_period_ms = 0U;
+  s_host[OWLINK_STORE_HOST_MAX] = 'a';
+  s_host[OWLINK_STORE_HOST_MAX + 1U] = '\0';
+  (void)memset(&s_data, 0x5A, sizeof(s_data));
+  ASSERT_EQ(owlink_store_data_fill(&s_data, nets, NULL, 1U, &cfg), OWLINK_ERR_CONFIG);
+  ASSERT_TRUE(data_empty(&s_data));
+  ASSERT_EQ(owlink_store_data_fill(&s_data, nets, pins, 8U, NULL), OWLINK_OK);
+  ASSERT_EQ(s_data.count, 8);
+  ASSERT_FALSE(s_data.has_config);
+  ASSERT_FALSE(fk.bad);
+}
+
 int main(void)
 {
   printf("OpenWiFiLink store tests\n");
@@ -1190,6 +1366,7 @@ int main(void)
   RUN(test_K06_golden_bytes);
   RUN(test_K07_backend_contract);
   RUN(test_K08_core_checks);
+  RUN(test_K09_defaults);
   printf("%d tests, %d asserts, %d failures\n", s_tests_run, s_asserts, s_tests_fail);
   return (s_tests_fail == 0) ? 0 : 1;
 }

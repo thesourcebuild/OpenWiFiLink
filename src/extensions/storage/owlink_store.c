@@ -415,16 +415,24 @@ static bool owlink_store_try_slot(owlink_store_t *s, uint8_t slot,
 }
 
 owlink_result_t owlink_store_open(owlink_store_t *s, const owlink_store_backend_t *backend,
+                                  owlink_store_default_fn load_default, void *user,
                                   owlink_store_data_t *out)
 {
   owlink_result_t result = OWLINK_ERR_NULL;
 
-  if ((s != NULL) && (backend != NULL) && (out != NULL))
+  /* Closed and empty first, also when another argument is NULL. */
+  if (s != NULL)
   {
-    owlink_store_data_empty(out);
     s->opened = false;
     s->current = -1;
     s->highest = 0U;
+  }
+  if (out != NULL)
+  {
+    owlink_store_data_empty(out);
+  }
+  if ((s != NULL) && (backend != NULL) && (out != NULL))
+  {
     if ((backend->init == NULL) || (backend->read == NULL) || (backend->write == NULL) ||
         (backend->erase == NULL) || (backend->slot_size < OWLINK_STORE_RECORD_SIZE))
     {
@@ -498,6 +506,15 @@ owlink_result_t owlink_store_open(owlink_store_t *s, const owlink_store_backend_
       s->opened = true;
       result = (s->current >= 0) ? OWLINK_OK : OWLINK_ERR_NO_ENTRY;
     }
+    /* Nothing valid stored (out is empty here): the application's defaults, never saved here.
+     * A callback that fails leaves nothing (count 0); the result stays ERR_NO_ENTRY. */
+    if ((result == OWLINK_ERR_NO_ENTRY) && (load_default != NULL))
+    {
+      if (load_default(user, out) != OWLINK_OK)
+      {
+        owlink_store_data_empty(out);
+      }
+    }
   }
 
   return result;
@@ -536,6 +553,58 @@ static owlink_result_t owlink_store_check_save(const owlink_network_t *networks,
     {
       result = OWLINK_ERR_CONFIG;
     }
+  }
+
+  return result;
+}
+
+owlink_result_t owlink_store_data_fill(owlink_store_data_t *out, const owlink_network_t *networks,
+                                       const owlink_bssid_t *bssids, size_t count,
+                                       const owlink_config_t *cfg)
+{
+  owlink_result_t result = OWLINK_ERR_NULL;
+
+  if (out != NULL)
+  {
+    result = owlink_store_check_save(networks, bssids, count, cfg);
+    owlink_store_data_empty(out);
+  }
+  if (result == OWLINK_OK)
+  {
+    size_t i;
+
+    for (i = 0U; i < count; i++)
+    {
+      owlink_store_copy_text(out->ssid[i], networks[i].ssid, OWLINK_SSID_MAX_LEN);
+      out->networks[i].ssid = out->ssid[i];
+      if (networks[i].password != NULL)
+      {
+        owlink_store_copy_text(out->password[i], networks[i].password, OWLINK_PASSWORD_MAX_LEN);
+        out->networks[i].password = out->password[i];
+      }
+      if (bssids != NULL)
+      {
+        out->bssids[i] = bssids[i];
+      }
+    }
+    if (cfg != NULL)
+    {
+      out->config = *cfg;
+      out->config.inet_host = NULL;
+      out->config.inet_path = NULL;
+      if (cfg->inet_host != NULL)
+      {
+        owlink_store_copy_text(out->inet_host, cfg->inet_host, OWLINK_STORE_HOST_MAX);
+        out->config.inet_host = out->inet_host;
+      }
+      if (cfg->inet_path != NULL)
+      {
+        owlink_store_copy_text(out->inet_path, cfg->inet_path, OWLINK_STORE_PATH_MAX);
+        out->config.inet_path = out->inet_path;
+      }
+      out->has_config = true;
+    }
+    out->count = count;
   }
 
   return result;
