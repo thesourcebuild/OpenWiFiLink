@@ -195,7 +195,7 @@ if(OWLINK_BUILD_TESTS)
   endif()
   add_test(NAME test_owlink COMMAND test_owlink)
 
-  # The store (K01 to K08) on a RAM fake backend.
+  # The store (K01 to K09) on a RAM fake backend.
   add_executable(test_owlink_store tests/test_owlink_store.c)
   target_link_libraries(test_owlink_store PRIVATE owlink)
   set_target_properties(test_owlink_store PROPERTIES

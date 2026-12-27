@@ -7,7 +7,9 @@ Every public function of `src/owlink.h`, `src/owlink_result.h` (which `owlink.h`
 checks, where it may be called and its lock rules; then the types. The ports' setup functions
 and the types a port implements are in [docs/ports.md](ports.md), the states and the
 transition table in the README's [Transitions](../README.md#transitions), and the tested
-behaviour in [SCENARIOS.md](../SCENARIOS.md). The MicroPython twin has the same API in Python
+behaviour in [SCENARIOS.md](../SCENARIOS.md). The store, which keeps the networks and the
+configuration in non-volatile storage, has its own page: [docs/storage.md](storage.md). The
+MicroPython twin has the same API in Python
 (`ValueError` for a bad argument, `True` / `False` from the traffic reports): see the README's
 [MicroPython](../README.md#micropython).
 
@@ -32,6 +34,8 @@ behaviour in [SCENARIOS.md](../SCENARIOS.md). The MicroPython twin has the same 
   [`owlink_report_traffic_ok()`](#owlink_report_traffic_ok), [health probes](#health-probes),
   the [internet probe](#internet-probe) (a DNS query or an HTTP GET)
 - [Roaming](#roaming): a move to a stronger access point while connected
+- Checks: [`owlink_config_check()`](#owlink_config_check),
+  [`owlink_networks_check()`](#owlink_networks_check) (the checks that need no port)
 - Names: [`owlink_result_name()`](#owlink_result_name), [`owlink_state_name()`](#owlink_state_name),
   [`owlink_reason_name()`](#owlink_reason_name), [`owlink_event_name()`](#owlink_event_name),
   [`owlink_reason_hint()`](#owlink_reason_hint)
@@ -52,21 +56,22 @@ logged; see [docs/ports.md](ports.md#owlink_esp_idf_create_sta_netif)). The name
 | Code | Value | Meaning | Returned by |
 |---|---|---|---|
 | `OWLINK_OK` | 0 | done | every function that returns a result |
-| `OWLINK_ERR_NULL` | 1 | a required pointer is NULL | any function given a NULL manager, `port`, `networks`, `out`, `emit`, or `owlink_config_defaults()`'s `cfg`, and `owlink_set_history()` NULL `entries` with a `count` (a NULL SSID is `OWLINK_ERR_SSID`; a NULL `cfg`, `password`, `bssids`, `cb` or `fn` is allowed) |
-| `OWLINK_ERR_NOT_INIT` | 2 | the manager hasn't been through a successful `owlink_init()`, `owlink_init_networks()` or `owlink_init_networks_bssid()` (a static manager before it, for one); for a port's setup, the step before it wasn't done | every function that takes an initialised manager; `owlink_esp_idf_port()` ([docs/ports.md](ports.md#owlink_esp_idf_port)) |
-| `OWLINK_ERR_SSID` | 3 | an SSID NULL, empty or longer than `OWLINK_SSID_MAX_LEN` (32) bytes | `owlink_init()`, `owlink_set_network()`, and `owlink_init_networks()`, `owlink_set_networks()` and their `_bssid()` forms |
-| `OWLINK_ERR_PASSWORD` | 4 | a password longer than `OWLINK_PASSWORD_MAX_LEN` (64) bytes | the same six |
-| `OWLINK_ERR_NETWORKS` | 5 | a list of 0 networks, or more than `OWLINK_NETWORKS_MAX` (255) | `owlink_init_networks()`, `owlink_set_networks()` and their `_bssid()` forms |
-| `OWLINK_ERR_CONFIG` | 6 | an invalid configuration value ([limits](#owlink_config_t)), or a history above `OWLINK_HISTORY_MAX` entries | `owlink_init()`, `owlink_init_networks()`, `owlink_init_networks_bssid()`; `owlink_set_history()` |
-| `OWLINK_ERR_PORT` | 7 | the port lacks one of its seven required functions, or has only part of the scan functions (`scan_start`, `scan_poll`, `scan_entry`), of the probe functions (`probe_start`, `probe_read`) or of an internet probe's pair (`dns_start` and `dns_read`, `http_start` and `http_read`) | the three init functions |
+| `OWLINK_ERR_NULL` | 1 | a required pointer is NULL | any function given a NULL manager, `port`, `networks`, `out`, `emit`, or `owlink_config_defaults()`'s `cfg`, and `owlink_set_history()` NULL `entries` with a `count`; the store's `s`, `backend` and `out` (a NULL SSID is `OWLINK_ERR_SSID`; a NULL `cfg`, `password`, `bssids`, `cb` or `fn` is allowed) |
+| `OWLINK_ERR_NOT_INIT` | 2 | the manager hasn't been through a successful `owlink_init()`, `owlink_init_networks()` or `owlink_init_networks_bssid()` (a static manager before it, for one); for a port's setup, the step before it wasn't done; a store that isn't open | every function that takes an initialised manager; `owlink_esp_idf_port()` ([docs/ports.md](ports.md#owlink_esp_idf_port)); the store's save and erase ([docs/storage.md](storage.md#functions)) |
+| `OWLINK_ERR_SSID` | 3 | an SSID NULL, empty or longer than `OWLINK_SSID_MAX_LEN` (32) bytes | `owlink_init()`, `owlink_set_network()`, and `owlink_init_networks()`, `owlink_set_networks()` and their `_bssid()` forms; `owlink_networks_check()`; the store's save and `owlink_store_data_fill()` |
+| `OWLINK_ERR_PASSWORD` | 4 | a password longer than `OWLINK_PASSWORD_MAX_LEN` (64) bytes | the same |
+| `OWLINK_ERR_NETWORKS` | 5 | a list of 0 networks, or more than `OWLINK_NETWORKS_MAX` (255); more than 8 for the store | `owlink_init_networks()`, `owlink_set_networks()` and their `_bssid()` forms; `owlink_networks_check()`; the store's save and `owlink_store_data_fill()` |
+| `OWLINK_ERR_CONFIG` | 6 | an invalid configuration value ([limits](#owlink_config_t)), or a history above `OWLINK_HISTORY_MAX` entries; for the store, also an `inet_host` above 253 or an `inet_path` above 128 bytes; for a store backend's setup, a bad region | `owlink_init()`, `owlink_init_networks()`, `owlink_init_networks_bssid()`; `owlink_set_history()`; `owlink_config_check()`; the store's save, `owlink_store_data_fill()` and the flash backends' setup ([docs/storage.md](storage.md#backends)) |
+| `OWLINK_ERR_PORT` | 7 | the port lacks one of its seven required functions, or has only part of the scan functions (`scan_start`, `scan_poll`, `scan_entry`), of the probe functions (`probe_start`, `probe_read`) or of an internet probe's pair (`dns_start` and `dns_read`, `http_start` and `http_read`); a store backend lacks a function or has a slot below 1332 bytes | the three init functions; `owlink_store_open()` |
 | `OWLINK_ERR_LOCK` | 8 | the lock hook's take failed: the call changed nothing; or `owlink_set_lock()`'s trial of a new hook failed: the hook isn't kept | the functions that take the lock ([the list](#a-failed-take-or-give)); `owlink_set_lock()` |
 | `OWLINK_ERR_UNLOCK` | 9 | the take worked and the call took effect, but the hook's give failed | the functions that take the lock (`owlink_set_lock()` takes none) |
 | `OWLINK_ERR_NOT_CONNECTED` | 10 | a traffic report outside `CONNECTED` | `owlink_report_no_traffic()`, `owlink_report_traffic_ok()` |
 | `OWLINK_ERR_STALE` | 11 | a traffic report about a connection that isn't the current one | the same two |
 | `OWLINK_ERR_UNSUPPORTED` | 12 | not in this build, or not on this port | `owlink_pico_w_set_wake()` without lwIP's netif callback ([docs/ports.md](ports.md#owlink_pico_w_set_wake)); an open network (a NULL password) on a port that can't join one (`owlink_port_t.no_open_networks`): every function that takes credentials; [health probes](#health-probes) on a port without a probe, `scan_bssid` on a port without `join_bssid`, [roaming](#roaming) on a port without the scan or `join_bssid`, or the [internet probe](#internet-probe) on a port without its kind's functions: the three init functions; a pin on a port without `join_bssid`: `owlink_init_networks_bssid()`, `owlink_set_networks_bssid()`; `owlink_get_scan_entry()` on a port that can't scan |
 | `OWLINK_ERR_PLATFORM` | 13 | the SDK refused a step of the port's setup | `owlink_esp_idf_port()`, and `owlink_arduino_port()` on the ESP32 core ([docs/ports.md](ports.md#owlink_arduino_port)) |
-| `OWLINK_ERR_NO_ENTRY` | 14 | no entry there: past the last scan result, past the list of networks, or no history entry after that number | `owlink_get_scan_entry()`, `owlink_get_network_state()`, `owlink_get_history()` |
-| `OWLINK_ERR_BSSID` | 15 | a pin that is a group address (broadcast or multicast), which can't name an access point ([`owlink_bssid_t`](#owlink_bssid_t)) | `owlink_init_networks_bssid()`, `owlink_set_networks_bssid()` |
+| `OWLINK_ERR_NO_ENTRY` | 14 | no entry there: past the last scan result, past the list of networks, or no history entry after that number; no valid record in the store (the store is open, and holds the defaults when the application gave them) | `owlink_get_scan_entry()`, `owlink_get_network_state()`, `owlink_get_history()`; `owlink_store_open()` |
+| `OWLINK_ERR_BSSID` | 15 | a pin that is a group address (broadcast or multicast), which can't name an access point ([`owlink_bssid_t`](#owlink_bssid_t)) | `owlink_init_networks_bssid()`, `owlink_set_networks_bssid()`; `owlink_networks_check()`; the store's save and `owlink_store_data_fill()` |
+| `OWLINK_ERR_STORAGE` | 16 | the storage refused a read, a write or an erase, or a save read back different | the store's open, save and erase ([docs/storage.md](storage.md#functions)) |
 
 The values are fixed: a new code is added at the end, never inserted.
 [`owlink_result_name()`](#owlink_result_name) gives a code's name for a log.
@@ -178,7 +183,7 @@ or read under the lock, so other tasks can call them.
 
 | Function | Where |
 |---|---|
-| `owlink_config_defaults()`, `owlink_result_name()`, `owlink_state_name()`, `owlink_reason_name()`, `owlink_event_name()`, `owlink_reason_hint()` | anywhere: they touch no manager |
+| `owlink_config_defaults()`, `owlink_config_check()`, `owlink_networks_check()`, `owlink_result_name()`, `owlink_state_name()`, `owlink_reason_name()`, `owlink_event_name()`, `owlink_reason_hint()` | anywhere: they touch no manager |
 | `owlink_init()`, `owlink_init_networks()`, `owlink_init_networks_bssid()` | setup, before any other task uses the manager |
 | `owlink_set_lock()` | setup, after `owlink_init()`, from a running task (normally the one that will poll), before any other task uses the manager |
 | `owlink_poll()` | the one task that polls (the superloop on bare metal) |
@@ -1460,6 +1465,45 @@ const char *owlink_event_name(owlink_event_id_t id);
 
 The event's name without its prefix (`"STARTED"` for `OWLINK_EVENT_STARTED`, `"JOINING"`, …);
 `"?"` for a value out of range, a negative one included. **Where:** anywhere.
+
+## `owlink_config_check()`
+
+```c
+owlink_result_t owlink_config_check(const owlink_config_t *cfg);
+```
+
+The configuration checks `owlink_init()` makes that need no port, so a configuration can be
+checked before it is stored or sent anywhere ([the store](storage.md) saves only what passes):
+
+1. `cfg` NULL → `OWLINK_ERR_NULL`;
+2. a value outside its [limits](#owlink_config_t) → `OWLINK_ERR_CONFIG`;
+3. `OWLINK_OK`.
+
+What it can't check without a port comes at `owlink_init()`: health probes, `scan_bssid`, roaming
+or the internet probe's kind on a port that can't do them (`OWLINK_ERR_UNSUPPORTED`).
+`owlink_init()` calls the same checks, so the two always agree. **Where:** anywhere: it touches
+only `cfg`.
+
+## `owlink_networks_check()`
+
+```c
+owlink_result_t owlink_networks_check(const owlink_network_t *networks,
+                                      const owlink_bssid_t *bssids, size_t count);
+```
+
+The checks of a list (as `owlink_init_networks_bssid()` takes it; `bssids` NULL: no pins) that
+need no port:
+
+1. `networks` NULL → `OWLINK_ERR_NULL`;
+2. `count` 0 or above `OWLINK_NETWORKS_MAX` → `OWLINK_ERR_NETWORKS`;
+3. each entry in turn, the first bad one's code: its SSID (`OWLINK_ERR_SSID`), its password's
+   length (`OWLINK_ERR_PASSWORD`), its pin (`OWLINK_ERR_BSSID`);
+4. `OWLINK_OK`.
+
+The port's own checks (`OWLINK_ERR_UNSUPPORTED`: a pin on a port without `join_bssid`, an open
+network on one that can't join it) come at init and the setters. Those check each entry whole,
+its port checks included, before the next: so there entry 0's unsupported pin comes before entry
+1's bad SSID, which this function reports. **Where:** anywhere: it touches only its arguments.
 
 ## Types
 

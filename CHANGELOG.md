@@ -3,6 +3,98 @@
 OpenWiFiLink's versions, newest first. From 0.6.0 on, each version has an **Upgrading** list:
 what can break, and how to fix it. Back to the [README](README.md).
 
+## 0.14.0
+
+The networks and the whole configuration can be kept in the board's own storage and loaded at
+boot, safe from a power cut during a save: the store, with a backend for every platform and an
+interface for any other storage.
+
+### New
+
+- **The store** (`src/extensions/storage/owlink_store.{h,c}`): up to 8 networks (SSID, password
+  or open, an optional pin) and every `owlink_config_t` field, in two slots of non-volatile
+  storage. `owlink_store_open()` loads the newest valid record, `owlink_store_save()` writes the
+  slot that isn't current and reads it back, `owlink_store_erase()` forgets both (a factory
+  reset). A power cut during a save leaves the previous record loadable. The record is a fixed
+  layout with a version and a length, fields only ever appended, and a CRC-32, so a firmware
+  update needs no migration. See [docs/storage.md](docs/storage.md).
+- **The application's defaults:** `owlink_store_open()` takes a callback
+  (`owlink_store_default_fn`, named `app_owlink_store_load_default()` in the examples) that
+  fills the result through the new `owlink_store_data_fill()` when nothing valid is saved; the
+  store never saves them, so new firmware defaults reach boards that never saved.
+- **Backends:**
+  - **Pico SDK:** two flash sectors through `flash_safe_execute()`, interrupts off only for each
+    erase and page (link the new `owlink_store_pico` library);
+  - **ESP-IDF and the Arduino ESP32 core:** NVS, encrypted when the partition is;
+  - **arduino-pico:** flash;
+  - **UNO R4 WiFi:** data flash;
+  - **every Arduino board:** one call, `owlink_store_arduino()`;
+  - **any other storage** (SD, SPI flash, I²C EEPROM, FRAM) through a backend of four functions:
+    init, read, write, erase ([the backend contract](docs/storage.md#the-backend-contract)).
+- **`owlink_config_check()` and `owlink_networks_check()`:** the checks `owlink_init()` makes
+  that need no port, so a configuration or a list can be checked before it is stored.
+- **`OWLINK_ERR_STORAGE`** (16): the storage refused a read, a write or an erase, or a save read
+  back different.
+- **Examples:** [examples/pico/storage](examples/pico/storage) (bare metal and FreeRTOS SMP;
+  presets `pico-w-storage` and `pico2-w-storage`), [examples/arduino/storage](examples/arduino/storage)
+  and [examples/micropython/store_basic.py](examples/micropython/store_basic.py): each runs on
+  the defaults until `s` on the serial console saves them, and `e` erases.
+- **MicroPython:** `micropython/owlink_store.py` writes the same records (`Store`, with
+  `load_default` and `store.loaded`, and `FileBackend`), and `owlink.py` gains `check_config()`
+  and `check_networks()`.
+
+### Docs
+
+- **The cyw43 join tracker:** on a Pico W a wrong password has also been seen to read "joining"
+  for the whole `join_timeout_ms`, ending as `JOIN_TIMEOUT`, or to fail as `ASSOC_FAILED`; both
+  count toward a radio restart ([docs/ports.md](docs/ports.md#cyw43-join-tracker)).
+
+### Upgrading
+
+- **A new result code:** `OWLINK_ERR_STORAGE` is 16. A `switch` that names every code needs the
+  case, and a table of codes sized by its own count the entry; `owlink_result_name()` knows it.
+  Only the store returns it.
+- **New source files**, for a build that lists them by hand: `src/extensions/storage/owlink_store.c`,
+  and for the platform's backend `pico_sdk/owlink_store_pico_flash.c` (with
+  `OWLINK_STORE_PICO_FLASH=1`, `pico_flash` and `hardware_flash`), `esp_idf/owlink_store_nvs.c`
+  (with `nvs_flash`), or `arduino/owlink_store_rp2040.cpp` / `owlink_store_unor4.cpp`. The root
+  CMake target builds the store; on the Pico SDK link `owlink_store_pico`; the ESP-IDF component
+  builds the store and the NVS backend and now has `nvs_flash` in its `PRIV_REQUIRES`; the
+  Arduino library compiles them already. Each backend compiles to nothing on other platforms.
+- **The storage regions:** the Pico SDK backend's default region is the two sectors below the
+  last 8 KB (12 KB on the RP2350) of the flash: 0x1FC000 on a Pico W. arduino-pico's is the two
+  sectors below its file system. The UNO R4's is the first 4 KB of the data flash, which the
+  core's EEPROM library also uses. An application that keeps its own data there moves one: the
+  Pico SDK backend takes another offset. On a 2 MB board whose arduino-pico flash menu reserves
+  no file system, the Pico SDK and arduino-pico regions overlap, so erase the store when
+  switching between the two.
+- **Nothing changes until the store is used:** `owlink_init()` checks as before (the same codes
+  in the same order), and no structure the manager uses changed.
+- **Sizes:** `owlink_store_t` is 1364 bytes on a Cortex-M0+ (1408 on x86-64) and
+  `owlink_store_data_t` 1404 (1504); the backends' contexts add about 280 bytes (Pico SDK) or 2 KB
+  (NVS, its blob cache). The core's code grew by about 130 bytes at `-Os` (the two checks); the
+  store adds about 2.9 KB where it is linked.
+- **MicroPython:** copy `owlink_store.py` next to `owlink.py` to use the store.
+- **The version is 0.14.0** (`version`, `library.json`, `library.properties`).
+
+### Unchanged
+
+- The manager's behaviour, every existing function's signature and every existing result
+  code's number; no new event or reason.
+
+### Tests
+
+- C: K01 to K09 (`tests/test_owlink_store.c`, on a RAM fake storage that fails, tears or changes
+  each step: round trips, the slots and sequences, power cuts and failures, the record's checks,
+  every result, fixed bytes, the backend contract, the core's checks, the defaults); S33 counts
+  17 codes.
+- MicroPython: P19 to P22 (the twin's store, its bytes against the C's, `FileBackend`, the
+  defaults).
+- On a Pico W: the Pico SDK backend bare metal and under FreeRTOS SMP (saves while connected,
+  the record kept across a reflash, the older record loaded when the newest is damaged, a save
+  refused before the scheduler starts), the storage examples, and the Arduino example on
+  arduino-pico.
+
 ## 0.13.0
 
 The manager can check the internet beyond the router while connected: a DNS query or an HTTP GET

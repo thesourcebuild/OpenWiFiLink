@@ -15,7 +15,9 @@ Choose your platform below. For the manager's functions and return codes, see th
 | [Arduino](#arduino) | ESP32 core 3.0+, arduino-pico and UNO R4 WiFi | [`owlink_arduino_port()`](#owlink_arduino_port) |
 
 If you're adding a driver, start with [Writing a port](#writing-a-port).
-[Port rules](#port-rules) explains how the supplied ports interpret driver events.
+[Port rules](#port-rules) explains how the supplied ports interpret driver events. The
+store's backends, which keep the networks and the configuration on each platform's own
+storage, are in [docs/storage.md](storage.md#backends).
 
 Four port features are optional: a [scan](#scanning) before joining, for the `STRONGEST` and
 `SEEN` policies; a [health probe](#probes), a ping of the gateway; an
@@ -754,6 +756,14 @@ maps driver codes outside −3 through 3 to `DOWN`.
    the driver to disconnect and return to code 0. Between an explicit join and
    the first `UP`, that means `FAILED` with `CONNECT_FAILED`. After `UP`, the
    same reading means `DOWN`.
+
+   A wrong password doesn't always end that way. On a Pico W (Pico SDK 2.3.0), the driver
+   has also been seen to read code 1 (joining) for the whole `join_timeout_ms`, so the
+   attempt ends as `JOIN_TIMEOUT` (raw 1), and on another attempt to fail as
+   `ASSOC_FAILED`. Both count toward a radio restart: with the defaults, five of them before
+   a connection restart the radio (`restart_after_failures`), which a wrong password doesn't
+   fix. With several networks, a cooldown (`cooldown_ms`) rests the failing one meanwhile
+   ([cooldown](api.md#cooldown)).
 2. **DHCP hasn't confirmed the address.** When `dhcp_running` is true and
    `dhcp_bound` is false, code 3 means `NO_IP` and the tracker stays armed.
    This applies to automatic reconnects too. Stacks that clear old addresses
