@@ -149,6 +149,10 @@ owlink_result_t owlink_store_open(owlink_store_t *s, const owlink_store_backend_
                                   owlink_store_default_fn load_default, void *user,
                                   owlink_store_data_t *out);
 
+/** Read the open store's slots again into @p out, as open does but without init() or defaults;
+ *  a failed read leaves the store open as it was. docs/storage.md#reload */
+owlink_result_t owlink_store_reload(owlink_store_t *s, owlink_store_data_t *out);
+
 /** Check @p count networks and @p cfg as a save does, then copy them into @p out (which they
  *  must not point into); *out empty on an error. docs/storage.md#defaults */
 owlink_result_t owlink_store_data_fill(owlink_store_data_t *out, const owlink_network_t *networks,

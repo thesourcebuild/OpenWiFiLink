@@ -414,6 +414,64 @@ static bool owlink_store_try_slot(owlink_store_t *s, uint8_t slot,
   return read_ok;
 }
 
+/* Both slots read, the highest sequence and the current slot set from scratch, and the newest
+ * valid record loaded into @p out. False: a read failed (current and highest then undefined). */
+static bool owlink_store_scan(owlink_store_t *s, owlink_store_data_t *out)
+{
+  owlink_store_header_t seen[2];
+  bool valid[2] = {false, false};
+  bool have_highest = false;
+  bool read_ok = true;
+  uint8_t slot = 0U;
+
+  s->current = -1;
+  s->highest = 0U;
+  /* First pass: each slot's header and CRC, and the highest sequence among those that pass. */
+  while (read_ok && (slot < 2U))
+  {
+    read_ok = owlink_store_read_slot(s, slot, &valid[slot]);
+    seen[slot] = s->record.header;
+    if (read_ok && valid[slot])
+    {
+      if (!have_highest || owlink_store_later(seen[slot].sequence, s->highest))
+      {
+        s->highest = seen[slot].sequence;
+      }
+      have_highest = true;
+    }
+    slot++;
+  }
+
+  /* Then the later one's body, read again; if it fails, the other's. */
+  if (read_ok)
+  {
+    bool later1 = valid[1] &&
+                  (!valid[0] || owlink_store_later(seen[1].sequence, seen[0].sequence));
+    uint8_t first = (uint8_t)(later1 ? 1U : 0U);
+    uint8_t order[2];
+    uint8_t k = 0U;
+
+    order[0] = first;
+    order[1] = (uint8_t)(1U - first);
+    while (read_ok && (k < 2U) && (s->current < 0))
+    {
+      bool loaded = false;
+
+      if (valid[order[k]])
+      {
+        read_ok = owlink_store_try_slot(s, order[k], &seen[order[k]], out, &loaded);
+      }
+      if (loaded)
+      {
+        s->current = (int8_t)order[k];
+      }
+      k++;
+    }
+  }
+
+  return read_ok;
+}
+
 owlink_result_t owlink_store_open(owlink_store_t *s, const owlink_store_backend_t *backend,
                                   owlink_store_default_fn load_default, void *user,
                                   owlink_store_data_t *out)
@@ -447,56 +505,7 @@ owlink_result_t owlink_store_open(owlink_store_t *s, const owlink_store_backend_
 
   if (result == OWLINK_OK)
   {
-    owlink_store_header_t seen[2];
-    bool valid[2] = {false, false};
-    bool have_highest = false;
-    bool read_ok = true;
-    uint8_t slot = 0U;
-
-    /* First pass: each slot's header and CRC, and the highest sequence among those that pass. */
-    while (read_ok && (slot < 2U))
-    {
-      read_ok = owlink_store_read_slot(s, slot, &valid[slot]);
-      seen[slot] = s->record.header;
-      if (read_ok && valid[slot])
-      {
-        if (!have_highest || owlink_store_later(seen[slot].sequence, s->highest))
-        {
-          s->highest = seen[slot].sequence;
-        }
-        have_highest = true;
-      }
-      slot++;
-    }
-
-    /* Then the later one's body, read again; if it fails, the other's. */
-    if (read_ok)
-    {
-      bool later1 = valid[1] &&
-                    (!valid[0] || owlink_store_later(seen[1].sequence, seen[0].sequence));
-      uint8_t first = (uint8_t)(later1 ? 1U : 0U);
-      uint8_t order[2];
-      uint8_t k = 0U;
-
-      order[0] = first;
-      order[1] = (uint8_t)(1U - first);
-      while (read_ok && (k < 2U) && (s->current < 0))
-      {
-        bool loaded = false;
-
-        if (valid[order[k]])
-        {
-          read_ok = owlink_store_try_slot(s, order[k], &seen[order[k]], out, &loaded);
-        }
-        if (loaded)
-        {
-          s->current = (int8_t)order[k];
-        }
-        k++;
-      }
-    }
-
-    if (!read_ok)
+    if (!owlink_store_scan(s, out))
     {
       result = OWLINK_ERR_STORAGE;
       s->current = -1;
@@ -514,6 +523,40 @@ owlink_result_t owlink_store_open(owlink_store_t *s, const owlink_store_backend_
       {
         owlink_store_data_empty(out);
       }
+    }
+  }
+
+  return result;
+}
+
+owlink_result_t owlink_store_reload(owlink_store_t *s, owlink_store_data_t *out)
+{
+  owlink_result_t result = OWLINK_ERR_NULL;
+
+  if (out != NULL)
+  {
+    owlink_store_data_empty(out);
+  }
+  if ((s != NULL) && (out != NULL))
+  {
+    result = s->opened ? OWLINK_OK : OWLINK_ERR_NOT_INIT;
+  }
+  if (result == OWLINK_OK)
+  {
+    int8_t current = s->current;
+    uint32_t highest = s->highest;
+
+    if (!owlink_store_scan(s, out))
+    {
+      /* Unlike open, the store stays open as it was: the next save writes where it would have. */
+      s->current = current;
+      s->highest = highest;
+      owlink_store_data_empty(out);
+      result = OWLINK_ERR_STORAGE;
+    }
+    else
+    {
+      result = (s->current >= 0) ? OWLINK_OK : OWLINK_ERR_NO_ENTRY;
     }
   }
 

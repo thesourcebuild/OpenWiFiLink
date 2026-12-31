@@ -6618,6 +6618,1013 @@ def test_P21_file_backend_and_checks():
         assert (tuple(got) if key in ("health_target", "inet_dns_server") else got) == value, key
 
 
+# ---------------------------------------------------------------------------------------
+#  P23: the provisioning twin (owlink_prov.py): V01 to V10's cases where MicroPython has them,
+#  its bytes against the C's (V06c pins the same values), its platform paths
+# ---------------------------------------------------------------------------------------
+
+import owlink_prov as pv  # noqa: E402
+
+# (name, length, CRC-32) of the C's bytes for test_V06c_bytes's inputs
+_PV_PINNED = (
+    ("setup_empty", 748, 0xBBCC6B62), ("setup_two", 895, 0x58E0F743),
+    ("status_none", 502, 0x3F489478), ("status_trying", 545, 0xD912A993),
+    ("status_saved", 536, 0xCFEBA29E), ("status_unsaved", 524, 0x8D29B5C7),
+    ("status_failed", 523, 0xC7670822), ("final", 569, 0x5BA29817),
+    ("refused", 508, 0x473BA54A), ("to_status", 83, 0x9745A062), ("to_root", 77, 0x5427371E),
+    ("portal", 91, 0x85FE9460), ("portal_8080", 96, 0x0D92AB6B), ("bad", 104, 0xE73A5322),
+    ("frame_state", 13, 0x437BF003), ("result_info", 56, 0x72404B38),
+    ("result_url", 29, 0x38CF5D8E), ("result_empty", 14, 0x7E532EA8),
+    ("dns_a", 45, 0xCEE76514), ("dns_aaaa", 29, 0x07244C01),
+)
+_PV_AP = (192, 168, 4, 1)
+_PV_QUERY = (bytes((0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 7)) + b"example" +
+             bytes((3,)) + b"com" + bytes((0, 0, 1, 0, 1)))
+
+
+class PvLink:
+    """The manager's link: a join to a good network comes up, one in bad (or with bad_pass)
+    fails with AUTH_FAILED (raw 7), one in slow stays joining."""
+
+    def __init__(self):
+        self.joined = None
+        self.password = None
+        self.joins = []
+        self.bad = set()
+        self.slow = set()
+        self.bad_pass = None
+        self.dropped = False
+        self.restarts = 0
+
+    def join(self, ssid, password):
+        self.joined, self.password = ssid, password
+        self.joins.append(ssid)
+        self.dropped = False
+        return True
+
+    def leave(self):
+        self.joined = None
+
+    def read(self):
+        if self.joined is None or self.dropped:
+            return w.LINK_DOWN, w.NONE, 0
+        if self.joined in self.bad or (self.bad_pass is not None and
+                                       self.password == self.bad_pass):
+            return w.LINK_FAILED, w.AUTH_FAILED, 7
+        if self.joined in self.slow:
+            return w.LINK_JOINING, w.NONE, 0
+        return w.LINK_UP, w.NONE, 0
+
+    def radio_restart(self):
+        self.restarts += 1
+        self.joined = None
+
+    def info(self):
+        return {"ip": "192.168.1.50" if self.joined else None, "rssi": None, "channel": None,
+                "bssid": None}
+
+
+def _pv_ap_classes():
+    """Access point fakes named as the drivers: CYW43 stores config() and brings it up at the
+    next active(True) (one already up keeps its settings); WLAN (ESP32) refuses config() before
+    active(True). Both refuse key=None and channel=0."""
+
+    class _Ap:
+        def __init__(self):
+            self.calls = []
+            self.stored = {}
+            self.applied = None
+            self.up = False
+            self.addr = "192.168.4.1"
+            self.reads_false = False  # MicroPython 1.24: active() reads the link, later
+
+        def ifconfig(self):
+            return (self.addr, "255.255.255.0", self.addr, self.addr)
+
+        def active(self, *flag):
+            if not flag:
+                return self.up and not self.reads_false
+            self.calls.append(("active", flag[0]))
+            self._active(flag[0])
+
+        def config(self, **kw):
+            if "key" in kw and not isinstance(kw["key"], str):
+                raise TypeError("key")
+            if kw.get("channel", 1) == 0:
+                raise ValueError("channel 0")
+            self.calls.append(("config", dict(kw)))
+            self._config(kw)
+
+    class CYW43(_Ap):
+        def _active(self, on):
+            if on and not self.up:
+                self.up = True
+                self.applied = dict(self.stored)
+            elif not on:
+                self.up = False
+                self.applied = None
+
+        def _config(self, kw):
+            self.stored.update(kw)
+
+    class WLAN(_Ap):
+        def _active(self, on):
+            self.up = on
+            if not on:
+                self.applied = None
+
+        def _config(self, kw):
+            if not self.up:
+                raise OSError(-12290)  # ESP_ERR_WIFI_MODE
+            self.stored.update(kw)
+            self.applied = dict(self.stored)
+
+    return CYW43, WLAN
+
+
+PvCYW43, PvWLAN = _pv_ap_classes()
+
+
+class PvSta:
+    def __init__(self, ap):
+        self.ap = ap
+        self.calls = []
+
+    def config(self, name):
+        assert name == "mac"
+        return b"\x02\x00\x00\x00\xab\xcd"
+
+    def deinit(self):
+        self.calls.append("deinit")
+        self.ap.stored = {}  # cyw43_deinit(): the access point's settings back to defaults
+
+    def active(self, on):
+        self.calls.append(("active", on))
+
+
+class PvSock:
+    """A listening or UDP socket of PvSockets."""
+
+    def __init__(self, mod, kind):
+        self.mod = mod
+        self.kind = kind
+        self.bound = None
+        self.backlog = None
+        self.opts = []
+        self.blocking = True
+        self.closed = False
+        self.pending = []  # connections waiting for accept()
+        self.queue = []    # datagrams: (data, addr)
+        self.sent = []
+        mod.sockets.append(self)
+
+    def setsockopt(self, level, name, value):
+        self.opts.append((level, name, value))
+
+    def bind(self, addr):
+        if self.mod.bind_error:
+            raise OSError(98)
+        self.bound = addr
+
+    def listen(self, n):
+        self.backlog = n
+
+    def setblocking(self, flag):
+        self.blocking = flag
+
+    def accept(self):
+        if not self.pending:
+            raise OSError(11)
+        return self.pending.pop(0), ("192.168.4.16", 50000)
+
+    def recvfrom(self, n):
+        if not self.queue:
+            raise OSError(11)
+        data, addr = self.queue.pop(0)
+        return data[:n], addr
+
+    def sendto(self, data, addr):
+        self.sent.append((bytes(data), addr))
+
+    def close(self):
+        self.closed = True
+
+    def ready(self):
+        return bool(self.pending or self.queue)
+
+
+class PvConn:
+    def __init__(self, request):
+        self.rx = bytearray(request)
+        self.tx = bytearray()
+        self.closed = False
+        self.reset = False
+        self.limit = 0
+        self.blocking = True
+
+    def setblocking(self, flag):
+        self.blocking = flag
+
+    def recv(self, n):
+        if self.reset:
+            raise OSError(104)
+        if not self.rx:
+            raise OSError(11)
+        data = bytes(self.rx[:n])
+        self.rx = self.rx[n:]
+        return data
+
+    def send(self, data):
+        if self.reset:
+            raise OSError(104)
+        n = len(data) if not self.limit else min(self.limit, len(data))
+        self.tx += data[:n]
+        return n
+
+    def close(self):
+        self.closed = True
+
+    def ready(self):
+        return bool(self.rx) or self.reset
+
+
+class PvSockets:
+    AF_INET = 2
+    SOCK_STREAM = 1
+    SOCK_DGRAM = 2
+    SOL_SOCKET = 0xFFF
+    SO_REUSEADDR = 4
+
+    def __init__(self):
+        self.sockets = []
+        self.bind_error = False
+
+    def socket(self, family, kind):
+        assert family == 2
+        return PvSock(self, kind)
+
+    def listener(self):
+        return [s for s in self.sockets if s.kind == 1][-1]
+
+    def udp(self):
+        return [s for s in self.sockets if s.kind == 2][-1]
+
+    def connect(self, request):
+        c = PvConn(request)
+        self.listener().pending.append(c)
+        return c
+
+
+class PvPoll:
+    def __init__(self):
+        self.objs = {}
+
+    def register(self, obj, mask):
+        self.objs[id(obj)] = obj
+
+    def unregister(self, obj):
+        del self.objs[id(obj)]
+
+    def ipoll(self, timeout):
+        assert timeout == 0
+        for obj in list(self.objs.values()):
+            if obj.ready():
+                yield (obj, 1)
+
+
+class PvSelect:
+    POLLIN = 1
+
+    def __init__(self):
+        self.polls = []
+
+    def poll(self):
+        p = PvPoll()
+        self.polls.append(p)
+        return p
+
+
+class PvSerial:
+    def __init__(self):
+        self.inbox = bytearray()
+        self.out = bytearray()
+        self.refuse = False
+        self.limit = 0
+        self.writes = 0
+
+    def any(self):
+        return len(self.inbox)
+
+    def read(self, n):
+        data = bytes(self.inbox[:n])
+        self.inbox = self.inbox[n:]
+        return data
+
+    def write(self, data):
+        if self.refuse:
+            return None  # a UART's write that timed out
+        n = len(data) if not self.limit else min(self.limit, len(data))
+        self.out += data[:n]
+        self.writes += 1
+        return n
+
+
+def pv_cmd(cmd, data=b""):
+    return pv.improv_frame(pv.IMPROV_TYPE_RPC, bytes((cmd, len(data))) + data)
+
+
+def pv_wifi(ssid, password):
+    s, p = ssid.encode(), password.encode()
+    return pv_cmd(pv.IMPROV_CMD_WIFI, bytes((len(s),)) + s + bytes((len(p),)) + p)
+
+
+def pv_packets(out):
+    """(type, data) of each packet in out, each written "\\n" + packet + "\\n"."""
+    pkts = []
+    i = 0
+    while True:
+        i = out.find(b"\nIMPROV", i)
+        if i < 0:
+            return pkts
+        f = out[i + 1:]
+        n = f[8]
+        assert sum(f[:9 + n]) & 0xFF == f[9 + n] and f[10 + n] == 0x0A
+        pkts.append((f[7], bytes(f[9:9 + n])))
+        i += 12 + n
+
+
+def _pv_post(body):
+    return (b"POST /save HTTP/1.1\r\nHost: 192.168.4.1\r\nContent-Type: application/"
+            b"x-www-form-urlencoded\r\nContent-Length: %d\r\n\r\n" % len(body)) + body
+
+
+class PvRig:
+    """A manager on PvLink (count networks: Home; 0: none yet) and the handler over the fakes,
+    on a fake clock; step() polls the manager, then the handler."""
+
+    def __init__(self, count=1, store=False, kind="rp2", mgr=None, **kw):
+        self.clock = Clock(1000)
+        self.link = PvLink()
+        self.mod = PvSockets()
+        self.sel = PvSelect()
+        self.serial = PvSerial()
+        self.ap = PvCYW43() if kind == "rp2" else PvWLAN()
+        self.sta = PvSta(self.ap)
+        self.backend = RamBackend() if store else None
+        self.store = ws.Store(self.backend) if store else None
+        self.events = []
+        nets = [("Home", "homepass")] if count else None
+        self.wifi = None
+        if count:
+            self.wifi = w.OWLink(self.link, networks=nets, now_ms=self.clock.now,
+                                 ticks_diff=fake_ticks_diff, rand32=lambda: 0x80000000,
+                                 **(mgr or {}))
+            self.wifi.start()
+        args = {"wifi": self.wifi, "networks": nets, "store": self.store, "ap": self.ap,
+                "sta": self.sta, "platform": "esp32" if kind == "esp32" else None,
+                "serial": self.serial, "now_ms": self.clock.now, "ticks_diff": fake_ticks_diff,
+                "socket_mod": self.mod, "select_mod": self.sel, "chip": "TESTCHIP",
+                "config": {"rand32": lambda: 0x80000000}}
+        args.update(kw)
+        self.prov = pv.Prov(self.link, **args)
+        self.prov.set_event_cb(self.events.append)
+        self.wait = None
+
+    def step(self, ms=50):
+        self.clock.add(ms)
+        if self.prov.wifi is not None:
+            self.prov.wifi.poll()
+        self.wait = self.prov.poll()
+
+    def run(self, ms):
+        for _ in range(ms // 50):
+            self.step()
+
+    def ids(self):
+        return [e.id for e in self.events]
+
+    def state(self):
+        return self.prov.status()["state"]
+
+    def packets(self):
+        return pv_packets(bytes(self.serial.out))
+
+    def to_active(self):
+        self.prov.start()
+        self.run(300)
+        assert self.state() == pv.ACTIVE
+
+    def event(self, ev_id):
+        found = [e for e in self.events if e.id == ev_id]
+        return found[0] if found else None
+
+
+def test_P23_bytes():
+    nets = [("Alpha", -50, True), ("<b>&\"'", -60, False)]
+    c = "Café & Co"
+    q2 = bytearray(_PV_QUERY)
+    q2[26] = 28
+    got = {
+        "setup_empty": pv.web_response(pv.PAGE_SETUP, _PV_AP),
+        "setup_two": pv.web_response(pv.PAGE_SETUP, _PV_AP, nets=nets),
+        "status_none": pv.web_response(pv.PAGE_STATUS, _PV_AP),
+        "status_trying": pv.web_response(pv.PAGE_STATUS, _PV_AP, outcome=pv.OUT_TRYING, ssid=c),
+        "status_saved": pv.web_response(pv.PAGE_STATUS, _PV_AP, outcome=pv.OUT_SAVED, ssid=c,
+                                        sta_ip=(192, 168, 1, 50)),
+        "status_unsaved": pv.web_response(pv.PAGE_STATUS, _PV_AP, outcome=pv.OUT_UNSAVED,
+                                          ssid=c),
+        "status_failed": pv.web_response(pv.PAGE_STATUS, _PV_AP, outcome=pv.OUT_FAILED, ssid=c,
+                                         why="AUTH_FAILED"),
+        "final": pv.web_response(pv.PAGE_FINAL, _PV_AP, ssid=c),
+        "refused": pv.web_response(pv.PAGE_REFUSED, _PV_AP, why="no network name"),
+        "to_status": pv.web_response(pv.PAGE_TO_STATUS, _PV_AP),
+        "to_root": pv.web_response(pv.PAGE_TO_ROOT, _PV_AP),
+        "portal": pv.web_response(pv.PAGE_PORTAL, _PV_AP),
+        "portal_8080": pv.web_response(pv.PAGE_PORTAL, _PV_AP, 8080),
+        "bad": pv.web_response(pv.PAGE_BAD, _PV_AP),
+        "frame_state": pv.improv_frame(pv.IMPROV_TYPE_STATE, b"\x04"),
+        "result_info": pv.improv_result(pv.IMPROV_CMD_INFO, ("OpenWiFiLink", "0.15.0",
+                                                             "TESTCHIP", "OpenWiFiLink")),
+        "result_url": pv.improv_result(pv.IMPROV_CMD_WIFI, ("http://x.local",)),
+        "result_empty": pv.improv_result(pv.IMPROV_CMD_SCAN, ()),
+        "dns_a": pv.web_dns(_PV_QUERY, _PV_AP),
+        "dns_aaaa": pv.web_dns(bytes(q2), _PV_AP),
+    }
+    for name, n, crc in _PV_PINNED:
+        assert len(got[name]) == n and ws.crc32(got[name]) == crc, name
+    # Every response's Content-Length is its body's
+    for name in ("setup_two", "status_saved", "bad", "portal_8080"):
+        head, body = got[name].split(b"\r\n\r\n", 1)
+        assert b"Content-Length: %d\r\n" % len(body) in head + b"\r\n", name
+
+
+def test_P23_helpers():
+    # The parser: log text around a packet, a bad checksum, 0x0A, 0x0D and 0x03 inside
+    p = pv.ImprovParser()
+    for b in b"I (123) wifi: IMPRO\n":
+        assert p.feed(b) == pv.IN_MORE
+    pkt = pv_cmd(pv.IMPROV_CMD_INFO)[1:-1]
+    outcomes = [p.feed(b) for b in pkt]
+    assert outcomes[-1] == pv.IN_PACKET and p.rpc() == (pv.IMPROV_CMD_INFO, b"")
+    bad = bytearray(pkt)
+    bad[-1] ^= 0x55
+    assert [p.feed(b) for b in bad][-1] == pv.IN_BAD
+    data = bytes((10,)) + b"a\nb\r\x03cdefg" + bytes((0,))
+    pkt = pv_cmd(pv.IMPROV_CMD_WIFI, data)[1:-1]
+    assert [p.feed(b) for b in pkt][-1] == pv.IN_PACKET
+    cmd, got = p.rpc()
+    assert cmd == pv.IMPROV_CMD_WIFI and pv.improv_wifi(got) == (b"a\nb\r\x03cdefg", b"")
+    assert pv.improv_wifi(bytes((12,)) + data[1:]) is None
+    assert pv.improv_wifi(bytes((10,)) + b"ab\x00defghij" + bytes((0,))) is None
+    assert [pv.improv_rssi(v) for v in (-9, -50, -100, 5)] == ["-09", "-50", "-100", "005"]
+    # The form
+    assert pv.web_form(b"ssid=My+Net%21&password=p%26w&other=1") == (pv.FORM_OK, b"My Net!",
+                                                                       b"p&w")
+    assert pv.web_form(b"ssid=bad%2&password=x")[0] == pv.FORM_BAD
+    assert pv.web_form(b"ssid=a%00b")[0] == pv.FORM_BAD
+    assert pv.web_form(b"ssid=" + b"a" * 33)[0] == pv.FORM_LONG
+    assert pv.web_form(b"password=x")[0] == pv.FORM_NO_SSID
+    assert pv.html_escape("<b>&\"'") == "&lt;b&gt;&amp;&quot;&#39;"
+    # The request parser: streamed, a long header that isn't kept, Host with a port
+    r = pv.WebRequest()
+    req = (b"GET /status?x=1 HTTP/1.1\r\nCookie: " + b"0" * 200 +
+           b"\r\nhOsT:  10.0.0.1:8080 \r\n\r\n")
+    assert r.feed(req[:10])[0] == pv.REQ_MORE
+    assert r.feed(req[10:])[0] == pv.REQ_DONE
+    assert r.path == b"/status?x=1" and r.has_host and r.host == b"10.0.0.1:8080"
+    assert r.method == pv.WEB_GET
+    r = pv.WebRequest()
+    assert r.feed(b"GET /" + b"b" * 300 + b" HTTP/1.1\r\n\r\n")[0] == pv.REQ_BAD
+    r = pv.WebRequest()
+    assert r.feed(_pv_post(b"a" * 600))[0] == pv.REQ_BAD
+    # DNS: a response, a short packet
+    q = bytearray(_PV_QUERY)
+    q[2] = 0x81
+    assert pv.web_dns(bytes(q), _PV_AP) is None and pv.web_dns(_PV_QUERY[:11], _PV_AP) is None
+
+
+def test_P23_sessions():
+    # A session on the cyw43 path: STARTED, the manager stopped, the access point (config then
+    # active, open: no key, channel 0: none), the sockets on its address
+    r = PvRig()
+    r.run(200)
+    assert r.wifi.state() == w.CONNECTED
+    assert r.wait == 250
+    r.prov.start()
+    r.step()
+    assert r.ids() == [pv.EVENT_STARTED] and r.events[0].reason == pv.REASON_APP
+    assert r.state() == pv.STOPPING and r.ap.calls == []
+    r.run(300)
+    assert r.state() == pv.ACTIVE and r.wifi.state() == w.IDLE
+    assert r.ap.calls == [("config", {"ssid": "OpenWiFiLink-ABCD", "security": 0}),
+                          ("active", True)]
+    assert r.ap.applied["ssid"] == "OpenWiFiLink-ABCD"
+    lst, udp = r.mod.listener(), r.mod.udp()
+    assert lst.bound == ("192.168.4.1", 80) and lst.backlog == 3 and not lst.blocking
+    assert (r.mod.SOL_SOCKET, r.mod.SO_REUSEADDR, 1) in lst.opts
+    assert udp.bound == ("192.168.4.1", 53)
+    # Stop: the sockets closed, the access point stopped, the station reset, the networks back
+    r.prov.stop()
+    r.run(400)
+    assert r.state() == pv.OFF and r.ids()[-1] == pv.EVENT_STOPPED
+    assert r.events[-1].result == pv.OK
+    assert lst.closed and udp.closed and r.ap.calls[-1] == ("active", False)
+    assert r.sta.calls == ["deinit", ("active", True)]
+    assert r.wifi.state() == w.CONNECTED and r.link.joined == "Home"
+    # timeout_ms
+    r = PvRig(timeout_ms=30000)
+    r.run(200)
+    r.to_active()
+    r.run(29000)
+    assert r.state() == pv.ACTIVE
+    r.run(1500)
+    assert r.state() == pv.OFF and r.ids()[-1] == pv.EVENT_STOPPED
+    # can't connect: a session after cant_connect_ms, with the password (WPA2 on cyw43)
+    r = PvRig(cant_connect_ms=10000, timeout_ms=30000, ap_password="setup-1234")
+    r.link.bad.add("Home")
+    r.run(9500)
+    assert r.state() == pv.OFF
+    r.run(1500)
+    assert r.events[0].reason == pv.REASON_CANT_CONNECT
+    r.run(300)
+    assert r.ap.applied == {"ssid": "OpenWiFiLink-ABCD", "key": "setup-1234",
+                            "security": 0x00400004}
+    # A start in LINGER can't happen (no access point during a try): a start kept during an
+    # Improv try outside a session, then carried out
+    r = PvRig()
+    r.link.slow.add("Cafe")
+    r.run(200)
+    r.serial.inbox += pv_wifi("Cafe", "cafepass1")
+    r.run(300)
+    assert r.state() == pv.TRYING and r.prov.status()["reason"] == pv.REASON_NONE
+    r.prov.start()
+    r.run(200)
+    assert r.state() == pv.TRYING
+    r.link.slow.clear()
+    r.run(300)
+    assert pv.EVENT_SAVED not in r.ids() and r.event(pv.EVENT_CONNECTED) is not None
+    assert r.ids()[-1] == pv.EVENT_STARTED
+
+
+def test_P23_tries():
+    # Improv in a session: the access point stops for the try (the station reset), the
+    # candidate joins and is saved first with the stored network and configuration
+    r = PvRig(store=True, url="http://x.local")
+    r.store.save([("Home", "homepass")], {"cooldown_ms": 45000})
+    r.run(200)
+    r.to_active()
+    r.serial.out = bytearray()
+    r.serial.inbox += pv_wifi("Cafe", "cafepass1")
+    r.run(600)
+    assert r.ap.calls[-1] == ("active", False) and r.sta.calls == ["deinit", ("active", True)]
+    saved = r.event(pv.EVENT_SAVED)
+    assert saved is not None and saved.ssid == "Cafe" and saved.saved
+    assert r.ids()[-1] == pv.EVENT_STOPPED and r.state() == pv.OFF  # no access point: ended
+    d = r.store.reload()
+    assert [n[0] for n in d.networks] == ["Cafe", "Home"] and d.config["cooldown_ms"] == 45000
+    assert r.wifi.state() == w.CONNECTED and r.link.joined == "Cafe"
+    pk = r.packets()
+    assert (pv.IMPROV_TYPE_STATE, b"\x03") in pk and (pv.IMPROV_TYPE_STATE, b"\x04") in pk
+    assert (pv.IMPROV_TYPE_RESULT, b"\x01\x0f\x0ehttp://x.local") in pk
+    # The deferred switch: once the manager leaves CONNECTED, the saved list
+    r.link.dropped = True
+    r.run(3000)
+    assert r.wifi.status()["network_count"] == 2
+    # A failure in a session: FAILED (JOIN, AUTH_FAILED, 7), ACTIVE again, the access point
+    # started again with its settings (the station's reset had cleared cyw43's)
+    r = PvRig(ap_password="setup-1234")
+    r.link.bad.add("Cafe")
+    r.run(200)
+    r.to_active()
+    r.serial.inbox += pv_wifi("Cafe", "wrongpass")
+    r.run(600)
+    f = r.event(pv.EVENT_FAILED)
+    assert f.fail == pv.FAIL_JOIN and f.join_reason == w.AUTH_FAILED and f.raw == 7
+    assert r.state() == pv.ACTIVE and r.wifi.state() == w.IDLE
+    assert r.ap.up and r.ap.applied["key"] == "setup-1234" and r.ap.applied["ssid"]
+    assert (pv.IMPROV_TYPE_ERROR, b"\x03") in r.packets()
+    r.prov.stop()
+    r.run(500)
+    assert r.wifi.state() == w.CONNECTED and r.link.joined == "Home"
+    r.to_active()
+    assert r.ap.applied["key"] == "setup-1234"  # the next session's too
+    # The page: GET /, the form, the final page, the access point down 1500 ms after it
+    r = PvRig(store=True)
+    r.run(200)
+    r.to_active()
+    c = r.mod.connect(b"GET / HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n")
+    r.step()
+    assert bytes(c.tx) == pv.web_response(pv.PAGE_SETUP) and c.closed
+    c = r.mod.connect(b"GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n\r\n")
+    r.step()
+    assert bytes(c.tx) == pv.web_response(pv.PAGE_PORTAL, _PV_AP)
+    stops = r.ap.calls.count(("active", False))
+    c = r.mod.connect(_pv_post(b"ssid=Cafe&password=cafepass1"))
+    r.step()
+    assert b"This setup network goes away" in bytes(c.tx) and c.closed
+    assert r.state() == pv.TRYING and r.link.joined is None
+    r.run(1350)
+    assert r.ap.calls.count(("active", False)) == stops
+    r.run(300)
+    assert r.ap.calls.count(("active", False)) == stops + 1
+    r.run(500)
+    assert r.event(pv.EVENT_SAVED) is not None and r.link.joined == "Cafe"
+    # The form refused: why, on the page
+    r = PvRig()
+    r.run(200)
+    r.to_active()
+    c = r.mod.connect(_pv_post(b"ssid=bad%2&password=x"))
+    r.step()
+    assert b"malformed" in bytes(c.tx)
+    # DNS through the UDP socket
+    r.mod.udp().queue.append((_PV_QUERY, ("192.168.4.16", 5353)))
+    r.step()
+    assert r.mod.udp().sent == [(pv.web_dns(_PV_QUERY, _PV_AP), ("192.168.4.16", 5353))]
+    # A timeout, and outside a session the networks given back
+    r = PvRig()
+    r.link.bad.add("Bar")
+    r.run(200)
+    r.serial.inbox += pv_wifi("Bar", "barpass12")
+    r.run(600)
+    assert r.event(pv.EVENT_FAILED).fail == pv.FAIL_JOIN and r.state() == pv.OFF
+    r.run(1000)
+    assert r.link.joined == "Home"
+    r = PvRig(timeout_ms=60000, mgr={"join_timeout_ms": 60000})
+    r.link.slow.add("Cafe")
+    r.run(200)
+    r.to_active()
+    r.serial.inbox += pv_wifi("Cafe", "cafepass1")
+    r.run(27800)
+    assert r.state() == pv.TRYING
+    r.run(400)
+    assert r.event(pv.EVENT_FAILED).fail == pv.FAIL_TIMEOUT  # Improv's: 28 s
+
+
+def test_P23_no_manager():
+    # wifi None: the OWLink built at the first try, with the clock, ready() once
+    readies = []
+    r = PvRig(count=0, store=True, ready=readies.append)
+    assert r.prov.wifi is None
+    r.to_active()
+    r.serial.inbox += pv_wifi("Cafe", "cafepass1")
+    r.run(600)
+    assert readies == [r.prov.wifi] and r.prov.wifi is not None
+    assert r.prov.wifi._now == r.clock.now
+    assert r.event(pv.EVENT_SAVED) is not None and r.prov.wifi.state() == w.CONNECTED
+    assert [n[0] for n in r.store.reload().networks] == ["Cafe"]
+    # A configuration the manager refuses: REFUSED with ERR_CONFIG
+    r = PvRig(count=0, config={"poll_period_ms": 0})
+    r.to_active()
+    r.serial.inbox += pv_wifi("Cafe", "cafepass1")
+    r.run(300)
+    f = r.event(pv.EVENT_FAILED)
+    assert f.fail == pv.FAIL_REFUSED and f.result == pv.ERR_CONFIG and r.prov.wifi is None
+
+
+def test_P23_platforms():
+    # The ESP32 path: active(True), then config(), WPA2 as 3, the channel; no station reset
+    r = PvRig(kind="esp32", ap_password="setup-1234", ap_channel=6)
+    r.run(200)
+    r.to_active()
+    assert r.ap.calls == [("active", True), ("config", {"ssid": "OpenWiFiLink-ABCD",
+                                                        "key": "setup-1234", "security": 3,
+                                                        "channel": 6})]
+    r.prov.stop()
+    r.run(300)
+    assert r.ap.calls[-1] == ("active", False) and r.sta.calls == []
+    r = PvRig(kind="esp32")
+    r.run(200)
+    r.to_active()
+    assert r.ap.applied == {"ssid": "OpenWiFiLink-ABCD", "security": 0}
+    # cyw43 without the station reset: the same order and values
+    r = PvRig(reset_sta_after_ap=False, ap_password="setup-1234")
+    r.run(200)
+    r.to_active()
+    assert r.ap.calls[0] == ("config", {"ssid": "OpenWiFiLink-ABCD", "key": "setup-1234",
+                                        "security": 0x00400004})
+    r.prov.stop()
+    r.run(300)
+    assert r.sta.calls == []
+    # active() reading False after active(True) (MicroPython 1.24): started all the same, and
+    # the station reset after the stop
+    r = PvRig()
+    r.ap.reads_false = True
+    r.run(200)
+    r.to_active()
+    r.prov.stop()
+    r.run(300)
+    assert r.sta.calls == ["deinit", ("active", True)]
+    # The sockets refused: the access point undone in the same poll (the station reset too),
+    # retried for 5 s, then the session ends with ERR_PLATFORM
+    r = PvRig()
+    r.mod.bind_error = True
+    r.ap.reads_false = True
+    r.run(200)
+    r.prov.start()
+    r.run(300)
+    assert r.ap.calls[:3] == [("config", {"ssid": "OpenWiFiLink-ABCD", "security": 0}),
+                              ("active", True), ("active", False)]
+    assert r.sta.calls[:2] == ["deinit", ("active", True)]
+    r.run(5000)
+    assert r.state() == pv.OFF and r.events[-1].result == pv.ERR_PLATFORM
+    # An Improv try in a session: the access point stopped for it, the station reset
+    r = PvRig()
+    r.link.slow.add("Cafe")
+    r.run(200)
+    r.to_active()
+    r.serial.inbox += pv_wifi("Cafe", "cafepass1")
+    r.run(200)
+    assert r.state() == pv.TRYING and not r.ap.up and r.sta.calls == ["deinit", ("active", True)]
+    # A driver of another kind: ValueError
+    for ap, plat in ((PvSta(None), None), (PvWLAN(), "rp2")):
+        try:
+            PvRig(ap=ap, platform=plat)
+            assert False, "accepted"
+        except ValueError:
+            pass
+
+
+def test_P23_improv():
+    # Device info, an unknown command, a bad checksum; one packet a poll
+    r = PvRig()
+    r.run(200)
+    r.serial.out = bytearray()
+    bad = bytearray(pv_cmd(pv.IMPROV_CMD_STATE))
+    bad[-2] ^= 1
+    r.serial.inbox += pv_cmd(pv.IMPROV_CMD_INFO) + b"noise\r\n" + pv_cmd(0x42) + bytes(bad)
+    for _ in range(10):
+        writes = r.serial.writes
+        r.step()
+        assert r.serial.writes - writes <= 1
+    assert r.packets() == [(2, b"\x00"), (4, b"\x03\x2a\x0cOpenWiFiLink\x060.15.0\x08TESTCHIP"
+                                                  b"\x0cOpenWiFiLink"),
+                           (2, b"\x00"), (2, b"\x02"), (2, b"\x01")]
+    # 0x02 when provisioned: the state and the result; 0x04: the empty result (no list)
+    r.serial.out = bytearray()
+    r.serial.inbox += pv_cmd(pv.IMPROV_CMD_STATE) + pv_cmd(pv.IMPROV_CMD_SCAN)
+    r.run(400)
+    assert r.packets() == [(2, b"\x00"), (1, b"\x04"), (4, b"\x02\x00"), (2, b"\x00"),
+                           (4, b"\x04\x00")]
+    # Partial writes: the rest at the next polls, in order
+    r.serial.out = bytearray()
+    r.serial.limit = 5
+    r.serial.inbox += pv_cmd(pv.IMPROV_CMD_INFO)
+    r.run(1000)
+    assert r.packets()[1][1].startswith(b"\x03\x2a")
+    r.serial.limit = 0
+    # Refused for 2 s: the reply dropped, the next command answered
+    r.serial.out = bytearray()
+    r.serial.refuse = True
+    r.serial.inbox += pv_cmd(pv.IMPROV_CMD_INFO)
+    r.step()
+    assert r.wait == 50  # poll_period_ms while a refused packet waits
+    r.run(2500)
+    r.serial.refuse = False
+    r.run(300)
+    assert r.packets() == []
+    r.serial.inbox += pv_cmd(pv.IMPROV_CMD_STATE)
+    r.run(300)
+    assert r.packets()[:2] == [(2, b"\x00"), (1, b"\x04")]
+    # Busy during a try (0xFF); a NUL refused (0x01); fed through improv_input()
+    r = PvRig(serial=PvSerial())
+    r.link.slow.add("Cafe")
+    r.run(200)
+    r.prov.improv_input(pv_wifi("Cafe", "cafepass1"))
+    r.run(200)
+    r.prov.improv_input(pv_wifi("Bar", "barpass12"))
+    r.prov.improv_input(pv_cmd(pv.IMPROV_CMD_WIFI, b"\x02a\x00\x00"))
+    r.run(600)
+    pk = pv_packets(bytes(r.prov._serial.out))
+    assert (2, b"\xff") in pk and (2, b"\x01") in pk
+    # improv off: nothing read or written
+    r = PvRig(improv=False)
+    r.serial.inbox += pv_cmd(pv.IMPROV_CMD_INFO)
+    r.run(300)
+    assert r.serial.out == bytearray() and len(r.serial.inbox) > 0 and r.wait == 1000
+
+
+class _PvStdin:
+    def __init__(self):
+        self.data = bytearray()
+        self.buffer = self
+
+    def read(self, n):
+        out = bytes(self.data[:n])
+        self.data = self.data[n:]
+        return out
+
+    def ready(self):
+        return bool(self.data)
+
+
+class _PvStdout:
+    def __init__(self):
+        self.out = bytearray()
+        self.buffer = self
+
+    def write(self, data):
+        self.out += data
+        return len(data)
+
+
+def test_P23_stdin_and_ctrl_c():
+    # stdin and stdout by default: Ctrl-C off while Improv is on, back at close()
+    calls = []
+    stdin, stdout = _PvStdin(), _PvStdout()
+    saved = sys.stdin, sys.stdout
+    try:
+        sys.stdin, sys.stdout = stdin, stdout
+    except (AttributeError, TypeError):
+        return  # MicroPython's sys can't be replaced: the stubs stay CPython's
+    try:
+        r = PvRig(serial=None, kbd_intr=calls.append)
+        assert calls == [-1]
+        stdin.data += pv_cmd(pv.IMPROV_CMD_INFO)
+        r.run(200)
+        r.prov.close()
+    finally:
+        sys.stdin, sys.stdout = saved
+    assert calls == [-1, 3]
+    assert pv_packets(bytes(stdout.out))[1][0] == pv.IMPROV_TYPE_RESULT
+
+
+def test_P23_config():
+    def refused(**kw):
+        try:
+            PvRig(**kw)
+        except ValueError:
+            return True
+        return False
+
+    assert refused(cant_connect_ms=10000)                   # without timeout_ms
+    assert refused(cant_connect_ms=10000, timeout_ms=30000)  # without ap_password
+    assert not refused(cant_connect_ms=10000, timeout_ms=30000, ap_password="setup-1234")
+    assert not refused(cant_connect_ms=10000, timeout_ms=30000, web=False)
+    assert refused(ap_password="short") and refused(ap_password="x" * 64)
+    assert not refused(ap_password="x" * 63)
+    assert refused(ap_ssid="") and refused(ap_ssid="x" * 33) and not refused(ap_ssid="x" * 32)
+    assert refused(ap_channel=14) and not refused(ap_channel=13)
+    assert refused(url="1234567") and not refused(url="123456") and not refused(url="12345678")
+    assert refused(url="x" * 129) and refused(device_name="x" * 49)
+    assert refused(chip="AB", firmware_name="C", firmware_version="", device_name="D")
+    assert not refused(chip="AB", firmware_name="C", firmware_version="", device_name="")
+    assert refused(poll_period_ms=9) and not refused(poll_period_ms=10)
+    assert refused(poll_period_ms=1001) and refused(try_timeout_ms=4999)
+    assert refused(try_timeout_ms=300001) and refused(ap_linger_ms=60001)
+    assert refused(timeout_ms=29999) and refused(timeout_ms=86400001)
+    assert refused(web=False, improv=False)
+    assert refused(count=0, wifi=object())  # a manager without its networks
+    # The chip: os.uname().machine cut to 48 bytes, else "unknown"
+
+    class _Uname:
+        machine = "m" * 60
+
+    class _Os:
+        @staticmethod
+        def uname():
+            return _Uname()
+
+    saved = pv.os
+    try:
+        pv.os = object()
+        assert pv._default_chip() == "unknown"
+        pv.os = _Os
+        assert pv._default_chip() == "m" * 48
+    finally:
+        pv.os = saved
+
+
+def test_P23_store_reload():
+    b = RamBackend()
+    s = ws.Store(b)
+    assert s.reload() is None and s.current == -1
+    s.save([("a", None)], {"cooldown_ms": 1000})
+    d = s.reload()
+    assert d.networks == [("a", None, None)] and d.config["cooldown_ms"] == 1000
+    assert s.data is None  # store.data doesn't change
+    s.save([("b", None)])
+    current, highest = s.current, s.highest
+    b.fail_read = b.reads + 1
+    try:
+        s.reload()
+        assert False, "no OSError"
+    except OSError:
+        pass
+    assert (s.current, s.highest) == (current, highest)
+    s.save([("c", None)])
+    assert s.current == 1 - current and s.reload().networks == [("c", None, None)]
+
+
+def test_P23_more():
+    # The parser starts over on an "I" mid-match; 0x01 with a byte past the password
+    p = pv.ImprovParser()
+    pkt = pv_cmd(pv.IMPROV_CMD_INFO)[1:-1]
+    assert [p.feed(b) for b in b"IMP" + pkt][-1] == pv.IN_PACKET
+    assert pv.improv_wifi(b"\x01a\x01bX") is None
+    # An RPC whose own length disagrees: error 0x01
+    r = PvRig()
+    r.run(200)
+    bad = bytearray(pv.improv_frame(pv.IMPROV_TYPE_RPC, b"\x03\x02abc"))
+    r.serial.inbox += bad
+    r.run(200)
+    assert r.packets() == [(2, b"\x01")]
+    # Two commands at once: 0 until both replies are out, then 250
+    r.serial.out = bytearray()
+    r.serial.inbox += pv_cmd(pv.IMPROV_CMD_INFO) + pv_cmd(pv.IMPROV_CMD_INFO)
+    waits = []
+    for _ in range(4):
+        r.step()
+        waits.append(r.wait)
+    assert waits == [0, 0, 0, 250] and len(r.packets()) == 4
+    # An access point that refuses to start: undone (stopped, the station reset)
+    r = PvRig()
+    r.run(200)
+
+    def refusing(*flag):
+        r.ap.calls.append(("active", flag[0]))
+        if flag[0]:
+            raise OSError(5)
+
+    r.ap.active = refusing
+    r.prov.start()
+    r.run(300)
+    assert ("active", False) in r.ap.calls and r.sta.calls[:2] == ["deinit", ("active", True)]
+    # No Host: served by its path; a query on a route; 5 s without the request's end: 400
+    r = PvRig()
+    r.run(200)
+    r.to_active()
+    c = r.mod.connect(b"GET / HTTP/1.0\r\n\r\n")
+    r.step()
+    assert bytes(c.tx) == pv.web_response(pv.PAGE_SETUP)
+    c = r.mod.connect(b"GET /status?r=1 HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n")
+    r.step()
+    assert b"No network tried yet" in bytes(c.tx)
+    c = r.mod.connect(b"GET / HTTP/1.1\r\nHost: 192.")
+    r.run(4800)
+    assert not c.tx
+    r.run(400)
+    assert bytes(c.tx) == pv.web_response(pv.PAGE_BAD)
+    # A stop during a session's try: FAILED (ABANDONED), then STOPPED; error 0x03, then Ready
+    r.link.slow.add("Cafe")
+    r.serial.inbox += pv_wifi("Cafe", "cafepass1")
+    r.run(300)
+    assert r.state() == pv.TRYING
+    r.serial.out = bytearray()
+    n = len(r.events)
+    r.prov.stop()
+    r.run(300)
+    assert [e.id for e in r.events[n:]] == [pv.EVENT_FAILED, pv.EVENT_STOPPED]
+    assert r.events[n].fail == pv.FAIL_ABANDONED
+    assert r.packets()[:2] == [(2, b"\x03"), (1, b"\x02")]
+    # The merge: the candidate's SSID once, first; 8 at most
+    r = PvRig(store=True)
+    r.store.save([("N%d" % i, None) for i in range(5)] + [("Home", "homepass")] +
+                 [("N%d" % i, None) for i in range(5, 7)])
+    r.run(200)
+    r.to_active()
+    r.serial.inbox += pv_wifi("Home", "newpass12")
+    r.run(600)
+    names = [n[0] for n in r.store.reload().networks]
+    assert names == ["Home", "N0", "N1", "N2", "N3", "N4", "N5", "N6"]
+    assert r.store.reload().networks[0][1] == "newpass12"
+    r.prov.start()
+    r.run(300)
+    r.serial.inbox += pv_wifi("Cafe", "cafepass1")
+    r.run(600)
+    names = [n[0] for n in r.store.reload().networks]
+    assert names == ["Cafe", "Home", "N0", "N1", "N2", "N3", "N4", "N5"]
+    # cant_connect_ms with the manager connected all along: no session
+    r = PvRig(cant_connect_ms=10000, timeout_ms=30000, ap_password="setup-1234")
+    r.run(15000)
+    assert r.events == []
+    # "Stopped" means a reading of IDLE: the handler polled without the manager stays STOPPING
+    r = PvRig()
+    r.run(200)
+    r.prov.start()
+    r.prov.poll()
+    r.clock.add(50)
+    r.prov.poll()
+    assert r.state() == pv.STOPPING and r.ap.calls == []
+    # Host with the port: served
+    r = PvRig()
+    r.run(200)
+    r.to_active()
+    c = r.mod.connect(b"GET / HTTP/1.1\r\nHost: 192.168.4.1:80\r\n\r\n")
+    r.step()
+    assert bytes(c.tx) == pv.web_response(pv.PAGE_SETUP)
+    # A try for the network in use with a new password, read before the manager carried the
+    # change out (network_change_pending): not taken as joined on the old connection
+    r = PvRig(web=False)
+    r.run(200)
+    r.prov.improv_input(pv_wifi("Home", "newpass12"))
+    r.prov.poll()
+    r.clock.add(50)
+    r.prov.poll()
+    assert r.state() == pv.TRYING and r.events[-1].id == pv.EVENT_TRYING
+    r.run(300)
+    assert r.event(pv.EVENT_CONNECTED) is not None and r.link.password == "newpass12"
+
+
 def main():
     failures = 0
     tests = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_")]

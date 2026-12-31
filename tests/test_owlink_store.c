@@ -1,5 +1,5 @@
 /*
- * test_owlink_store.c: the store (K01 to K08) on a RAM fake backend of two 2 KB slots, which
+ * test_owlink_store.c: the store (K01 to K10) on a RAM fake backend of two 2 KB slots, which
  * can fail, tear or change each step on command.
  *
  * SPDX-License-Identifier: MIT
@@ -39,11 +39,13 @@ static const char *s_cur_test = NULL;
 #define ASSERT_EQ(a, b)                                                                    \
   do                                                                                       \
   {                                                                                        \
+    long long got_ = (long long)(a); /* each side evaluated once */                        \
+    long long want_ = (long long)(b);                                                      \
     s_asserts++;                                                                           \
-    if ((long long)(a) != (long long)(b))                                                  \
+    if (got_ != want_)                                                                     \
     {                                                                                      \
       fprintf(stderr, "  FAIL [%s] line %d: %s: expected %lld, got %lld\n", s_cur_test,    \
-              (int)__LINE__, #a, (long long)(b), (long long)(a));                          \
+              (int)__LINE__, #a, want_, got_);                                             \
       s_tests_fail++;                                                                      \
     }                                                                                      \
   } while (0)
@@ -1355,6 +1357,92 @@ static void test_K09_defaults(void)
   ASSERT_FALSE(fk.bad);
 }
 
+/* K10: reload reads the open store again, as open does, without init() or defaults; a read that
+ * fails leaves the store open as it was. */
+static void test_K10_reload(void)
+{
+  owlink_store_backend_t b = fk_backend();
+  owlink_network_t nets[8];
+  owlink_bssid_t pins[8];
+  owlink_store_t closed;
+  owlink_config_t cfg;
+  int init_calls;
+  int8_t current;
+  uint32_t highest;
+
+  make_nets(nets, pins);
+  (void)owlink_config_defaults(&cfg);
+  cfg.cooldown_ms = 45000U;
+
+  /* NULL and not opened. */
+  ASSERT_EQ(owlink_store_reload(NULL, &s_data), OWLINK_ERR_NULL);
+  ASSERT_EQ(owlink_store_reload(&s_store, NULL), OWLINK_ERR_NULL);
+  (void)memset(&closed, 0, sizeof(closed));
+  s_data.count = 5U;
+  ASSERT_EQ(owlink_store_reload(&closed, &s_data), OWLINK_ERR_NOT_INIT);
+  ASSERT_EQ(s_data.count, 0);
+
+  /* Nothing stored: ERR_NO_ENTRY, no defaults, the store open, no init() call. */
+  fk_reset();
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
+  init_calls = fk.init_calls;
+  ASSERT_EQ(owlink_store_reload(&s_store, &s_data), OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(fk.init_calls, init_calls);
+  ASSERT_EQ(s_data.count, 0);
+  ASSERT_TRUE(s_store.opened);
+  ASSERT_EQ(s_store.current, -1);
+
+  /* A save, then reload: what was saved, the current slot and the sequence as open gives. */
+  ASSERT_EQ(owlink_store_save(&s_store, nets, pins, 3U, &cfg), OWLINK_OK);
+  ASSERT_EQ(owlink_store_reload(&s_store, &s_data), OWLINK_OK);
+  ASSERT_EQ(s_data.count, 3);
+  ASSERT_EQ(s_data.sequence, 1);
+  ASSERT_TRUE(s_data.has_config);
+  ASSERT_EQ(s_data.config.cooldown_ms, 45000);
+  ASSERT_TRUE(strcmp(s_data.networks[2].ssid, nets[2].ssid) == 0);
+  ASSERT_EQ(s_data.bssids[2].addr[5], 0x22);
+  ASSERT_EQ(s_store.current, 0);
+  ASSERT_EQ(s_store.highest, 1);
+
+  /* A second save, then a reload that fails at its first read: ERR_STORAGE, out empty, the
+   * store still open with its current slot and highest sequence; the next save writes the slot
+   * it would have, with the next sequence. */
+  ASSERT_EQ(owlink_store_save(&s_store, nets, pins, 2U, NULL), OWLINK_OK);
+  current = s_store.current;
+  highest = s_store.highest;
+  ASSERT_EQ(current, 1);
+  ASSERT_EQ(highest, 2);
+  fk.fail_read_call = fk.read_calls + 1;
+  ASSERT_EQ(owlink_store_reload(&s_store, &s_data), OWLINK_ERR_STORAGE);
+  ASSERT_EQ(s_data.count, 0);
+  ASSERT_FALSE(s_data.has_config);
+  ASSERT_TRUE(s_store.opened);
+  ASSERT_EQ(s_store.current, current);
+  ASSERT_EQ(s_store.highest, highest);
+  fk_clear_faults();
+  ASSERT_EQ(owlink_store_save(&s_store, nets, pins, 1U, NULL), OWLINK_OK);
+  ASSERT_EQ(s_store.current, 0);
+  ASSERT_EQ(owlink_store_reload(&s_store, &s_data), OWLINK_OK);
+  ASSERT_EQ(s_data.count, 1);
+  ASSERT_EQ(s_data.sequence, 3);
+  ASSERT_FALSE(s_data.has_config);
+
+  /* A read failing later (the second slot's): the same. */
+  fk.fail_read_call = fk.read_calls + 4;
+  ASSERT_EQ(owlink_store_reload(&s_store, &s_data), OWLINK_ERR_STORAGE);
+  ASSERT_EQ(s_store.current, 0);
+  ASSERT_EQ(s_store.highest, 3);
+  fk_clear_faults();
+
+  /* An erase, then reload: ERR_NO_ENTRY, nothing current, the highest sequence kept by the
+   * erase dropped as open drops it (a fresh scan). */
+  ASSERT_EQ(owlink_store_erase(&s_store), OWLINK_OK);
+  ASSERT_EQ(owlink_store_reload(&s_store, &s_data), OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(s_store.current, -1);
+  ASSERT_EQ(s_store.highest, 0);
+  ASSERT_FALSE(fk.bad);
+}
+
 int main(void)
 {
   printf("OpenWiFiLink store tests\n");
@@ -1367,6 +1455,7 @@ int main(void)
   RUN(test_K07_backend_contract);
   RUN(test_K08_core_checks);
   RUN(test_K09_defaults);
+  RUN(test_K10_reload);
   printf("%d tests, %d asserts, %d failures\n", s_tests_run, s_asserts, s_tests_fail);
   return (s_tests_fail == 0) ? 0 : 1;
 }

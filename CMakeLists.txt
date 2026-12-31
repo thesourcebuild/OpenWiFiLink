@@ -130,8 +130,9 @@ if(OWLINK_SANITIZE)
 endif()
 
 # ---------------------------------------------------------------------------------------
-#  The library: the state machine, the driver-reading rules and the status lines. The ports
-#  are built by their platforms (ports/pico_w, ports/esp_idf/owlink, Arduino's src/).
+#  The library: the state machine, the driver-reading rules and the status lines, the store
+#  and the provisioning handler's portable part. The ports are built by their platforms
+#  (ports/pico_w, ports/esp_idf/owlink, Arduino's src/).
 # ---------------------------------------------------------------------------------------
 add_library(owlink STATIC
   src/owlink.c
@@ -144,7 +145,12 @@ add_library(owlink STATIC
   src/owlink_scan.c
   src/owlink_select.c
   src/owlink_status.c
-  src/extensions/storage/owlink_store.c)
+  src/extensions/storage/owlink_store.c
+  src/extensions/provisioning/owlink_dhcpd.c
+  src/extensions/provisioning/owlink_improv.c
+  src/extensions/provisioning/owlink_prov.c
+  src/extensions/provisioning/owlink_web.c
+  src/extensions/provisioning/serial/owlink_ring.c)
 add_library(OpenWiFiLink::owlink ALIAS owlink)
 target_include_directories(owlink PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 set_target_properties(owlink PROPERTIES
@@ -195,7 +201,7 @@ if(OWLINK_BUILD_TESTS)
   endif()
   add_test(NAME test_owlink COMMAND test_owlink)
 
-  # The store (K01 to K09) on a RAM fake backend.
+  # The store (K01 to K10) on a RAM fake backend.
   add_executable(test_owlink_store tests/test_owlink_store.c)
   target_link_libraries(test_owlink_store PRIVATE owlink)
   set_target_properties(test_owlink_store PROPERTIES
@@ -208,6 +214,30 @@ if(OWLINK_BUILD_TESTS)
     target_compile_options(test_owlink_store PRIVATE -Wall -Wextra -Wpedantic -Werror)
   endif()
   add_test(NAME test_owlink_store COMMAND test_owlink_store)
+
+  # Provisioning (V01 to V11) with the real manager on fakes, and the ring under two threads:
+  # Win32 threads on Windows, else pthreads.
+  add_executable(test_owlink_prov tests/test_owlink_prov.c)
+  target_link_libraries(test_owlink_prov PRIVATE owlink)
+  add_executable(test_owlink_ring tests/test_owlink_ring.c)
+  target_link_libraries(test_owlink_ring PRIVATE owlink)
+  if(NOT WIN32)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_owlink_ring PRIVATE Threads::Threads)
+  endif()
+  foreach(t test_owlink_prov test_owlink_ring)
+    set_target_properties(${t} PROPERTIES
+      C_STANDARD 99
+      C_STANDARD_REQUIRED ON
+      C_EXTENSIONS OFF)
+    if(MSVC)
+      target_compile_options(${t} PRIVATE /W4 /WX)
+    else()
+      target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME ${t} COMMAND ${t})
+  endforeach()
+  set_tests_properties(test_owlink_ring PROPERTIES TIMEOUT 120)
 
   # The core under real threads, through the host's OpenRTOSAL adapter: Win32 on Windows
   # (MinGW included, whose posix thread model has pthreads too), else pthreads. The choice

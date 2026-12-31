@@ -240,6 +240,23 @@ class Store:
                     self.current = slot
                     return
 
+    def reload(self):
+        """Read the slots again, as at construction but without init() or load_default: the
+        newest valid record (a StoreData), or None when nothing valid is stored. store.data
+        doesn't change. OSError when the storage fails: the store then stays as it was."""
+        current, highest, data = self.current, self.highest, self.data
+        self.current = -1
+        self.highest = 0
+        self.data = None
+        try:
+            self._open()
+        except OSError:
+            self.current, self.highest = current, highest
+            raise
+        finally:
+            loaded, self.data = self.data, data
+        return loaded
+
     def _record(self, entries, cfg, sequence):
         if cfg is None:
             cfg = owlink._CONFIG_DEFAULTS
