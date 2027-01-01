@@ -146,7 +146,7 @@ typedef struct
   uint32_t cant_connect_ms; /**< a session after this long without a connection (0: off) */
   uint32_t timeout_ms;     /**< a session ends after this long without a network (0: none) */
   uint32_t try_timeout_ms; /**< a try's limit (30000; 28000 at most for Improv's) */
-  uint32_t ap_linger_ms;   /**< the access point after a try joins (10000) */
+  uint32_t ap_linger_ms;   /**< the access point after a try joins (15000) */
   uint32_t poll_period_ms; /**< the poll's wait while there is work (50) */
   bool start_on_give_back; /**< a give-back also starts the manager (true) */
   const char *device_name;      /**< Improv; NULL: "OpenWiFiLink" */
@@ -306,6 +306,9 @@ typedef struct
 
   bool ap_up;
   bool net_open;
+  bool ap_wait_scan; /* the access point waits for the session's first scan, for its channel */
+  uint8_t ap_chan;   /* the channel it started on (0: the platform's default) */
+  uint32_t linger_ms;
   bool ap_retrying;
   uint32_t ap_retry_t0;
   uint8_t ap_ip[4];

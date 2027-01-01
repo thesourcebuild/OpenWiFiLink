@@ -637,7 +637,7 @@ class Prov:
 
     def __init__(self, link, wifi=None, config=None, ready=None, store=None, networks=None,
                  ap_ssid=None, ap_password=None, ap_channel=0, web=True, improv=True,
-                 cant_connect_ms=0, timeout_ms=0, try_timeout_ms=30000, ap_linger_ms=10000,
+                 cant_connect_ms=0, timeout_ms=0, try_timeout_ms=30000, ap_linger_ms=15000,
                  poll_period_ms=50, start_on_give_back=True, device_name=None,
                  firmware_name=None, firmware_version=None, url=None, chip=None, ap=None,
                  sta=None, platform=None, reset_sta_after_ap=None, serial=None, kbd_intr=None,
@@ -960,6 +960,8 @@ class Prov:
             if not ok:
                 self._trace_line("PROV ap: open() refused on %s (%r)" % (
                     _ip_text(ip) if ip is not None else "no address", self._why_not))
+            else:
+                self._trace_line("PROV ap: up on channel %d" % self._ap_channel)
         if not ok:
             self._ap_down()
         return ok

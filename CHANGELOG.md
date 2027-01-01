@@ -31,6 +31,11 @@ port. The board tries the network first and saves it through the store only when
   captive-portal checks are redirected to it, DNS answers every name with the access point, and
   on the Pico SDK the handler runs the DHCP server. Served on the access point only, during a
   session only.
+- **The access point's channel:** where it stays up while the station joins (the Pico SDK,
+  ESP-IDF, Arduino ESP32), a session scans first and starts it on the channel of the strongest
+  network found, or of a network the board knows, so it needn't move (a phone may not follow a
+  move, and the page then loses the board); after a join on another channel it lingers at least
+  30 s.
 - **Improv Wi-Fi over serial** on any serial port the application gives: Wi-Fi settings, state,
   device info and the networks found; and `tools/owlink_improv.py`, a client for a computer
   (`--mask` hides SSIDs and BSSIDs, `--no-reset` suits ESP32 boards).

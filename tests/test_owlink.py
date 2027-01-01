@@ -7098,6 +7098,9 @@ def test_P23_trace():
 
 
 def test_P23_helpers():
+    # The defaults, as the C's: a 15 s linger, a 30 s try, a 50 ms poll
+    r = PvRig()
+    assert (r.prov._linger_ms, r.prov._try_timeout_ms, r.prov._period) == (15000, 30000, 50)
     # The parser: log text around a packet, a bad checksum, 0x0A, 0x0D and 0x03 inside
     p = pv.ImprovParser()
     for b in b"I (123) wifi: IMPRO\n":

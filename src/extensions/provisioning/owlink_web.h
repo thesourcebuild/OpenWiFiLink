@@ -83,6 +83,7 @@ typedef struct
   char ssid[33];
   int16_t rssi_dbm;
   bool open;
+  uint8_t channel; /* the strongest entry's (the page doesn't show it) */
 } owlink_web_net_t;
 
 /** Responses. */

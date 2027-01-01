@@ -191,12 +191,16 @@ static uint32_t mp_rand(void *ctx)
   return s_rand;
 }
 
+static uint8_t s_sta_channel; /* the joined network's channel (0: not reported) */
+
 static void mp_info(void *ctx, owlink_info_t *out)
 {
   (void)ctx;
   (void)memset(out, 0, sizeof(*out));
   if (s_joined[0] != '\0')
   {
+    out->has_channel = (s_sta_channel != 0U);
+    out->channel = s_sta_channel;
     out->has_ip = true;
     out->ip[0] = 192U;
     out->ip[1] = 168U;
@@ -285,6 +289,8 @@ static owlink_port_t mgr_port(void)
   return port;
 }
 
+static uint8_t s_scan_channel; /* the channel add_scan() gives */
+
 static void add_scan(const char *ssid, int16_t rssi, bool open)
 {
   if (s_scan_n < MAX_SCAN)
@@ -293,6 +299,7 @@ static void add_scan(const char *ssid, int16_t rssi, bool open)
     (void)snprintf(s_scan[s_scan_n].ssid, sizeof(s_scan[0].ssid), "%s", ssid);
     s_scan[s_scan_n].rssi_dbm = rssi;
     s_scan[s_scan_n].open = open;
+    s_scan[s_scan_n].channel = s_scan_channel;
     s_scan_n++;
   }
 }
@@ -536,10 +543,12 @@ static char s_ap_ssid[40];
 static bool s_ap_open;
 static uint8_t s_ap_addr[4] = {192U, 168U, 4U, 1U};
 
+static uint8_t s_ap_channel; /* the channel of the latest ap_start() */
+
 static bool pp_ap_start(void *ctx, const char *ssid, const char *password, uint8_t channel)
 {
   (void)ctx;
-  (void)channel;
+  s_ap_channel = channel;
   s_ap_starts++;
   (void)snprintf(s_ap_ssid, sizeof(s_ap_ssid), "%s", ssid);
   s_ap_open = (password == NULL);
@@ -955,6 +964,9 @@ static void reset_all(void)
   s_fail_next = 0;
   s_join_failing = false;
   s_scan_n = 0;
+  s_scan_channel = 6U;
+  s_sta_channel = 6U;
+  s_ap_channel = 0U;
   s_scan_ok = true;
   s_scan_result = OWLINK_SCAN_DONE;
   s_scan_starts = 0;
@@ -1425,7 +1437,7 @@ static void test_V02_joins(void)
   ASSERT_EQ(s_check.config.cooldown_ms, 45000);
   ASSERT_EQ(owlink_prov_get_status(&s_prov, &st), OWLINK_OK);
   ASSERT_TRUE(st.saved);
-  run(10500U); /* LINGER over: the session ends, owing nothing */
+  run(30500U); /* LINGER over (no scan: the channel unknown, 30 s): the session ends */
   ASSERT_EQ(prov_state(), OWLINK_PROV_OFF);
   ASSERT_EQ(mgr_state(), OWLINK_STATE_CONNECTED);
   ASSERT_STR(s_joined, "Cafe");
@@ -1975,7 +1987,7 @@ static void test_V04_access_point(void)
   run(500U);
   ASSERT_EQ(prov_state(), OWLINK_PROV_LINGER);
   ASSERT_EQ(s_ap_stops, 0);
-  run(10000U);
+  run(30000U); /* no scan: the channel unknown, 30 s */
   ASSERT_EQ(prov_state(), OWLINK_PROV_OFF);
   ASSERT_EQ(s_ap_stops, 1);
   ASSERT_EQ(mgr_state(), OWLINK_STATE_CONNECTED);
@@ -2870,6 +2882,21 @@ static void test_V10_results(void)
   owlink_prov_t q;
   uint8_t b = 0U;
 
+  /* The defaults. */
+  {
+    owlink_prov_config_t d;
+
+    ASSERT_EQ(owlink_prov_config_defaults(&d), OWLINK_OK);
+    ASSERT_TRUE(d.web && d.improv && d.start_on_give_back);
+    ASSERT_TRUE((d.ap_ssid == NULL) && (d.ap_password == NULL) && (d.url == NULL));
+    ASSERT_EQ(d.ap_channel, 0);
+    ASSERT_EQ(d.cant_connect_ms, 0);
+    ASSERT_EQ(d.timeout_ms, 0);
+    ASSERT_EQ(d.try_timeout_ms, 30000);
+    ASSERT_EQ(d.ap_linger_ms, 15000);
+    ASSERT_EQ(d.poll_period_ms, 50);
+  }
+
   /* NULL and not initialised. */
   ASSERT_EQ(owlink_prov_config_defaults(NULL), OWLINK_ERR_NULL);
   ASSERT_EQ(owlink_prov_init(NULL, &s_setup), OWLINK_ERR_NULL);
@@ -3312,7 +3339,7 @@ static void test_V02b_joins(void)
   ASSERT_EQ(s_check.bssids[2].addr[5], 0x77);
 
   /* An application's erase between tries: the next merge sees nothing stored. */
-  run(11000U);
+  run(31000U);
   ASSERT_EQ(prov_state(), OWLINK_PROV_OFF);
   ASSERT_EQ(owlink_store_erase(&s_store), OWLINK_OK);
   to_active();
@@ -3458,6 +3485,7 @@ static void test_V05b_scan(void)
   reset_all();
   s_scan_result = OWLINK_SCAN_RUNNING;
   add_scan("Alpha", -50, false);
+  s_pcfg.ap_channel = 6U; /* no wait for the scan: it runs with the page up */
   ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
   run(200U);
   to_active();
@@ -3505,6 +3533,7 @@ static void test_V05b_scan(void)
   add_scan("Alpha", -50, false);
   s_slow[0] = "Cafe";
   s_scan_result = OWLINK_SCAN_RUNNING;
+  s_pcfg.ap_channel = 6U; /* no wait for the scan: it runs with the page up */
   ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
   run(200U);
   to_active();
@@ -4396,6 +4425,128 @@ static void test_V06c_bytes(void)
   ASSERT_TRUE(pinned(dns, n, 29U, 0x07244C01UL));
 }
 
+/* Where the access point stays up while the station joins: its channel from the first scan, and
+ * a longer linger once it moved to the station's. */
+static void test_V04c_channel(void)
+{
+  /* It waits for the session's first scan, then starts on the strongest network's channel. */
+  reset_all();
+  s_scan_result = OWLINK_SCAN_RUNNING;
+  add_scan("Alpha", -50, false);
+  s_scan[0].channel = 11U;
+  add_scan("Beta", -70, false);
+  s_scan[1].channel = 3U;
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  run(500U);
+  ASSERT_EQ(s_ap_starts, 0); /* waiting for the scan */
+  s_scan_result = OWLINK_SCAN_DONE;
+  run(300U);
+  ASSERT_EQ(s_ap_starts, 1);
+  ASSERT_EQ(s_ap_channel, 11U);
+
+  /* A network the board knows (the setup's Home) wins over a stronger one. */
+  reset_all();
+  add_scan("Alpha", -50, false);
+  s_scan[0].channel = 11U;
+  add_scan("Home", -75, false);
+  s_scan[1].channel = 1U;
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  run(300U);
+  ASSERT_EQ(s_ap_starts, 1);
+  ASSERT_EQ(s_ap_channel, 1U);
+
+  /* A configured channel, or a port that stops the access point for each try: no wait. */
+  reset_all();
+  s_scan_result = OWLINK_SCAN_RUNNING;
+  add_scan("Alpha", -50, false);
+  s_pcfg.ap_channel = 4U;
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  ASSERT_EQ(s_ap_starts, 1);
+  ASSERT_EQ(s_ap_channel, 4U);
+  reset_all();
+  s_scan_result = OWLINK_SCAN_RUNNING;
+  add_scan("Alpha", -50, false);
+  s_pport.ap_with_sta = false;
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  ASSERT_EQ(s_ap_starts, 1);
+  ASSERT_EQ(s_ap_channel, 0U);
+
+  /* A scan that never ends: the access point once it is given up (10 s), the default channel. */
+  reset_all();
+  s_scan_result = OWLINK_SCAN_RUNNING;
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  run(9000U);
+  ASSERT_EQ(s_ap_starts, 0);
+  run(1500U);
+  ASSERT_EQ(s_ap_starts, 1);
+  ASSERT_EQ(s_ap_channel, 0U);
+
+  /* An Improv try during the wait: no access point during it; after its failure, it starts. */
+  reset_all();
+  s_scan_result = OWLINK_SCAN_RUNNING;
+  s_bad[0] = "Cafe";
+  s_bad_why = OWLINK_REASON_AUTH_FAILED;
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  improv_wifi("Cafe", "wrongpass");
+  step(50U);
+  ASSERT_EQ(prov_state(), OWLINK_PROV_TRYING);
+  run(1500U);
+  ASSERT_EQ(prov_state(), OWLINK_PROV_ACTIVE);
+  run(500U);
+  ASSERT_EQ(s_ap_starts, 1);
+
+  /* The linger: 10 s when the station joined on the access point's channel, 30 s when the access
+   * point had to move to the station's, none with ap_linger_ms 0. */
+  {
+    static const uint8_t sta[3] = {6U, 3U, 3U};
+    static const uint32_t linger[3] = {10000U, 10000U, 0U};
+    static const uint32_t expect[3] = {10000U, 30000U, 0U};
+    int c;
+
+    for (c = 0; c < 3; c++)
+    {
+      uint32_t t0;
+
+      reset_all();
+      add_scan("Alpha", -50, false); /* channel 6 */
+      s_sta_channel = sta[c];
+      s_pcfg.ap_linger_ms = linger[c];
+      ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+      run(200U);
+      to_active();
+      run(300U);
+      ASSERT_EQ(s_ap_channel, 6U);
+      improv_wifi("Cafe", "cafepass1");
+      t0 = s_clock;
+      while ((prov_state() != OWLINK_PROV_LINGER) && (prov_state() != OWLINK_PROV_OFF) &&
+             ((s_clock - t0) < 5000U))
+      {
+        step(50U);
+      }
+      t0 = s_clock;
+      while ((prov_state() == OWLINK_PROV_LINGER) && ((s_clock - t0) < 40000U))
+      {
+        step(50U);
+      }
+      ASSERT_EQ(prov_state(), OWLINK_PROV_OFF);
+      ASSERT_TRUE((s_clock - t0) >= expect[c]);
+      ASSERT_TRUE((s_clock - t0) <= (expect[c] + 100U));
+    }
+  }
+}
+
 int main(void)
 {
   printf("OpenWiFiLink provisioning tests\n");
@@ -4415,6 +4566,7 @@ int main(void)
   RUN(test_V03b_fails);
   RUN(test_V03c_retries);
   RUN(test_V04b_access_point);
+  RUN(test_V04c_channel);
   RUN(test_V05b_scan);
   RUN(test_V06b_http);
   RUN(test_V09b_improv);

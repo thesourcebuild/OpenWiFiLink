@@ -215,13 +215,13 @@ itself reads its port on every pass of the loop.
 |---|---|---|---|
 | `ap_ssid` | NULL | 1 to 32 bytes | the access point's name; NULL: `OpenWiFiLink-XXXX`, the last two bytes of the station's MAC in hex |
 | `ap_password` | NULL | 8 to 63 bytes | WPA2; NULL: an open access point |
-| `ap_channel` | 0 | 0 to 13 | 0: the platform's default |
+| `ap_channel` | 0 | 0 to 13 | 0: chosen by the handler ([below](#sessions-and-tries)), else the platform's default |
 | `web` | true | | the access point and the setup page |
 | `improv` | true | | Improv on the serial port |
 | `cant_connect_ms` | 0 | 0, or 10 000 to 86 400 000 | a session after this long without a connection while the manager runs; 0: off. Needs `timeout_ms`, and with `web` on `ap_password`, else anyone who jams the router could open a session and give the board their own network |
 | `timeout_ms` | 0 | 0, or 30 000 to 86 400 000 | a session that receives no working network ends after this long; 0: never |
 | `try_timeout_ms` | 30000 | 5000 to 300 000 | a try's limit; a try Improv started is cut to 28 s, inside the browser client's 30 s wait |
-| `ap_linger_ms` | 10000 | 0 to 60 000 | after a try joins, the access point stays this long, so the page shows the result |
+| `ap_linger_ms` | 15000 | 0 to 60 000 | after a try joins, the access point stays this long, so the page shows the result; at least 30 s when it had to change channel |
 | `poll_period_ms` | 50 | 10 to 1000 | the poll's wait while there is work (it also paces the setup page's reads) |
 | `start_on_give_back` | true | | a give-back also starts the manager; false: the application starts it |
 | `device_name`, `firmware_name` | NULL | at most 48 bytes | Improv's device info; NULL: "OpenWiFiLink" |
@@ -249,7 +249,18 @@ itself, so with nothing saved the application calls `owlink_prov_start()`, as th
 `STARTED` is raised at once, the handler stops the manager
 and waits in `STOPPING` until it reads `IDLE`, so the handler is the radio's only user. Then
 `ACTIVE`: the access point starts, the setup page opens on its address, and a scan fills the
-page's list (where the port can scan). A session ends on `owlink_prov_stop()`, on `timeout_ms`,
+page's list (where the port can scan).
+
+**The access point's channel:** a board has one radio, so where the access point stays up while
+the station joins (the Pico SDK, ESP-IDF, Arduino ESP32), it moves to the station's channel when
+the station joins a network on another one, and a phone may not follow it there: the page then
+loses the board. So with `ap_channel` 0 the session scans first and starts the access point on
+the channel of the strongest network found, or of the strongest network the board already knows
+(the setup's or saved list) when one is in range: usually the network the person picks, so
+nothing moves while the page is open. A network Improv sends meanwhile is tried at once, without
+the access point. When the station still joins on another channel (or the access point's channel
+isn't known), the access point lingers at least 30 s after the join instead of `ap_linger_ms`, so
+the phone has time to find it again. A session ends on `owlink_prov_stop()`, on `timeout_ms`,
 when `LINGER` is over, when a try joins while no access point runs, or when the access point or
 the page doesn't start within 5 s (at the session's start, or restarting after a failed try);
 `STOPPED` is always its last event. `owlink_prov_start()` during `LINGER` ends that session and
@@ -481,9 +492,9 @@ need nothing. Each platform offers ready ones:
 
 | Platform | Access point | Network interface | DHCP | `ap_with_sta` |
 |---|---|---|---|---|
-| Pico SDK | `cyw43_arch_enable_ap_mode()`, 192.168.4.1 | [lwIP](#lwip) | the handler's | yes |
-| ESP-IDF | `WIFI_MODE_APSTA`, 192.168.4.1, at 20 MHz | [sockets](#sockets) | ESP-IDF's | yes |
-| Arduino ESP32 | `WiFi.softAP()`, at 20 MHz | sockets | the core's | yes |
+| Pico SDK | `cyw43_arch_enable_ap_mode()`, 192.168.4.1, on the first scan's channel | [lwIP](#lwip) | the handler's | yes |
+| ESP-IDF | `WIFI_MODE_APSTA`, 192.168.4.1, at 20 MHz, on the first scan's channel | [sockets](#sockets) | ESP-IDF's | yes |
+| Arduino ESP32 | `WiFi.softAP()`, at 20 MHz, on the first scan's channel | sockets | the core's | yes |
 | arduino-pico | `WiFi.softAP()` | lwIP | the core's | no |
 | UNO R4 WiFi | `WiFi.beginAP()` | WiFiS3 | the module's | no |
 | MicroPython | `network.WLAN(network.AP_IF)` | sockets | the firmware's | no |
@@ -566,8 +577,8 @@ ESP-IDF's default handlers ahead of the station port's.
 - **The access point** runs beside the station (`WIFI_MODE_APSTA`, WPA2 or open, at most 4
   clients) at 20 MHz, and the mode goes back to `WIFI_MODE_STA` when it stops. At ESP-IDF's
   default 40 MHz a router was seen never to answer the station's authentication, 4 attempts of
-  4, while at 20 MHz it joined at once. The access point follows the station's channel, so a
-  phone may drop off it for a moment while the station joins.
+  4, while at 20 MHz it joined at once. It starts on the first scan's channel
+  ([the access point's channel](#sessions-and-tries)).
 - **The setup page** runs over [sockets](#sockets); DHCP is ESP-IDF's.
 - **Improv:** `owlink_prov_serial_esp_idf(&s, &serial, kind, uart_num)` on any `UART_NUM_x`
   (configured first: `uart_param_config()`, `uart_set_pin()`; the console's already is) or on
@@ -705,9 +716,10 @@ PROV improv: command 0x01
 
 - **Pico SDK example:** configure with `-DOWLINK_DEBUG_PROV_TRACE=ON`; it then also prints the
   lwIP connection counts and the devices on the access point when they change.
-- **ESP-IDF:** add `OWLINK_DEBUG_PROV_TRACE=1` to the build's compile definitions (in the
-  project's `CMakeLists.txt`, `idf_build_set_property(COMPILE_DEFINITIONS
-  "OWLINK_DEBUG_PROV_TRACE=1" APPEND)`).
+- **ESP-IDF:** add `OWLINK_DEBUG_PROV_TRACE=1` to the build's compile definitions, in the
+  project's `CMakeLists.txt` before `project()`: `idf_build_set_property(COMPILE_DEFINITIONS
+  "OWLINK_DEBUG_PROV_TRACE=1" APPEND)` (for the repository's presets, which build through the
+  root `CMakeLists.txt`, there).
 - **Arduino:** `--build-property "compiler.c.extra_flags=-DOWLINK_DEBUG_PROV_TRACE=1"` and the same
   for `compiler.cpp.extra_flags` with arduino-cli.
 - **MicroPython:** `Prov(..., trace=print)` gives the same lines (with the exception for a refused
@@ -749,6 +761,10 @@ PROV improv: command 0x01
   icon, answered 404.
 - **A cyw43 board's first joins after boot** often fail with `ASSOC_FAILED`; the retries cover
   them.
+- **Phones may not follow a channel change.** When an ESP32's access point moved from channel 1
+  to the router's channel 3 as the station joined, a phone stayed associated but got nothing
+  through for the rest of the session, and the page froze; started on channel 3, the same phone
+  saw the result. Hence [the channel choice](#sessions-and-tries).
 
 ## MicroPython
 

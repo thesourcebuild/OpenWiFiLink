@@ -59,6 +59,7 @@
 #define OWLINK_PROV_FINAL_MS 5000U       /* the final page at most */
 #define OWLINK_PROV_IDLE_MS 1000U        /* OFF with nothing to do */
 #define OWLINK_PROV_IMPROV_MS 250U       /* the most wait while Improv listens */
+#define OWLINK_PROV_LINGER_MOVED_MS 30000U /* the linger once the access point changed channel */
 #define OWLINK_PROV_CHUNK 256U
 #define OWLINK_PROV_TRY_RETRIES 3U /* passing failures left to the manager's backoff, at most */
 
@@ -449,12 +450,42 @@ static void prov_ap_down(owlink_prov_t *p)
   }
 }
 
+/* The access point's channel: the configured one; else, where it stays up while the station joins,
+ * the scan's strongest known network's (the likely choice), else its strongest; 0: the default. */
+static uint8_t prov_ap_channel(const owlink_prov_t *p)
+{
+  uint8_t ch = p->cfg.ap_channel;
+  uint8_t i;
+  size_t k;
+  bool known = false;
+
+  if ((ch == 0U) && p->pport.ap_with_sta && (p->net_count > 0U))
+  {
+    ch = p->nets[0].channel; /* strongest first */
+    for (i = 0U; (i < p->net_count) && !known; i++)
+    {
+      for (k = 0U; (k < p->prev_count) && !known; k++)
+      {
+        if (strcmp(p->nets[i].ssid, p->prev_networks[k].ssid) == 0)
+        {
+          ch = p->nets[i].channel;
+          known = true;
+        }
+      }
+    }
+  }
+
+  return ch;
+}
+
 /* The access point and the interface started: true when both did; else both undone (a refused
  * ap_start() too, since it may have started part of the access point). */
 static bool prov_ap_up(owlink_prov_t *p)
 {
-  bool ok = p->pport.ap_start(p->pport.ctx, p->ap_ssid, p->cfg.ap_password, p->cfg.ap_channel);
+  bool ok;
 
+  p->ap_chan = prov_ap_channel(p);
+  ok = p->pport.ap_start(p->pport.ctx, p->ap_ssid, p->cfg.ap_password, p->ap_chan);
   p->ap_up = true;
   if (!ok)
   {
@@ -471,6 +502,7 @@ static bool prov_ap_up(owlink_prov_t *p)
     }
     else
     {
+      PROV_TRACE("PROV ap: up on channel %u\n", (unsigned)p->ap_chan);
       p->net_open = true;
       prov_slots_reset(p);
       owlink_dhcpd_init(&p->dhcpd, p->ap_ip);
@@ -516,6 +548,7 @@ static void prov_session_begin(owlink_prov_t *p, owlink_prov_reason_t reason, ui
   p->cc_running = false;
   p->switch_pending = false; /* its list is the previous list now */
   p->ap_retrying = false;
+  p->ap_wait_scan = false;
   p->net_count = 0U;         /* no session shows an earlier one's networks */
   p->scan_copy = false;
   p->scan_want = false;
@@ -699,6 +732,13 @@ static void prov_try_joined(owlink_prov_t *p, uint32_t now)
     {
       p->state = OWLINK_PROV_LINGER;
       p->linger_t0 = now;
+      p->linger_ms = p->cfg.ap_linger_ms;
+      if ((p->linger_ms > 0U) && (p->linger_ms < OWLINK_PROV_LINGER_MOVED_MS) &&
+          ((p->ap_chan == 0U) || !info.has_channel || (info.channel != p->ap_chan)))
+      {
+        /* It moved to the station's channel: a phone may take a while to find it again. */
+        p->linger_ms = OWLINK_PROV_LINGER_MOVED_MS;
+      }
     }
     else
     {
@@ -756,6 +796,7 @@ static void prov_try_begin(owlink_prov_t *p, int8_t slot, uint32_t now)
   p->try_refused = OWLINK_OK;
   p->switch_pending = false; /* its list is this try's previous list */
   p->ap_retrying = false;    /* a try cancels the access point's retry */
+  p->ap_wait_scan = false;   /* and its wait for the scan */
   p->cc_running = false;
   prov_scan_drop(p);
   prov_copy(p->st.ssid, p->cand[p->cand_cur].ssid, OWLINK_SSID_MAX_LEN);
@@ -835,10 +876,15 @@ static bool prov_timed_out(const owlink_prov_t *p, uint32_t now)
   return (p->cfg.timeout_ms > 0U) && (prov_since(now, p->session_t0) >= p->cfg.timeout_ms);
 }
 
-/* ACTIVE: the access point up (or brought back) once the manager is stopped. */
+/* ACTIVE: the access point up (or brought back) once the manager is stopped, after the
+ * session's first scan where it waits for it. */
 static void prov_active(owlink_prov_t *p, bool stopped, uint32_t now)
 {
-  if (p->cfg.web && !p->ap_up && stopped)
+  if (p->ap_wait_scan && !p->scan_want && !p->scan_running && !p->scan_copy)
+  {
+    p->ap_wait_scan = false; /* scanned, failed or given up: the list as it is */
+  }
+  if (p->cfg.web && !p->ap_up && stopped && !p->ap_wait_scan)
   {
     if (prov_ap_up(p))
     {
@@ -1045,7 +1091,7 @@ static void prov_step(owlink_prov_t *p, uint32_t now)
       prov_session_end(p, OWLINK_OK);
       prov_session_begin(p, OWLINK_PROV_REASON_APP, now);
     }
-    else if (stop || (prov_since(now, p->linger_t0) >= p->cfg.ap_linger_ms))
+    else if (stop || (prov_since(now, p->linger_t0) >= p->linger_ms))
     {
       prov_session_end(p, OWLINK_OK);
     }
@@ -1064,6 +1110,9 @@ static void prov_step(owlink_prov_t *p, uint32_t now)
     {
       p->state = OWLINK_PROV_ACTIVE;
       prov_scan_request(p, now); /* once, where the port can */
+      /* Where it stays up while the station joins, the access point waits for this scan. */
+      p->ap_wait_scan = p->cfg.web && p->pport.ap_with_sta && (p->cfg.ap_channel == 0U) &&
+                        p->scan_want;
     }
     if (p->state == OWLINK_PROV_ACTIVE)
     {
@@ -1121,6 +1170,7 @@ static void prov_scan_add(owlink_prov_t *p, const owlink_scan_entry_t *e)
     prov_copy(p->nets[k].ssid, e->ssid, OWLINK_SSID_MAX_LEN);
     p->nets[k].rssi_dbm = e->rssi_dbm;
     p->nets[k].open = e->open;
+    p->nets[k].channel = e->channel;
   }
 }
 
@@ -1166,6 +1216,7 @@ static void prov_scan_copy(owlink_prov_t *p)
         {
           p->nets[k].rssi_dbm = e.rssi_dbm;
           p->nets[k].open = e.open;
+          p->nets[k].channel = e.channel;
         }
       }
       else
@@ -1873,7 +1924,7 @@ owlink_result_t owlink_prov_config_defaults(owlink_prov_config_t *cfg)
     cfg->web = true;
     cfg->improv = true;
     cfg->try_timeout_ms = 30000U;
-    cfg->ap_linger_ms = 10000U;
+    cfg->ap_linger_ms = 15000U;
     cfg->poll_period_ms = 50U;
     cfg->start_on_give_back = true;
     result = OWLINK_OK;
