@@ -20,7 +20,7 @@ implement, and the tests name its rows.
 With asyncio, asyncio.create_task(run(wifi)) polls instead. set_network() / set_networks()
 change the network while it runs; report_no_traffic() / report_traffic_ok() pass on the
 application's own traffic check. MicroPython has no lock: call them from the task that
-polls. MicroPython 1.24 or later is recommended (see README.md).
+polls. MicroPython 1.25 or later on the Pico W (see README.md).
 
 A link adapts the board's WLAN: Cyw43Link (rp2: Pico W, Pico 2 W), Esp32Link (ESP32), and
 HostLink for a port without WiFi (unix: the host's network, always up).

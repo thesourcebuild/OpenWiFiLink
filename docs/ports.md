@@ -17,7 +17,9 @@ Choose your platform below. For the manager's functions and return codes, see th
 If you're adding a driver, start with [Writing a port](#writing-a-port).
 [Port rules](#port-rules) explains how the supplied ports interpret driver events. The
 store's backends, which keep the networks and the configuration on each platform's own
-storage, are in [docs/storage.md](storage.md#backends).
+storage, are in [docs/storage.md](storage.md#backends), and the provisioning ports, which add an
+access point and a setup page beside each station port, in
+[docs/provisioning.md](provisioning.md#the-provisioning-port).
 
 Four port features are optional: a [scan](#scanning) before joining, for the `STRONGEST` and
 `SEEN` policies; a [health probe](#probes), a ping of the gateway; an

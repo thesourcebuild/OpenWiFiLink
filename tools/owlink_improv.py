@@ -191,7 +191,8 @@ def main():
                 password = os.environ.get("OWLINK_WIFI_PASSWORD")
                 if password is None:
                     password = getpass.getpass("password for %s (empty: open): " % ssid)
-                board.secrets.append(password)
+                if password:  # an open network's empty one would mask every gap in the text
+                    board.secrets.append(password)
                 note = ""
             else:
                 k = int(step[-1])

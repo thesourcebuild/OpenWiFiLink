@@ -6092,7 +6092,7 @@ def test_P18_link_http_probe():
 
 
 # ---------------------------------------------------------------------------------------
-#  The store (micropython/owlink_store.py): P19 to P22, the C K01 to K09's cases
+#  The store (micropython/owlink_store.py): P19 to P22 (reload in P23), the C K01 to K10's cases
 # ---------------------------------------------------------------------------------------
 
 import owlink_store as ws  # noqa: E402

@@ -54,6 +54,8 @@ static owlink_result_t start_wifi(const owlink_port_t *port, const owlink_store_
   {
     (void)app_owlink_store_load_default(NULL, &s_data);
   }
+  /* With a configuration of its own, an application passes s_data.has_config ? &s_data.config
+   * : &app_config here (Applying a save). */
   return owlink_init_networks_bssid(&s_wifi, port, &s_data.config, s_data.networks,
                                     s_data.bssids, s_data.count);
 }
@@ -155,6 +157,26 @@ Forgets both slots: a factory reset. `s` NULL → `OWLINK_ERR_NULL`; not opened 
 the rest not erased. Else `OWLINK_OK`, nothing current, and the next open gives
 `OWLINK_ERR_NO_ENTRY` (and the defaults).
 
+### Reload
+
+```c
+owlink_result_t owlink_store_reload(owlink_store_t *s, owlink_store_data_t *out);
+```
+
+Reads the open store's slots again into `out`, as open reads them, with the same backend but
+without `init()` and without the defaults. The [provisioning handler](provisioning.md) uses it
+when a try joins: before its merge, so it merges with what the store holds now (an application's
+own save or erase included) and saves with the stored configuration, and after its save, to hold
+exactly what was saved.
+
+1. `s` or `out` NULL → `OWLINK_ERR_NULL`; a non-NULL `out` is emptied.
+2. Not opened → `OWLINK_ERR_NOT_INIT`, `out` empty.
+3. A read that fails → `OWLINK_ERR_STORAGE`, `out` empty, and unlike open the store **stays
+   open** with its current slot and highest sequence as they were, so the next save writes the
+   slot it would have.
+4. A valid record → `OWLINK_OK`; no valid record → `OWLINK_ERR_NO_ENTRY` (the store open,
+   nothing current). The current slot and the highest sequence are then set as open sets them.
+
 ### Defaults
 
 ```c
@@ -198,7 +220,10 @@ static void save_first_boot(owlink_result_t opened)
 
 ## Applying a save
 
-- **At boot:** open, then initialise the manager from `out` ([Using the store](#using-the-store)).
+- **At boot:** open, then initialise the manager from `out` ([Using the store](#using-the-store)),
+  with `out.has_config ? &out.config : &app_config` as its configuration: a record saved without
+  a configuration (a [provisioning](provisioning.md) save on a board that had none, for one)
+  loads `has_config` false and the library's defaults, which aren't the firmware's own.
 - **While running:** after a save, give the manager the same networks with
   [`owlink_set_networks_bssid()`](api.md#owlink_set_networks_bssid), from arrays the application
   keeps; the manager takes them at its next due poll. A configuration change takes effect at the
@@ -520,6 +545,7 @@ store = owlink_store.Store(owlink_store.FileBackend(), load_default)
 d = store.data   # a record (store.loaded True), or the defaults (False, sequence 0)
 wifi = owlink.OWLink(owlink.link_for(wlan), networks=d.networks, **d.config)
 store.save(d.networks, d.config)   # 1 to 8 networks; config None or {}: none
+now = store.reload()               # the slots read again: a StoreData, or None
 store.erase()
 ```
 
@@ -545,6 +571,10 @@ store.erase()
   else is a failure) and `slot_size`; the C contract's rules hold. **`FileBackend(prefix)`** keeps
   the slots in the files `prefix.0` and `prefix.1`: a short or missing file reads as 0xFF,
   `write()` replaces the file, `erase()` removes it (a missing one counts as erased).
+- **`reload()`** reads the slots again, as at construction but without `init()` or
+  `load_default`: the newest valid record (a `StoreData`), or None when nothing valid is stored;
+  `store.data` doesn't change. An `OSError` from the storage leaves the store as it was, as the
+  C's `OWLINK_ERR_STORAGE` does.
 - The CRC uses `binascii.crc32` when the port has it, else a bitwise loop.
 
 ## Building it in

@@ -95,7 +95,7 @@ typedef struct
 /** The event hook: called from owlink_prov_poll(); it may call start, stop and improv_input. */
 typedef void (*owlink_prov_event_cb_t)(const owlink_prov_event_t *event, void *user);
 
-/** The setup page's network interface (the platform's). docs/provisioning.md#the-web-server */
+/** The setup page's network interface. docs/provisioning.md#the-web-server-dns-and-dhcp */
 typedef struct
 {
   void *ctx;
@@ -290,7 +290,7 @@ typedef struct
   uint32_t try_t0;
   uint32_t try_limit;
   uint32_t try_base;
-  uint8_t try_retries; /* the network given again after a passing failure */
+  uint8_t try_retries; /* passing failures left to the manager's backoff */
   owlink_result_t try_refused;
   int8_t final_slot;
   uint32_t final_t0;

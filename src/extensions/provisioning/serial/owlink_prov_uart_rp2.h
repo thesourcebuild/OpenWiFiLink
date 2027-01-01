@@ -6,7 +6,7 @@
  *
  * Init on the core that should take the interrupt; write() and read() from the polling task,
  * on either core. Never the UART stdio uses; on arduino-pico, don't begin() that Serial1 or
- * Serial2 too. docs/provisioning.md#the-rp2040-rp2350-uart-driver
+ * Serial2 too. docs/provisioning.md#the-rp2040-and-rp2350-uart-driver
  *
  * SPDX-License-Identifier: MIT
  */

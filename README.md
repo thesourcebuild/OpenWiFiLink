@@ -13,7 +13,9 @@ keeps "connecting" still reaches the radio restart. It can check the internet be
 router, with a DNS query or an HTTP GET, and say when it goes down. The network can be changed
 while it runs, it can move to a stronger access point while connected (roaming), the latest
 events can be kept for later, and the networks and the configuration can be saved to the
-board's own storage and loaded at boot.
+board's own storage and loaded at boot. A person can give it a network from a phone, through the
+board's own access point and setup page, or from a computer over Improv on a serial port; the
+board tries the network and saves it only when it joins.
 
 - **Core:** `src/owlink.{h,c}` (the state machine and the API) and `src/owlink_result.h` (the
   result codes), with its modules: `owlink_radio` (the link reading, the backoff and the
@@ -29,6 +31,11 @@ board's own storage and loaded at boot.
 - **Store:** `src/extensions/storage/owlink_store.{h,c}`, the networks and the configuration in
   two slots of non-volatile storage, with a backend for each platform in `pico_sdk/`,
   `esp_idf/` and `arduino/` beside it.
+- **Provisioning:** `src/extensions/provisioning/`, the handler (`owlink_prov`) with the setup
+  page, DNS and DHCP (`owlink_web`, `owlink_dhcpd`) and Improv (`owlink_improv`), the network
+  interfaces in `lwip/` and `esp_idf/`, the serial ports in `serial/` (a ring, and an interrupt
+  UART driver for the RP2040 and RP2350), and a port for each platform in `pico_sdk/`,
+  `esp_idf/` and `arduino/`.
 - **Ports:** `ports/pico_w` (Pico SDK) and `ports/esp_idf` (ESP-IDF), each a setup, a radio and
   a scan file; and the Arduino port in `src/` (the Arduino ESP32 core, arduino-pico and the UNO
   R4 WiFi). The probes the ports share are in `src/probes/`: in `lwip/` the ping
@@ -37,20 +44,27 @@ board's own storage and loaded at boot.
   (`owlink_esp_idf_dns`, `owlink_esp_idf_http`) of ESP-IDF and the Arduino ESP32 core.
 - **MicroPython twin:** `micropython/owlink.py`, for the cyw43 (Pico W, Pico 2 W) and
   ESP32 drivers: the same states, transitions, reasons, backoff, escalation and status lines;
-  and `micropython/owlink_store.py`, the store, with a file backend.
+  `micropython/owlink_store.py`, the store, with a file backend; and
+  `micropython/owlink_prov.py`, provisioning.
 - **Tests:** `tests/test_owlink.c` and `tests/test_owlink.py` implement every
-  row of [SCENARIOS.md](SCENARIOS.md), with `tests/test_owlink_store.c` for the store;
-  `tests/test_owlink_lwip.c` and `test_owlink_sockets.c` run the probe modules on the host.
+  row of [SCENARIOS.md](SCENARIOS.md), with `tests/test_owlink_store.c` for the store and
+  `tests/test_owlink_prov.c` and `test_owlink_ring.c` for provisioning;
+  `tests/test_owlink_lwip.c`, `test_owlink_sockets.c`, `test_owlink_prov_lwip.c` and
+  `test_owlink_prov_sockets.c` run the network modules on the host. `tools/owlink_improv.py` is
+  an Improv client for a computer.
 - **Docs:** [docs/api.md](docs/api.md), each function with its results and rules;
   [docs/ports.md](docs/ports.md), each port's setup and limits, and writing a port;
-  [docs/storage.md](docs/storage.md), the store, its record and each backend.
+  [docs/storage.md](docs/storage.md), the store, its record and each backend;
+  [docs/provisioning.md](docs/provisioning.md), provisioning, its pages and Improv, and each
+  platform.
 
 What changed in each version, and how to upgrade: [CHANGELOG.md](CHANGELOG.md).
 
-It keeps the connection; it doesn't provision. The SSID and password come from the
-application, and `owlink_set_network()` hands it new ones at runtime (after provisioning,
-or from a CLI command). The store keeps them across reboots:
-[Keep the networks in storage](#keep-the-networks-in-storage).
+The manager keeps the connection; the SSID and password come from the application, and
+`owlink_set_network()` hands it new ones at runtime (from a CLI command, say). The store keeps
+them across reboots ([Keep the networks in storage](#keep-the-networks-in-storage)), and the
+provisioning handler, an extension of its own, lets a person give the board a network
+([Provision a network](#provision-a-network)).
 
 In the code it is `owlink` (OpenWiFiLink): the files, the functions and the types start
 with `owlink_`, the macros and constants with `OWLINK_`, and the MicroPython class is
@@ -125,8 +139,12 @@ stronger one, print the scan's results, and ping the gateway every 30 s while co
 | [examples/esp-idf/basic](examples/esp-idf/basic) | ESP-IDF targets with WiFi | after `git submodule update --init lib/OpenRTOSAL`, in its folder `idf.py set-target <target>`, then `idf.py build flash monitor`; or from the root, preset `esp-idf` |
 | [examples/pico/storage](examples/pico/storage) | Pico W, Pico 2 W, bare metal (`owlink_storage`) and under FreeRTOS (`owlink_storage_freertos`) | the store on the board's flash: it runs on the defaults until you type `s` (save) on the serial console, `e` erases; as `freertos` (the kernel and OpenRTOSAL submodules), with `examples/pico/basic/wifi_credentials.h`; or from the root, preset `pico-w-storage` / `pico2-w-storage` |
 | [examples/arduino/storage](examples/arduino/storage) | ESP32, Pico W / Pico 2 W, UNO R4 WiFi | as `basic`, with the store on the board's own storage; `s` and `e` in the Serial Monitor |
-| [examples/micropython/asyncio_basic.py](examples/micropython/asyncio_basic.py) | MicroPython on Pico W / Pico 2 W, ESP32 | copy `micropython/owlink.py` and your `wifi_credentials.py` to the board, then `mpremote run asyncio_basic.py` (or save the example there as `main.py`); it also checks traffic with an HTTP `HEAD` to a LAN server |
+| [examples/micropython/asyncio_basic.py](examples/micropython/asyncio_basic.py) | MicroPython on Pico W / Pico 2 W, ESP32 | copy `micropython/owlink.py` (on a Pico W compiled, as `owlink.mpy`: see [MicroPython](#micropython)) and your `wifi_credentials.py` to the board, then `mpremote run asyncio_basic.py` (or save the example there as `main.py`); it also checks traffic with an HTTP `HEAD` to a LAN server |
 | [examples/micropython/store_basic.py](examples/micropython/store_basic.py) | MicroPython on Pico W / Pico 2 W, ESP32 | also copy `micropython/owlink_store.py`; start it from the REPL (`import store_basic; store_basic.main()`) so `s` and `e` reach it |
+| [examples/pico/provisioning](examples/pico/provisioning) | Pico W, Pico 2 W, bare metal | provisioning: with nothing saved, a setup session at once (the access point `OpenWiFiLink-XXXX`, password `owlink-setup`, and Improv over USB); a button from GP15 to GND, or a minute without a connection, starts one. Two targets: `owlink_provisioning` (Improv over USB) and `owlink_provisioning_uart` (on uart1, GP4 and GP5); from the root, preset `pico-w-provisioning` / `pico2-w-provisioning` |
+| [examples/esp-idf/provisioning](examples/esp-idf/provisioning) | ESP-IDF targets with WiFi | as `basic`: the store in NVS, Improv on USB-Serial-JTAG or the console UART, a session on the BOOT button; preset `esp-idf-provisioning` |
+| [examples/arduino/provisioning](examples/arduino/provisioning) | ESP32, Pico W / Pico 2 W, UNO R4 WiFi | as `basic`, with Improv on the Serial Monitor's port and a session on the BOOT button (ESP32) or BOOTSEL (Pico W) |
+| [examples/micropython/prov_basic.py](examples/micropython/prov_basic.py) | MicroPython on Pico W / Pico 2 W, ESP32 with PSRAM | copy `owlink`, `owlink_store` and `owlink_prov` compiled with `mpy-cross`, and the example as `main.py`, then reset the board |
 
 The Pico SDK and ESP-IDF examples take the network from `wifi_credentials.h`: copy
 `wifi_credentials.example.h` to `wifi_credentials.h` next to it and set your network there,
@@ -796,6 +814,7 @@ static owlink_result_t app_owlink_store_load_default(void *user, owlink_store_da
 /* At boot: OWLINK_OK is a saved record, OWLINK_ERR_NO_ENTRY the defaults. */
 owlink_result_t result = owlink_store_open(&store, &backend, app_owlink_store_load_default,
                                            NULL, &data);
+/* With a configuration of its own: data.has_config ? &data.config : &app_config */
 result = owlink_init_networks_bssid(&wifi, &port, &data.config, data.networks, data.bssids,
                                     data.count);
 /* Later, new credentials: */
@@ -809,10 +828,37 @@ application can write one for an SD card, an SPI flash or an FRAM. A save blocks
 storage (about 35 ms on a Pico W), so the application calls it, never `owlink_poll()`. See
 [docs/storage.md](docs/storage.md).
 
+### Provision a network
+
+The provisioning handler (`src/extensions/provisioning/owlink_prov.h`) lets a person give the board
+a network: from a phone, through the board's own access point and a setup page that pops up (a
+dropdown of the networks it found, a password, **Connect**), or from a computer, over Improv Wi-Fi
+on a serial port (`tools/owlink_improv.py`, or a browser page that speaks Improv). The board tries
+the network and saves it through the store only when it joins; a wrong one changes nothing. A
+session starts when the application calls `owlink_prov_start()` (when nothing is saved, or on a
+button), or after a set time without a connection. The handler is polled right after the manager, in
+the same loop:
+
+```c
+for (;;)
+{
+  (void)owlink_poll(&wifi);
+  (void)owlink_prov_poll(&prov);
+}
+```
+
+Each platform has a port (`owlink_prov_pico_port()`, `owlink_prov_esp_idf_port()`,
+`owlink_prov_arduino_port()`) and ready serial ports for Improv. See
+[docs/provisioning.md](docs/provisioning.md).
+
 ### MicroPython
 
 Enable the interface before calling `link_for()`. This example runs the manager
 as the main asyncio task.
+
+On a Pico W or Pico 2 W, copy the modules compiled: the board can't compile `owlink.py` in its
+heap (a `MemoryError`). `pip install mpy-cross`, then `mpy-cross owlink.py` gives `owlink.mpy`
+(the same for `owlink_store.py` and `owlink_prov.py`); copy the `.mpy` files with `mpremote cp`.
 
 ```python
 import asyncio
@@ -896,10 +942,11 @@ the probe then fails; the default `health_failures` of 2 absorbs that. When `sen
 raises `ENOMEM`, the probe counts as skipped, even where lwIP's send failed for memory. The
 ESP32 keeps answering pings during a probe.
 
-**Pico W.** Use MicroPython 1.24 or later so the driver can verify that DHCP assigned
-an address after each join. Earlier versions can report `CONNECTED` with an old
-address. If you use a static IP, set it again on `RADIO_RESTARTED` because a radio
-restart enables DHCP. See the [Pico W port](docs/ports.md#pico-w).
+**Pico W.** Use MicroPython 1.25 or later: from 1.24 the driver can verify that DHCP assigned an
+address after each join (earlier versions can report `CONNECTED` with an old address), and before
+1.25 `WLAN.active()` reads the link's state, so the link sees an active station that hasn't joined
+as off. If you use a static IP, set it again on `RADIO_RESTARTED` because a radio restart enables
+DHCP. See the [Pico W port](docs/ports.md#pico-w).
 
 ## Locks and waking (RTOS)
 
@@ -1162,6 +1209,10 @@ own headers and a fake of its calls (`tests/test_owlink_lwip.c`: lwIP from `OWLI
 default the Pico SDK's; set `OWLINK_REQUIRE_L01` to make a missing one an error instead of a
 skipped test); the socket probe modules against local servers (`tests/test_owlink_sockets.c`,
 on Linux and other POSIX hosts); the store on a fake storage (`tests/test_owlink_store.c`);
+provisioning with the real manager on fakes (`tests/test_owlink_prov.c`, built a second time with
+`OWLINK_DEBUG_PROV_TRACE`), the ring under two threads (`tests/test_owlink_ring.c`), and the
+setup page's interfaces (`tests/test_owlink_prov_lwip.c` against lwIP's headers, and
+`tests/test_owlink_prov_sockets.c` on real sockets, on Linux);
 and the MicroPython twin's tests under Python 3 when one is found and under MicroPython's unix
 port when `micropython` is on the PATH.
 

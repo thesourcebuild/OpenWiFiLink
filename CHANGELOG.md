@@ -3,6 +3,117 @@
 OpenWiFiLink's versions, newest first. From 0.6.0 on, each version has an **Upgrading** list:
 what can break, and how to fix it. Back to the [README](README.md).
 
+## 0.15.0
+
+A person can give the board a network without rebuilding the firmware: from a phone, through the
+board's own access point and a setup page, or from a computer, over Improv Wi-Fi on a serial
+port. The board tries the network first and saves it through the store only when it joins.
+
+### New
+
+- **The provisioning handler** (`src/extensions/provisioning/owlink_prov.{h,c}`): an object of its
+  own with its own poll and events, polled right after `owlink_poll()`; the manager doesn't change
+  and doesn't know it exists. A session starts when the application asks (`owlink_prov_start()`:
+  when nothing is saved, a button, a menu), or after `cant_connect_ms` without a connection. A
+  network received is tried: the manager joins it alone, and only a join saves it, merged with the
+  stored networks and the stored configuration; a failure keeps what the board had. Events
+  `STARTED`, `TRYING`, `SAVED`, `CONNECTED`, `FAILED`, `STOPPED`, and a status copy. See
+  [docs/provisioning.md](docs/provisioning.md).
+- **Retries within a try** are left to the manager's own backoff (a passing failure such as
+  `ASSOC_FAILED` or `CONNECT_FAILED`): at most 4 joins, and the try ends at the failure that
+  reaches `restart_after_failures`, before the manager's backoff ends in a radio restart, so a try
+  never restarts the radio. A wrong password, no such network
+  or the whole join timeout end the try at once.
+- **The setup page:** a dropdown of the networks the board found (the 16 strongest, strongest
+  first, each with a lock or "open" and its signal's bars) with **Other network…** for a name
+  that isn't listed, a password with **Show password**, and a status page that follows the try
+  in the background until the outcome comes (a plain reload without JavaScript). Phones'
+  captive-portal checks are redirected to it, DNS answers every name with the access point, and
+  on the Pico SDK the handler runs the DHCP server. Served on the access point only, during a
+  session only.
+- **Improv Wi-Fi over serial** on any serial port the application gives: Wi-Fi settings, state,
+  device info and the networks found; and `tools/owlink_improv.py`, a client for a computer
+  (`--mask` hides SSIDs and BSSIDs, `--no-reset` suits ESP32 boards).
+- **A port for each platform:** the Pico SDK (link `owlink_prov_pico`: the access point beside
+  the station, the page over lwIP's raw API, Improv over USB stdio), ESP-IDF (`WIFI_MODE_APSTA`
+  at 20 MHz, the page over non-blocking sockets, Improv on a UART or USB-Serial-JTAG), and Arduino
+  (`owlink_prov_arduino_port()` and `owlink_prov_serial_arduino()`: the ESP32 core, arduino-pico
+  and the UNO R4 WiFi).
+- **Serial helpers:** a lock-free ring (`serial/owlink_ring`), and an interrupt-driven driver for
+  the RP2040/RP2350 hardware UARTs (`owlink_prov_uart_rp2_init()`), safe across both cores.
+- **`owlink_store_reload()`:** the open store's slots read again, as open reads them, without
+  `init()` or defaults; a failed read leaves the store open. The twin: `Store.reload()`.
+- **Tracing:** `OWLINK_DEBUG_PROV_TRACE` (off by default) prints the page's requests, drops,
+  state changes, refused access point starts and Improv commands through `OWLINK_DEBUG_PRINTF`;
+  `owlink_prov_lwip_stats()` counts the page's connections.
+- **Examples:** [examples/pico/provisioning](examples/pico/provisioning) (Improv over USB, or on
+  uart1; presets `pico-w-provisioning` and `pico2-w-provisioning`),
+  [examples/esp-idf/provisioning](examples/esp-idf/provisioning) (preset `esp-idf-provisioning`),
+  [examples/arduino/provisioning](examples/arduino/provisioning) and
+  [examples/micropython/prov_basic.py](examples/micropython/prov_basic.py).
+- **MicroPython:** `micropython/owlink_prov.py` (`Prov`), its pages and Improv byte for byte with
+  the C.
+
+### Docs
+
+- **[docs/provisioning.md](docs/provisioning.md):** the handler, its configuration, sessions and
+  tries, the page, Improv, each platform's port and serial ports, tracing, and field notes (a
+  router that ignores a board just reset, the Windows Wi-Fi list's lag, phones' captive checks).
+- **MicroPython on a Pico W needs compiled modules:** the board can't compile `owlink.py` in its
+  heap; `mpy-cross` them and copy the `.mpy` files (README). Use MicroPython 1.25 or later on the
+  Pico W and Pico 2 W: before 1.25, `WLAN.active()` reads the link's state.
+- **Applying a save:** initialise the manager with `data.has_config ? &data.config :
+  &app_config` ([docs/storage.md](docs/storage.md#applying-a-save)).
+
+### Upgrading
+
+- **Nothing changes until provisioning is used:** the manager and the store behave as before, and
+  no structure they use changed.
+- **A board provisioned from nothing saves no configuration**, so the next open gives
+  `has_config` false and the library's defaults. An application with its own configuration
+  initialises the manager with `data.has_config ? &data.config : &app_config`, not
+  `&data.config` alone.
+- **New source files**, for a build that lists them by hand: `src/extensions/provisioning/`
+  `owlink_prov.c`, `owlink_improv.c`, `owlink_web.c`, `owlink_dhcpd.c` and `serial/owlink_ring.c`;
+  on the Pico SDK also `pico_sdk/owlink_prov_pico.c`, `lwip/owlink_prov_lwip.c` and
+  `serial/owlink_prov_uart_rp2.c` (with `OWLINK_PROV_PICO=1`, `OWLINK_PROV_LWIP=1` and
+  `OWLINK_PROV_UART_RP2=1`; or link `owlink_prov_pico`); on ESP-IDF `esp_idf/owlink_prov_esp_idf.c`
+  and `esp_idf/owlink_prov_sockets.c`. The root CMake target and the ESP-IDF component build them
+  (the component's `PRIV_REQUIRES` gains `esp_driver_uart` and `esp_driver_usb_serial_jtag`); the
+  Arduino library compiles them already. Each platform file compiles to nothing elsewhere (the
+  sockets interface to a stub that returns `OWLINK_ERR_UNSUPPORTED`).
+- **lwIP's heap on the Pico SDK:** the setup page needs `MEM_SIZE` of about 16 KB (the Pico SDK
+  examples' common `lwipopts.h` has 4000); the example sets it in its own `lwipopts.h`.
+- **ESP-IDF:** create the access point's netif with `owlink_prov_esp_idf_create_ap_netif()`,
+  after the station's and before `esp_wifi_init()`.
+- **Arduino ESP32:** Improv on a `HardwareSerial` needs core 4.0 or later (the manager still
+  supports core 3.0).
+- **MicroPython:** copy `owlink_prov.py` (compiled) to use provisioning; on an ESP32 it needs a
+  board with PSRAM (or the modules frozen into the firmware).
+- **Sizes:** `owlink_prov_t` is 7000 bytes on a Cortex-M0+ (7576 on x86-64); the handler, the
+  pages, Improv, DHCP and the ring add about 18.7 KB of code at `-Os`; the UART driver's rings
+  1.5 KB.
+- **The version is 0.15.0** (`version`, `library.json`, `library.properties`).
+
+### Unchanged
+
+- The manager's behaviour, every existing function's signature and every result code's number;
+  no new event or reason; the store's record format.
+
+### Tests
+
+- C: V01 to V11 (`tests/test_owlink_prov.c`, the handler with the real manager on a fake port, a
+  fake network interface and a RAM store, pinned page and packet bytes; `tests/test_owlink_ring.c`
+  under two threads), built a second time with `OWLINK_DEBUG_PROV_TRACE`; K10 (the reload); L02
+  (the lwIP interface against lwIP's headers and a fake of its calls); N03 (the sockets interface
+  on real sockets, on Linux).
+- MicroPython: P23 (the twin's handler, its bytes against the C's, its platform paths).
+- On a Pico W: Improv from a PC, the access point beside the station, the UART driver on its own
+  loopback (bare metal, with UART stdio, and under FreeRTOS SMP with the polls on core 1), the
+  setup page from a phone, the arduino-pico sketch, and MicroPython 1.30. On a classic ESP32: the
+  ESP-IDF example (Improv with the access point up, the record in NVS, a reboot, a wrong
+  password), the Arduino sketch, and MicroPython 1.30. The ESP32-S3 and C3: builds.
+
 ## 0.14.0
 
 The networks and the whole configuration can be kept in the board's own storage and loaded at
