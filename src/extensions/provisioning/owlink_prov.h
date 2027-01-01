@@ -31,6 +31,16 @@ extern "C" {
 /** The library's version, Improv's default firmware version. */
 #define OWLINK_PROV_VERSION "0.15.0"
 
+/** The saved networks' buttons (Up, Down, Forget): a build-wide define, 1 or 0 (0: one list
+ *  buffer, the saved list shown by name only). docs/provisioning.md#the-switches */
+#ifndef OWLINK_PROV_NETWORK_EDIT
+#define OWLINK_PROV_NETWORK_EDIT 1
+#endif
+#if (OWLINK_PROV_NETWORK_EDIT != 0) && (OWLINK_PROV_NETWORK_EDIT != 1)
+#error "OWLINK_PROV_NETWORK_EDIT must be 0 or 1"
+#endif
+#define OWLINK_PROV_LISTS (1U + (unsigned int)OWLINK_PROV_NETWORK_EDIT)
+
 /** Connections the setup page serves at once; the most networks its list shows. */
 #define OWLINK_PROV_WEB_SLOTS 3U
 #define OWLINK_PROV_SCAN_MAX 16U
@@ -76,7 +86,9 @@ typedef enum
   OWLINK_PROV_EVENT_SAVED,       /**< it joined and was saved */
   OWLINK_PROV_EVENT_CONNECTED,   /**< it joined but wasn't saved (result: the store's) */
   OWLINK_PROV_EVENT_FAILED,      /**< it didn't join (fail, reason, raw, result) */
-  OWLINK_PROV_EVENT_STOPPED      /**< a session ended, always last (result) */
+  OWLINK_PROV_EVENT_STOPPED,     /**< a session ended, always last (result) */
+  OWLINK_PROV_EVENT_VALUES,      /**< the page's values were saved, or not (result) */
+  OWLINK_PROV_EVENT_NETWORKS     /**< the saved networks were changed, or not (result) */
 } owlink_prov_event_id_t;
 
 /** An event, raised from owlink_prov_poll() only. */
@@ -91,6 +103,11 @@ typedef struct
   owlink_result_t result;      /**< FAILED, REFUSED; CONNECTED: the store's; STOPPED */
   bool saved;                  /**< SAVED: true */
 } owlink_prov_event_t;
+
+/** A check of the fields' values, in field order: NULL to accept, else a static message shown
+ *  for field *bad (left as it was: no field). Called from owlink_prov_poll(); never blocks. */
+typedef const char *(*owlink_prov_check_fn)(void *user, const char *const values[], uint8_t count,
+                                             uint8_t *bad);
 
 /** The event hook: called from owlink_prov_poll(); it may call start, stop and improv_input. */
 typedef void (*owlink_prov_event_cb_t)(const owlink_prov_event_t *event, void *user);
@@ -153,6 +170,16 @@ typedef struct
   const char *firmware_name;    /**< Improv; NULL: "OpenWiFiLink" */
   const char *firmware_version; /**< Improv; NULL: the library's version */
   const char *url;              /**< Improv's redirect after a try joins; NULL: none */
+  const owlink_prov_field_t *fields; /**< the page's fields, saved in the store; NULL: none */
+  uint8_t field_count;               /**< 0 to OWLINK_PROV_FIELDS_MAX */
+  owlink_prov_check_fn check;        /**< NULL: none */
+  void *check_user;
+  const char *page_title;            /**< NULL: "Wi-Fi setup"; at most 48 bytes */
+  const char *accent;                /**< a CSS colour; NULL: the built-in blue */
+  const char *accent_dark;           /**< in dark mode; NULL: accent */
+  const char *logo_svg;              /**< "<svg" to "</svg>", 2048 bytes at most; NULL: none */
+  const char *const *text;           /**< text_count texts by owlink_prov_text_t; NULL: English */
+  uint8_t text_count;
 } owlink_prov_config_t;
 
 /** Called once, right after the handler initialised the manager itself. */
@@ -212,12 +239,16 @@ typedef struct
 typedef struct
 {
   uint8_t state;
-  uint32_t t0;      /* accepted, or the response begun */
+  uint32_t t0;      /* accepted, its first byte, or the response begun */
   uint32_t end_t;   /* end() called */
   size_t sent;
   size_t total;
+  size_t body;      /* the response's body size, once counted */
+  int8_t list;      /* the handler's list its page reads; -1: none */
+  uint8_t act;      /* a write marked at routing, run once the request is read */
+  uint8_t act_i;
+  uint32_t act_seq;
   owlink_web_page_t page;
-  owlink_web_request_t req;
 } owlink_prov_slot_t;
 
 typedef struct
@@ -274,13 +305,26 @@ typedef struct
   owlink_reason_t mgr_reason;
   int32_t mgr_raw;
 
-  const owlink_network_t *prev_networks;
+  const owlink_network_t *prev_networks; /* the live list: given back, and shown */
   const owlink_bssid_t *prev_bssids;
   size_t prev_count;
-  owlink_store_data_t own;
+  owlink_store_data_t own[OWLINK_PROV_LISTS];
+  int8_t live;      /* the own list that is live; -1: the setup's, or empty */
+  bool live_stored; /* the live list came from the store */
+  int8_t mgr_list;  /* the list the manager was last given (own index, or a LIST_* value) */
+  bool mgr_unconfirmed; /* no reading since it was given shows the change taken */
   bool switch_pending;
-  owlink_network_t merged[OWLINK_STORE_NETWORKS_MAX];
-  owlink_bssid_t merged_pins[OWLINK_STORE_NETWORKS_MAX];
+  owlink_web_site_t site;
+#if OWLINK_PROV_FIELDS_MAX > 0
+  owlink_store_values_t values; /* the live values */
+  bool values_known;
+  bool try_fields;              /* the try's fields were decoded (a web try with fields) */
+  char try_values[OWLINK_PROV_FIELDS_MAX][OWLINK_STORE_VALUE_MAX + 1U];
+  const char *field_keys[OWLINK_PROV_FIELDS_MAX];
+#endif
+  owlink_web_request_t req; /* the one request being read */
+  int8_t req_slot;          /* the slot reading into it; -1: free */
+  uint8_t req_next;         /* the slot offered it first */
 
   owlink_prov_cand_t cand[2];
   uint8_t cand_next;
@@ -300,6 +344,7 @@ typedef struct
 
   owlink_prov_status_t st; /* the latest outcome, as owlink_prov_get_status() shows it */
   uint8_t outcome;         /* the status page's */
+  uint8_t why_id;          /* its reason, as a text; 0: why */
   const char *why;
   uint8_t sta_ip[4];
   bool has_sta_ip;
@@ -363,6 +408,10 @@ owlink_result_t owlink_prov_set_event_cb(owlink_prov_t *p, owlink_prov_event_cb_
 
 /** A copy of the status. */
 owlink_result_t owlink_prov_get_status(const owlink_prov_t *p, owlink_prov_status_t *out);
+
+/** @p key's live value (the store's, as the page shows it); NULL when absent or unknown, ""
+ *  empty. From the polling task. docs/provisioning.md#fields */
+const char *owlink_prov_value(const owlink_prov_t *p, const char *key);
 
 #ifdef __cplusplus
 }

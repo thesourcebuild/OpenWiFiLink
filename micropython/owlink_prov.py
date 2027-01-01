@@ -47,14 +47,18 @@ STATE_NAMES = ("OFF", "STOPPING", "ACTIVE", "TRYING", "LINGER")
 REASON_NONE, REASON_APP, REASON_CANT_CONNECT = range(3)
 FAIL_NONE, FAIL_JOIN, FAIL_TIMEOUT, FAIL_REFUSED, FAIL_ABANDONED = range(5)
 (EVENT_STARTED, EVENT_TRYING, EVENT_SAVED, EVENT_CONNECTED, EVENT_FAILED,
- EVENT_STOPPED) = range(6)
-EVENT_NAMES = ("STARTED", "TRYING", "SAVED", "CONNECTED", "FAILED", "STOPPED")
+ EVENT_STOPPED, EVENT_VALUES, EVENT_NETWORKS) = range(8)
+EVENT_NAMES = ("STARTED", "TRYING", "SAVED", "CONNECTED", "FAILED", "STOPPED", "VALUES",
+               "NETWORKS")
 
 # The results events carry: the C owlink_result_t's names
 OK = "OK"
 ERR_CONFIG = "ERR_CONFIG"
 ERR_STORAGE = "ERR_STORAGE"
 ERR_PLATFORM = "ERR_PLATFORM"
+ERR_STALE = "ERR_STALE"
+ERR_NO_ENTRY = "ERR_NO_ENTRY"
+ERR_NETWORKS = "ERR_NETWORKS"
 
 # Improv
 IMPROV_TYPE_STATE, IMPROV_TYPE_ERROR, IMPROV_TYPE_RPC, IMPROV_TYPE_RESULT = 1, 2, 3, 4
@@ -70,20 +74,63 @@ WEB_GET, WEB_POST, WEB_OTHER = 1, 2, 3
 REQ_MORE, REQ_DONE, REQ_BAD = range(3)
 FORM_OK, FORM_BAD, FORM_LONG, FORM_NO_SSID = range(4)
 (PAGE_SETUP, PAGE_STATUS, PAGE_FINAL, PAGE_REFUSED, PAGE_TO_STATUS, PAGE_TO_ROOT, PAGE_PORTAL,
- PAGE_BAD, PAGE_NOT_FOUND) = range(1, 10)
+ PAGE_BAD, PAGE_NOT_FOUND, PAGE_CONFIRM) = range(1, 11)
 # Icons browsers ask for: a 404, since the redirect would send them the whole page again
 _ICONS = (b"/favicon.ico", b"/apple-touch-icon.png", b"/apple-touch-icon-precomposed.png")
 # The trace's names, as the C's
 _STATE_NAMES = ("OFF", "STOPPING", "ACTIVE", "TRYING", "LINGER")
 _PAGE_NAMES = ("none", "setup", "status", "final", "refused", "303 /status", "303 /", "302 portal",
-               "400", "404")
-OUT_NONE, OUT_TRYING, OUT_SAVED, OUT_UNSAVED, OUT_FAILED = range(5)
+               "400", "404", "confirm")
+OUT_NONE, OUT_TRYING, OUT_SAVED, OUT_UNSAVED, OUT_FAILED, OUT_SETTINGS = range(6)
+F_BUTTONS, F_FIELDS, F_SAVE = 0x01, 0x02, 0x04          # the setup page's parts
+ACT_UP, ACT_DOWN, ACT_FORGET, ACT_CLEAR = range(1, 5)   # the network actions
+_ACT_SAVE = 9
+FIELD_TEXT, FIELD_PASSWORD, FIELD_NUMBER, FIELD_CHECKBOX = range(4)
+FIELDS_MAX = 6
+BODY_MAX = 512 + 192 * FIELDS_MAX
+# The page's texts: the C owlink_prov_text_t's order; Prov(strings={name: text}) replaces any
+TEXT_NAMES = ("lang", "intro", "none_found", "network", "other", "network_name", "password",
+              "password_hint", "show_password", "open", "connect", "save_settings", "scan_again",
+              "saved_networks", "up", "down", "forget", "forget_all", "more_before",
+              "more_after", "joining_before", "joining_after", "takes", "connected_before",
+              "as", "saved", "unsaved", "closes", "failed_before", "try_again", "nothing_yet",
+              "back", "settings_saved", "final_after", "goes_away", "not_tried", "not_saved",
+              "confirm", "erase", "malformed", "too_long", "no_name", "trying", "busy",
+              "not_valid", "no_open", "timeout", "ended", "list_changed", "required",
+              "field_long", "digits", "not_text", "store_failed")
+(TEXT_LANG, TEXT_INTRO, TEXT_NONE_FOUND, TEXT_NETWORK, TEXT_OTHER, TEXT_NETWORK_NAME,
+ TEXT_PASSWORD, TEXT_PASSWORD_HINT, TEXT_SHOW_PASSWORD, TEXT_OPEN, TEXT_CONNECT,
+ TEXT_SAVE_SETTINGS, TEXT_SCAN_AGAIN, TEXT_SAVED_NETWORKS, TEXT_UP, TEXT_DOWN, TEXT_FORGET,
+ TEXT_FORGET_ALL, TEXT_MORE_BEFORE, TEXT_MORE_AFTER, TEXT_JOINING_BEFORE, TEXT_JOINING_AFTER,
+ TEXT_TAKES, TEXT_CONNECTED_BEFORE, TEXT_AS, TEXT_SAVED, TEXT_UNSAVED, TEXT_CLOSES,
+ TEXT_FAILED_BEFORE, TEXT_TRY_AGAIN, TEXT_NOTHING_YET, TEXT_BACK, TEXT_SETTINGS_SAVED,
+ TEXT_FINAL_AFTER, TEXT_GOES_AWAY, TEXT_NOT_TRIED, TEXT_NOT_SAVED, TEXT_CONFIRM, TEXT_ERASE,
+ TEXT_MALFORMED, TEXT_TOO_LONG, TEXT_NO_NAME, TEXT_TRYING, TEXT_BUSY, TEXT_NOT_VALID,
+ TEXT_NO_OPEN, TEXT_TIMEOUT, TEXT_ENDED, TEXT_LIST_CHANGED, TEXT_REQUIRED, TEXT_FIELD_LONG,
+ TEXT_DIGITS, TEXT_NOT_TEXT, TEXT_STORE_FAILED, TEXT_COUNT) = range(55)
+ENGLISH = (
+    "en", "Choose the network this device should join.",
+    "No networks found nearby: type the name of the network this device should join, or scan "
+    "again.", "Network", "Other network\u2026", "Network name", "Password",
+    "Empty for an open network", "Show password", "open", "Connect", "Save settings",
+    "Scan again", "Saved networks", "Up", "Down", "Forget", "Forget all", "and ", " more",
+    "Joining ", "\u2026", "This takes up to half a minute.", "Connected to ", " as ",
+    ", and saved.", ", but not saved.",
+    "This setup network closes shortly; you can close this page.", "Couldn't join ",
+    "Try again", "No network tried yet.", "Back", "Settings saved.", ".",
+    "This setup network goes away now. If it comes back, the network didn't work: join it "
+    "again.", "Not tried: ", "Not saved: ",
+    "This erases every saved network, the configuration and the settings.", "Erase",
+    "the form was malformed", "a field is too long", "no network name",
+    "busy: a network is being tried", "busy, try again", "not a valid network",
+    "this device can't join an open network", "not joined in time", "setup ended",
+    "the list changed", "required", "too long", "digits only", "not valid text",
+    "the store failed")
 
 _MAGIC = b"IMPROV"
 _PATH_MAX = 64
 _HOST_MAX = 64
 _LINE_MAX = 256
-_BODY_MAX = 512
 _INPUT_MAX = 300
 _REPLY_MAX = 8
 _UDP_MAX = 600
@@ -108,9 +155,16 @@ _RP2_WPA2, _ESP32_WPA2, _AUTH_OPEN = 0x00400004, 3, 0
 
 _INTENT_NONE, _INTENT_STOP, _INTENT_TRY, _INTENT_GIVE_BACK, _INTENT_SWITCH = range(5)
 _TRY_PAGE, _TRY_REQ = 1, 2
-_SLOT_READ, _SLOT_SEND = 1, 2
+_SLOT_READ, _SLOT_SEND, _SLOT_WAIT = 1, 2, 4
+_IDLE_CONN_MS = 10000  # a connection that sends nothing
+_SETTINGS_MS = 5000    # the least linger after Save settings
+_LIST_MAX = 4          # the saved names the page shows (the C store's default limit)
 _OUT_STATE, _OUT_ERROR, _OUT_RESULT, _OUT_SCAN_END = 1, 2, 3, 5
-_NET_OK, _NET_BUSY, _NET_BAD, _NET_OPEN = range(4)
+_NET_OK, _NET_BUSY, _NET_BAD, _NET_OPEN, _NET_WAIT = range(5)
+_EDIT_NONE, _EDIT_FIRST, _EDIT_MOVE, _EDIT_FORGET = range(4)  # owlink_store's EDIT_*
+_VALUE_MAX = 63
+_KEY_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789_"
+_CSS_CHARS = "#()%,. 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _EAGAIN = (11, 115)
 
 # ---- Improv's packets ----
@@ -212,7 +266,8 @@ _LENGTH_NAME = b"content-length"
 
 class WebRequest:
     """An HTTP request read as a stream: the method, the path (64 bytes), Host (64) and
-    Content-Length kept, only a POST's body buffered (512)."""
+    Content-Length kept, only a POST's body buffered (BODY_MAX; a longer one is read to its
+    end, not kept, and marked body_long)."""
 
     def __init__(self):
         self.phase = _PH_METHOD
@@ -225,6 +280,8 @@ class WebRequest:
         self.host_long = False
         self.content_length = 0
         self.body = bytearray()
+        self.body_long = False
+        self.body_seen = 0
         self.line_len = 0
         self.name_len = 0
         self.name_match = 0
@@ -232,10 +289,9 @@ class WebRequest:
         self.value_started = False
 
     def _headers_end(self):
-        if self.method == WEB_POST and self.content_length > _BODY_MAX:
-            self.phase = _PH_BAD
-        elif self.method == WEB_POST and self.content_length > 0:
+        if self.method == WEB_POST and self.content_length > 0:
             self.phase = _PH_BODY
+            self.body_long = self.content_length > BODY_MAX
         else:
             self.phase = _PH_DONE
 
@@ -325,8 +381,10 @@ class WebRequest:
         i = 0
         while i < len(data) and self.phase not in (_PH_DONE, _PH_BAD):
             if self.phase == _PH_BODY:
-                self.body.append(data[i])
-                if len(self.body) >= self.content_length:
+                if not self.body_long:
+                    self.body.append(data[i])
+                self.body_seen += 1
+                if self.body_seen >= self.content_length:
                     self.phase = _PH_DONE
             else:
                 self._line_byte(data[i])
@@ -400,6 +458,36 @@ def web_form(body):
     return FORM_OK, ssid, password
 
 
+def web_field(body, name, limit):
+    """The field name (bytes) of a form body, decoded: (FORM_OK, FORM_BAD or FORM_LONG, the value
+    as bytes, whether it was there). The first of the same name counts."""
+    body = bytes(body)
+    at = 0
+    while at < len(body):
+        end = body.find(b"&", at)
+        if end < 0:
+            end = len(body)
+        eq = body.find(b"=", at, end)
+        if eq >= 0 and body[at:eq] == name:
+            outcome, value = _form_decode(body[eq + 1:end], limit)
+            return outcome, value, True
+        at = end + 1
+    return FORM_OK, b"", False
+
+
+def web_number(text, limit):
+    """text (bytes) as a number: 1 to 10 ASCII digits, leading zeros allowed, at most limit (the
+    C owlink_web_number(), byte by byte); None otherwise."""
+    if not 1 <= len(text) <= 10:
+        return None
+    v = 0
+    for c in text:
+        if not 0x30 <= c <= 0x39:
+            return None
+        v = v * 10 + (c - 0x30)
+    return v if v <= limit else None
+
+
 def html_escape(text):
     """Text for HTML: & < > " ' escaped."""
     return (text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -410,28 +498,56 @@ def _ip_text(ip):
     return "%d.%d.%d.%d" % tuple(ip)
 
 
-_CSS = (":root{color-scheme:light dark;--a:#2563eb;--l:#d1d5db;--c:#fff;--g:#f3f4f6;"
-        "--t:#6b7280}@media(prefers-color-scheme:dark){:root{--a:#60a5fa;--l:#4b5563;"
-        "--c:#1f2937;--g:#111827;--t:#9ca3af}}*{box-sizing:border-box}"
-        "body{margin:0;padding:1rem;background:var(--g);"
-        'font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}'
-        "main{max-width:26rem;margin:0 auto;padding:1.25rem;border-radius:1rem;"
-        "background:var(--c);box-shadow:0 4px 16px #0002}h1{margin:0 0 .5rem;font-size:1.4rem}"
-        ".m{color:var(--t);font-size:.9rem}"
-        "label{display:block;margin-top:.9rem;font-size:.9rem;font-weight:600}"
-        "label.m{font-weight:400}"
-        "select,input[name=other],input[name=password]{display:block;width:100%;"
-        "margin-top:.35rem;padding:.7rem;border:1px solid var(--l);border-radius:.7rem;"
-        "background:none;color:inherit;font:inherit;font-weight:400}input[hidden]{display:none}"
-        "button,.k{display:block;width:100%;margin-top:1rem;padding:.8rem;border:0;"
-        "border-radius:.7rem;background:var(--a);color:#fff;font:inherit;font-weight:600;"
-        "text-align:center;text-decoration:none}"
-        ".k2{border:1px solid var(--l);background:none;color:var(--a)}"
-        ".s{width:2.5rem;height:2.5rem;margin:1rem auto;border:.3rem solid var(--l);"
-        "border-top-color:var(--a);border-radius:50%;animation:r 1s linear infinite}"
-        "@keyframes r{to{transform:rotate(1turn)}}"
-        ".i{margin:.5rem 0;font-size:2.5rem;text-align:center}.ok{color:#16a34a}"
-        ".no{color:#dc2626}")
+class WebSite:
+    """What every page shares (the C owlink_web_site_t): the texts (the English ones, or
+    strings' by name), the title, the accents, the logo, the fields (dicts) with each one's live
+    value (str or None), and the network forms' per-boot token."""
+
+    def __init__(self, strings=None, title=None, accent=None, accent_dark=None, logo_svg=None,
+                 fields=(), values=None, tok=0):
+        self.texts = list(ENGLISH)
+        for name, text in (strings or {}).items():
+            if text is not None:
+                self.texts[TEXT_NAMES.index(name)] = text
+        self.title = title
+        self.accent = accent
+        self.accent_dark = accent_dark
+        self.logo_svg = logo_svg
+        self.fields = list(fields)
+        self.values = list(values) if values is not None else [None] * len(self.fields)
+        self.tok = tok
+
+
+_DEFAULT_SITE = WebSite()
+
+_CSS_A = (";--l:#d1d5db;--c:#fff;--g:#f3f4f6;--t:#6b7280}@media(prefers-color-scheme:dark){"
+          ":root{--a:")
+_CSS_B = (";--l:#4b5563;--c:#1f2937;--g:#111827;--t:#9ca3af}}*{box-sizing:border-box}"
+          "body{margin:0;padding:1rem;background:var(--g);"
+          'font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}'
+          "main{max-width:26rem;margin:0 auto;padding:1.25rem;border-radius:1rem;"
+          "background:var(--c);box-shadow:0 4px 16px #0002}h1{margin:0 0 .5rem;font-size:1.4rem}"
+          ".m{color:var(--t);font-size:.9rem}"
+          "label{display:block;margin-top:.9rem;font-size:.9rem;font-weight:600}"
+          "label.m{font-weight:400}"
+          "select,input:not([type=checkbox]){display:block;width:100%;"
+          "margin-top:.35rem;padding:.7rem;border:1px solid var(--l);border-radius:.7rem;"
+          "background:none;color:inherit;font:inherit;font-weight:400}input[hidden]{display:none}"
+          "button,.k{display:block;width:100%;margin-top:1rem;padding:.8rem;border:0;"
+          "border-radius:.7rem;background:var(--a);color:#fff;font:inherit;font-weight:600;"
+          "text-align:center;text-decoration:none}"
+          ".k2{border:1px solid var(--l);background:none;color:var(--a)}"
+          "ul.n{list-style:none;margin:.4rem 0 0;padding:0}"
+          "ul.n li{padding:.35rem 0;border-top:1px solid var(--l)}"
+          "ul.n form{display:flex;align-items:center;gap:.4rem}"
+          "ul.n span{flex:1;overflow-wrap:anywhere}"
+          "ul.n button{width:auto;margin:0;padding:.35rem .6rem;font-size:.85rem}"
+          ".logo{text-align:center}.logo svg{max-width:100%;max-height:4rem}"
+          ".s{width:2.5rem;height:2.5rem;margin:1rem auto;border:.3rem solid var(--l);"
+          "border-top-color:var(--a);border-radius:50%;animation:r 1s linear infinite}"
+          "@keyframes r{to{transform:rotate(1turn)}}"
+          ".i{margin:.5rem 0;font-size:2.5rem;text-align:center}.ok{color:#16a34a}"
+          ".no{color:#dc2626}")
 _TAIL = "</main></body></html>"
 # While trying: /status fetched every 2 s (4 s at most each), the card replaced until the outcome
 _POLL = ("</main><script>function p(){var c=new AbortController(),t=setTimeout(function(){"
@@ -441,84 +557,201 @@ _POLL = ("</main><script>function p(){var c=new AbortController(),t=setTimeout(f
          "document.querySelector('main').innerHTML=m.innerHTML}if(!m||m.querySelector('.s')){"
          "setTimeout(p,2000)}}).catch(function(){clearTimeout(t);setTimeout(p,2000)})}"
          "setTimeout(p,2000)</script></body></html>")
-_BARS = ("&#9602;", "&#9602;&#9604;", "&#9602;&#9604;&#9606;", "&#9602;&#9604;&#9606;&#9608;")
+_BARS = ("▂", "▂▄", "▂▄▆", "▂▄▆█")
+_DOT = " · "
 
 
-def _head(refresh):
-    return ('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+def _t(site, text_id):
+    return html_escape(site.texts[text_id])
+
+
+def _title(site):
+    return html_escape(site.title if site.title is not None else "Wi-Fi setup")
+
+
+def _head(site, refresh):
+    accent = site.accent if site.accent is not None else "#2563eb"
+    dark = site.accent if site.accent is not None else "#60a5fa"
+    if site.accent_dark is not None:
+        dark = site.accent_dark
+    return ('<!DOCTYPE html><html lang="' + _t(site, TEXT_LANG) + '"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">' +
             ('<noscript><meta http-equiv="refresh" content="2"></noscript>' if refresh else "") +
-            "<title>Wi-Fi setup</title><style>" + _CSS +
-            "</style></head><body><main><h1>Wi-Fi setup</h1>")
+            "<title>" + _title(site) + "</title><style>:root{color-scheme:light dark;--a:" +
+            accent + _CSS_A + dark + _CSS_B + "</style></head><body><main>" +
+            ('<div class="logo">' + site.logo_svg + "</div>" if site.logo_svg is not None
+             else "") + "<h1>" + _title(site) + "</h1>")
 
 
-def _option(ssid, rssi, is_open):
+def _option(site, ssid, rssi, is_open):
     """A network's choice: a lock or "open" and the signal's bars as text (no markup there)."""
     level = 3 if rssi >= -55 else 2 if rssi >= -65 else 1 if rssi >= -75 else 0
     e = html_escape(ssid)
-    return ('<option value="' + e + '">' + e +
-            (" &middot; open &middot; " if is_open else " &middot; &#128274; &middot; ") +
-            _BARS[level] + "</option>")
+    return ('<option value="' + e + '">' + e + _DOT +
+            (_t(site, TEXT_OPEN) if is_open else "\U0001f512") + _DOT + _BARS[level] +
+            "</option>")
 
 
-def _setup_body(nets):
-    s = _head(False)
+def _hidden(name, value):
+    return '<input type="hidden" name="' + name + '" value="%d">' % value
+
+
+def _saved_body(site, saved, saved_more, seq, buttons):
+    s = '<p class="m">' + _t(site, TEXT_SAVED_NETWORKS) + '</p><ul class="n">'
+    n = len(saved)
+    for i, ssid in enumerate(saved):
+        if buttons:
+            s += ('<li><form method="post" action="/networks"><span>' + html_escape(ssid) +
+                  "</span>" + _hidden("i", i) + _hidden("seq", seq) + _hidden("tok", site.tok))
+            if i > 0:
+                s += '<button name="action" value="up">' + _t(site, TEXT_UP) + "</button>"
+            if i + 1 < n:
+                s += '<button name="action" value="down">' + _t(site, TEXT_DOWN) + "</button>"
+            s += ('<button name="action" value="forget">' + _t(site, TEXT_FORGET) +
+                  "</button></form></li>")
+        else:
+            s += "<li><span>" + html_escape(ssid) + "</span></li>"
+    if saved_more > 0:
+        s += ('<li class="m">' + _t(site, TEXT_MORE_BEFORE) + "%d" % saved_more +
+              _t(site, TEXT_MORE_AFTER) + "</li>")
+    s += "</ul>"
+    if buttons:
+        s += ('<form method="post" action="/networks">'
+              '<input type="hidden" name="action" value="clear">' + _hidden("tok", site.tok) +
+              '<button class="k2">' + _t(site, TEXT_FORGET_ALL) + "</button></form>")
+    return s
+
+
+def _fields_body(site):
+    s = ""
+    for i, f in enumerate(site.fields[:FIELDS_MAX]):
+        label = html_escape(f["label"] if f.get("label") is not None else f["key"])
+        value = site.values[i] if i < len(site.values) else None
+        if f["type"] == FIELD_CHECKBOX:
+            s += ('<label class="m"><input type="checkbox" name="f%d" value="1"' % i +
+                  (" checked" if value == "1" else "") + "> " + label + "</label>")
+            continue
+        s += ("<label>" + label + '<input name="f%d"' % i +
+              (' type="password"' if f["type"] == FIELD_PASSWORD else ' type="text"'))
+        if f["type"] == FIELD_NUMBER:
+            s += ' inputmode="numeric" pattern="[0-9]*"'
+        s += ' maxlength="%d"' % f["max_len"]
+        if value is not None and f["type"] != FIELD_PASSWORD:
+            s += ' value="' + html_escape(value) + '"'
+        if f.get("placeholder") is not None:
+            s += ' placeholder="' + html_escape(f["placeholder"]) + '"'
+        if f.get("required") and (f["type"] != FIELD_PASSWORD or value is None):
+            s += " required"
+        s += ' autocomplete="off"></label>'
+    return s
+
+
+def _setup_body(site, nets, saved, saved_more, seq, flags):
+    s = _head(site, False)
+    if saved:
+        s += _saved_body(site, saved, saved_more, seq, bool(flags & F_BUTTONS))
     if nets:
-        s += ('<p class="m">Choose the network this device should join.</p>'
-              '<form method="post" action="/save"><label>Network<select name="ssid" '
-              "onchange=\"this.form.other.hidden=this.value!=''\">")
+        s += ('<p class="m">' + _t(site, TEXT_INTRO) + '</p><form method="post" action="/save">'
+              "<label>" + _t(site, TEXT_NETWORK) +
+              "<select name=\"ssid\" onchange=\"this.form.other.hidden=this.value!=''\">")
         for ssid, rssi, is_open in nets:
-            s += _option(ssid, rssi, is_open)
-        s += ('<option value="">Other network&hellip;</option></select></label>'
-              '<input name="other" placeholder="Network name" maxlength="32" '
-              'autocapitalize="none" autocomplete="off" hidden>')
+            s += _option(site, ssid, rssi, is_open)
+        s += ('<option value="">' + _t(site, TEXT_OTHER) + '</option></select></label>'
+              '<input name="other" placeholder="' + _t(site, TEXT_NETWORK_NAME) +
+              '" maxlength="32" autocapitalize="none" autocomplete="off" hidden>')
     else:
-        s += ('<p class="m">No networks found nearby: type the name of the network this '
-              'device should join, or scan again.</p><form method="post" action="/save">'
-              '<label>Network<input name="other" placeholder="Network name" '
-              'maxlength="32" autocapitalize="none" autocomplete="off" required></label>')
-    s += ('<label>Password<input name="password" type="password" maxlength="64" '
-          'autocomplete="off" placeholder="Empty for an open network"></label>'
-          '<label class="m"><input type="checkbox" onchange="this.form.password.type='
-          "this.checked?'text':'password'\"> Show password</label>"
-          '<button>Connect</button></form><a class="k k2" href="/scan">Scan again</a>')
-    return s + _TAIL
+        s += ('<p class="m">' + _t(site, TEXT_NONE_FOUND) + '</p><form method="post" '
+              'action="/save"><label>' + _t(site, TEXT_NETWORK) + '<input name="other" '
+              'placeholder="' + _t(site, TEXT_NETWORK_NAME) + '" maxlength="32" '
+              'autocapitalize="none" autocomplete="off" required></label>')
+    s += ("<label>" + _t(site, TEXT_PASSWORD) + '<input name="password" type="password" '
+          'maxlength="64" autocomplete="off" placeholder="' + _t(site, TEXT_PASSWORD_HINT) +
+          '"></label><label class="m"><input type="checkbox" onchange="this.form.password.'
+          "type=this.checked?'text':'password'\"> " + _t(site, TEXT_SHOW_PASSWORD) + "</label>")
+    if flags & F_FIELDS:
+        s += _fields_body(site)
+    s += "<button>" + _t(site, TEXT_CONNECT) + "</button>"
+    if flags & F_SAVE:
+        s += ('<button class="k2" name="save" value="1" formnovalidate>' +
+              _t(site, TEXT_SAVE_SETTINGS) + "</button>")
+    return (s + '</form><a class="k k2" href="/scan">' + _t(site, TEXT_SCAN_AGAIN) + "</a>" +
+            _TAIL)
 
 
-def _status_body(outcome, ssid, sta_ip, why):
-    s = _head(outcome == OUT_TRYING)
+def _why(site, why_id, why, fallback):
+    if 0 < why_id < TEXT_COUNT:
+        return _t(site, why_id)
+    return html_escape(why if why is not None else fallback)
+
+
+def _status_body(site, outcome, ssid, sta_ip, why, why_id):
+    s = _head(site, outcome == OUT_TRYING)
     if outcome == OUT_TRYING:
-        return (s + '<div class="s"></div><p>Joining <b>' + html_escape(ssid) +
-                '</b>&hellip;</p><p class="m">This takes up to half a minute.</p>' + _POLL)
+        return (s + '<div class="s"></div><p>' + _t(site, TEXT_JOINING_BEFORE) + "<b>" +
+                html_escape(ssid) + "</b>" + _t(site, TEXT_JOINING_AFTER) + '</p><p class="m">' +
+                _t(site, TEXT_TAKES) + "</p>" + _POLL)
     if outcome in (OUT_SAVED, OUT_UNSAVED):
-        s += '<p class="i ok">&#10003;</p><p>Connected to <b>' + html_escape(ssid) + "</b>"
+        s += ('<p class="i ok">✓</p><p>' + _t(site, TEXT_CONNECTED_BEFORE) + "<b>" +
+              html_escape(ssid) + "</b>")
         if sta_ip is not None:
-            s += " as " + _ip_text(sta_ip)
-        s += ", and saved." if outcome == OUT_SAVED else ", but not saved."
-        s += '</p><p class="m">This setup network closes shortly; you can close this page.</p>'
+            s += _t(site, TEXT_AS) + _ip_text(sta_ip)
+        s += _t(site, TEXT_SAVED if outcome == OUT_SAVED else TEXT_UNSAVED)
+        s += '</p><p class="m">' + _t(site, TEXT_CLOSES) + "</p>"
     elif outcome == OUT_FAILED:
-        s += ('<p class="i no">&#10007;</p><p>Couldn\'t join <b>' + html_escape(ssid) +
-              "</b>: " + html_escape(why or "failed") + '.</p><a class="k" href="/">Try again</a>')
+        s += ('<p class="i no">✗</p><p>' + _t(site, TEXT_FAILED_BEFORE) + "<b>" +
+              html_escape(ssid) + "</b>: " + _why(site, why_id, why, "failed") +
+              '.</p><a class="k" href="/">' + _t(site, TEXT_TRY_AGAIN) + "</a>")
+    elif outcome == OUT_SETTINGS:
+        s += ('<p class="i ok">✓</p><p>' + _t(site, TEXT_SETTINGS_SAVED) +
+              '</p><p class="m">' + _t(site, TEXT_CLOSES) + "</p>")
     else:
-        s += '<p>No network tried yet.</p><a class="k" href="/">Back</a>'
+        s += ("<p>" + _t(site, TEXT_NOTHING_YET) + '</p><a class="k" href="/">' +
+              _t(site, TEXT_BACK) + "</a>")
     return s + _TAIL
+
+
+def _refused_body(site, lead, why, why_id, field):
+    s = (_head(site, False) + '<p class="i no">✗</p><p>' +
+         _t(site, TEXT_NOT_SAVED if lead == TEXT_NOT_SAVED else TEXT_NOT_TRIED))
+    if 0 < field <= len(site.fields):
+        f = site.fields[field - 1]
+        s += html_escape(f["label"] if f.get("label") is not None else f["key"]) + ": "
+    return (s + _why(site, why_id, why, "refused") + '.</p><a class="k" href="/">' +
+            _t(site, TEXT_BACK) + "</a>" + _TAIL)
+
+
+def _confirm_body(site, action, row, seq):
+    s = (_head(site, False) + "<p>" + _t(site, TEXT_CONFIRM) + '</p><form method="post" '
+         'action="/networks"><input type="hidden" name="action" value="' +
+         ("forget" if action == ACT_FORGET else "clear") + '">')
+    if action == ACT_FORGET:
+        s += _hidden("i", row) + _hidden("seq", seq)
+    return (s + _hidden("tok", site.tok) + '<input type="hidden" name="confirm" value="1">'
+            "<button>" + _t(site, TEXT_ERASE) + '</button></form><a class="k k2" href="/">' +
+            _t(site, TEXT_BACK) + "</a>" + _TAIL)
 
 
 def web_response(kind, ip=(0, 0, 0, 0), port=80, nets=(), outcome=OUT_NONE, ssid="",
-                 sta_ip=None, why=None):
-    """A whole response (bytes): HTTP/1.0, Connection: close, its Content-Length. nets: (ssid,
-    rssi_dbm, open) entries; sta_ip None: no address shown."""
+                 sta_ip=None, why=None, site=None, saved=(), saved_more=0, seq=0, flags=0,
+                 action=0, row=0, why_id=0, lead=0, field=0):
+    """A whole response (bytes): HTTP/1.0, Connection: close, its Content-Length, as the C
+    owlink_web_response() writes it. nets: (ssid, rssi_dbm, open) entries; sta_ip None: no
+    address shown; site: a WebSite (None: the built-in page); saved: the saved list's SSIDs;
+    why_id a TEXT_* (0: why); field the field a refusal is about, plus 1 (0: none)."""
+    site = site if site is not None else _DEFAULT_SITE
     if kind == PAGE_SETUP:
-        body = _setup_body(nets)
+        body = _setup_body(site, nets, saved, saved_more, seq, flags)
     elif kind == PAGE_STATUS:
-        body = _status_body(outcome, ssid, sta_ip, why)
+        body = _status_body(site, outcome, ssid, sta_ip, why, why_id)
     elif kind == PAGE_FINAL:
-        body = (_head(False) + '<div class="s"></div><p>Joining <b>' + html_escape(ssid) +
-                '</b>.</p><p class="m">This setup network goes away now. If it comes back, the '
-                "network didn't work: join it again.</p>" + _TAIL)
+        body = (_head(site, False) + '<div class="s"></div><p>' +
+                _t(site, TEXT_JOINING_BEFORE) + "<b>" + html_escape(ssid) + "</b>" +
+                _t(site, TEXT_FINAL_AFTER) + '</p><p class="m">' + _t(site, TEXT_GOES_AWAY) +
+                "</p>" + _TAIL)
     elif kind == PAGE_REFUSED:
-        body = (_head(False) + '<p class="i no">&#10007;</p><p>Not tried: ' +
-                html_escape(why or "refused") + '.</p><a class="k" href="/">Back</a>' + _TAIL)
+        body = _refused_body(site, lead, why, why_id, field)
+    elif kind == PAGE_CONFIRM:
+        body = _confirm_body(site, action, row, seq)
     elif kind == PAGE_BAD:
         body = "Bad request"
     else:
@@ -642,7 +875,8 @@ class Prov:
                  firmware_name=None, firmware_version=None, url=None, chip=None, ap=None,
                  sta=None, platform=None, reset_sta_after_ap=None, serial=None, kbd_intr=None,
                  http_port=80, dns_port=53, now_ms=None, ticks_diff=None, socket_mod=None,
-                 select_mod=None, trace=None):
+                 select_mod=None, trace=None, fields=None, check=None, page_title=None,
+                 accent=None, accent_dark=None, logo_svg=None, strings=None):
         if link is None:
             raise ValueError("a link")
         self._trace = trace  # C's OWLINK_DEBUG_PROV_TRACE: a function given each line (print)
@@ -674,6 +908,7 @@ class Prov:
                  device_name if device_name is not None else _DEFAULT_NAME)
         _check_values(ap_ssid, ap_password, ap_channel, web, improv, names, url,
                       poll_period_ms, try_timeout_ms, ap_linger_ms, timeout_ms, cant_connect_ms)
+        fields = _check_page(fields, page_title, accent, accent_dark, logo_svg, strings)
         self._now = now_ms if now_ms is not None else getattr(time, "ticks_ms")
         self._diff = ticks_diff if ticks_diff is not None else getattr(time, "ticks_diff")
         self._link = link
@@ -681,8 +916,25 @@ class Prov:
         self._config = dict(config or {})
         self._ready = ready
         self._store = store
-        self._prev = prev
-        self._own = []
+        self._prev = prev            # the live list: given back, and shown
+        self._live_stored = False    # it came from the store
+        self._live_seq = None        # its record's sequence; None: the setup's, or empty
+        self._mgr_unconfirmed = False  # no reading since the last list shows it taken
+        self._fields = fields
+        self._check = check
+        self._values = []            # the live values, (key, value) pairs
+        self._values_known = False
+        self._try_fields = False
+        self._try_values = [""] * len(fields)
+        self._why_id = 0
+        self._req = None             # the one request being read
+        self._req_slot = -1
+        self._req_next = 0
+        self._linger_now = ap_linger_ms
+        rand = self._config.get("rand32") or owlink._urandom32
+        self._site = WebSite(strings=strings, title=page_title, accent=accent,
+                             accent_dark=accent_dark, logo_svg=logo_svg, fields=fields,
+                             tok=rand() & 0xFFFFFFFF)
         self._ap_password = ap_password
         self._ap_channel = ap_channel
         self._web = web
@@ -777,6 +1029,15 @@ class Prov:
         self._refused_t0 = 0
         self._tail = b""
         self._read()
+        if self._store is not None:
+            self._values_read()
+            if self.wifi is not None:  # nothing is given to a manager that doesn't exist
+                try:
+                    data = self._store.reload()
+                except OSError:
+                    data = None
+                if data is not None:
+                    self._make_live(data)
 
     # ---- API ----
 
@@ -795,6 +1056,11 @@ class Prov:
         if self._improv:
             room = _INPUT_MAX - len(self._input)
             self._input += bytes(data[:room])
+
+    def value(self, key):
+        """key's live value (the store's, as the page shows it): None when absent or unknown,
+        "" empty."""
+        return _value_of(self._values, key) if self._values_known else None
 
     def set_event_cb(self, cb):
         """cb(event): a ProvEvent, from inside poll()."""
@@ -873,6 +1139,7 @@ class Prov:
         except (ValueError, TypeError):
             self._try_refused = ERR_CONFIG
             return
+        self._mgr_unconfirmed = True
         self.wifi.start()
         self.wifi.wake()
 
@@ -882,14 +1149,29 @@ class Prov:
             return
         self._intent_begin(_INTENT_GIVE_BACK)
         self.wifi.set_networks(self._prev)
+        self._mgr_unconfirmed = True
         if self._start_on_give_back:
             self.wifi.start()
         self.wifi.wake()
 
     def _intent_switch(self):
         self._intent_begin(_INTENT_SWITCH)
-        self.wifi.set_networks(self._own)
+        self.wifi.set_networks(self._prev)
+        self._mgr_unconfirmed = True
         self.wifi.wake()
+
+    def _intent_stop_set(self):
+        """In a session, a new live list given to the stopped manager (a stop first)."""
+        self._intent_begin(_INTENT_STOP)
+        self.wifi.stop()
+        self.wifi.wake()
+        self.wifi.set_networks(self._prev)
+        self._mgr_unconfirmed = True
+        self.wifi.wake()
+
+    def _give_live(self):
+        if self._state == ACTIVE and self._prev and self.wifi is not None:
+            self._intent_stop_set()
 
     def _read(self):
         if self.wifi is None:
@@ -899,6 +1181,71 @@ class Prov:
             self._mgr = (st["state"], st["network_change_pending"], st["counters"]["failures"],
                          st["ssid"], st["failure_ssid"], st["last_reason"], st["last_raw"])
         self._reading_ok = True
+        if not self._mgr[1]:
+            self._mgr_unconfirmed = False  # the list last given is the manager's own now
+
+    # ---- The lists and values ----
+
+    def _make_live(self, data):
+        self._prev = list(data.networks)
+        self._live_stored = True
+        self._live_seq = data.sequence
+
+    def _refresh_site(self):
+        self._site.values = [_value_of(self._values, f["key"]) if self._values_known else None
+                             for f in self._fields]
+
+    def _values_read(self):
+        result, values = self._store.read_values()
+        self._values = values if result == OK else []
+        self._values_known = result in (OK, ERR_NO_ENTRY)
+        self._refresh_site()
+
+    def _values_clear(self):
+        self._values = []
+        self._values_known = True
+        self._refresh_site()
+
+    def _fields_set(self):
+        return [(f["key"], v) for f, v in zip(self._fields, self._try_values)
+                if f["type"] != FIELD_PASSWORD or v]
+
+    def _reload_live(self, empty):
+        """After a refusal (STALE, a failed erase): the store read again; a record with another
+        sequence is live (given to the manager, the values read); nothing stored leaves nothing
+        live with empty, else the live list not from the store; a failure changes nothing."""
+        try:
+            data = self._store.reload()
+        except OSError:
+            return
+        if data is not None:
+            if self._live_seq is None or not self._live_stored or data.sequence != self._live_seq:
+                self._make_live(data)
+                self._give_live()
+                self._values_read()
+        else:
+            if empty:
+                self._prev = []
+                self._live_stored = True
+                self._live_seq = None
+            else:
+                self._live_stored = False
+            self._values_clear()
+
+    def _erase(self):
+        try:
+            self._store.erase()
+            result = OK
+        except OSError:
+            result = ERR_STORAGE
+        if result == OK:
+            self._prev = []
+            self._live_stored = True
+            self._live_seq = None
+            self._values_clear()
+        else:
+            self._reload_live(True)
+        return result
 
     def _is_stopped(self):
         return self._intent == _INTENT_STOP and self._reading_ok and self._mgr[0] == owlink.IDLE
@@ -1013,6 +1360,7 @@ class Prov:
             if slot is not None:
                 slot["sock"].close()
         self._slots = [None] * _SLOTS
+        self._req_slot = -1
         self._listen.close()
         self._udp.close()
         self._listen = self._udp = self._poller = None
@@ -1059,14 +1407,16 @@ class Prov:
         self._fail_reason = self._mgr[5] if fail == FAIL_JOIN else owlink.NONE
         self._fail_raw = self._mgr[6] if fail == FAIL_JOIN else 0
         self._outcome = OUT_FAILED
+        self._why = None
+        self._why_id = 0
         if fail == FAIL_JOIN:
             self._why = owlink.REASON_NAMES[self._mgr[5]]
         elif fail == FAIL_TIMEOUT:
-            self._why = "not joined in time"
+            self._why_id = TEXT_TIMEOUT
         elif fail == FAIL_REFUSED:
             self._why = result
         else:
-            self._why = "setup ended"
+            self._why_id = TEXT_ENDED
         e = ProvEvent(EVENT_FAILED)
         e.ssid = self._ssid
         e.fail = fail
@@ -1094,38 +1444,34 @@ class Prov:
         self._emit(e)
 
     def _save(self):
-        """The store read again, the candidate saved first with the stored networks and
-        configuration, then read back: (the event's id, saved, the store's result)."""
+        """The join saved: an edit putting the candidate first (with the page's values when its
+        fields were decoded); when it fails, the candidate alone is live, as 0.15.0: (the
+        event's id, saved, the store's result)."""
         cand = self._cand
-        self._own = [cand]
-        if self._store is None:
-            return EVENT_CONNECTED, False, OK
-        try:
-            loaded = self._store.reload()
-        except OSError:
-            return EVENT_CONNECTED, False, ERR_STORAGE
-        stored = loaded.networks if loaded is not None else []
-        config = loaded.config if loaded is not None else {}
-        merged = [cand] + [n for n in stored if n[0] != cand[0]]
-        try:
-            self._store.save(merged[:8], config or None)
-        except OSError:
-            return EVENT_CONNECTED, False, ERR_STORAGE
-        except (ValueError, TypeError):
-            return EVENT_CONNECTED, False, ERR_CONFIG
-        try:
-            again = self._store.reload()
-        except OSError:
-            again = None
-        if again is not None:
-            self._own = list(again.networks)
-        return EVENT_SAVED, True, OK
+        result = OK
+        if self._store is not None:
+            set_values, keep = (), ()
+            if self._try_fields:
+                set_values = self._fields_set()
+                keep = [f["key"] for f in self._fields]
+            result, data, values = self._store.edit(
+                op=_EDIT_FIRST, net=(cand[0], cand[1]), bssid=cand[2], set_values=set_values,
+                keep=keep, make_room=self._try_fields)
+            if result == OK:
+                self._make_live(data)
+                self._values = values
+                self._values_known = True
+                self._refresh_site()
+                return EVENT_SAVED, True, OK
+        self._prev = [cand]
+        self._live_stored = False
+        self._live_seq = None
+        return EVENT_CONNECTED, False, result
 
     def _try_joined(self, now):
         info = self.wifi.info() if self.wifi is not None else {}
         self._sta_ip = _parse_ip(info.get("ip")) if info.get("ip") else None
         ev_id, saved, result = self._save()
-        self._prev = list(self._own)
         self._switch_pending = True  # when the manager next leaves CONNECTED
         self._fail = FAIL_NONE
         self._saved = saved
@@ -1137,6 +1483,10 @@ class Prov:
         e.saved = saved
         e.result = result
         self._emit(e)
+        if self._try_fields:
+            e = ProvEvent(EVENT_VALUES)
+            e.result = result
+            self._emit(e)
         self._out_add(_OUT_STATE, IMPROV_STATE_PROVISIONED)
         if self._try_improv:
             self._out_add(_OUT_RESULT, IMPROV_CMD_WIFI)
@@ -1145,6 +1495,7 @@ class Prov:
             if self._ap_up:
                 self._state = LINGER
                 self._linger_t0 = now
+                self._linger_now = self._linger_ms
             else:
                 self._session_end(OK)
         else:
@@ -1177,6 +1528,7 @@ class Prov:
         self._try_base = self._mgr[2]
         self._try_retries = 0
         self._try_refused = None
+        self._try_fields = False  # the form sets it once this try began from a page with fields
         self._switch_pending = False  # its list is this try's previous list
         self._ap_retrying = False     # a try cancels the access point's retry
         self._cc_running = False
@@ -1202,6 +1554,8 @@ class Prov:
         """A network received (bytes): the try begins, or why not."""
         if self._state in (STOPPING, TRYING, LINGER) or self._mgr[1]:
             return _NET_BUSY
+        if self._mgr_unconfirmed:
+            return _NET_WAIT
         s, p = _text(ssid), _text(password)
         if s is None or p is None:
             return _NET_BAD
@@ -1218,7 +1572,9 @@ class Prov:
     # ---- The states ----
 
     def _timed_out(self, now):
-        return self._timeout_ms > 0 and self._since(now, self._session_t0) >= self._timeout_ms
+        """Never while nothing can be given back (a board without a network stays reachable)."""
+        return (self._timeout_ms > 0 and bool(self._prev) and
+                self._since(now, self._session_t0) >= self._timeout_ms)
 
     def _active(self, stopped, now):
         if self._web and not self._ap_up and stopped:
@@ -1302,7 +1658,7 @@ class Prov:
             if start:
                 self._session_end(OK)
                 self._session_begin(REASON_APP, now)
-            elif stop or self._since(now, self._linger_t0) >= self._linger_ms:
+            elif stop or self._since(now, self._linger_t0) >= self._linger_now:
                 self._session_end(OK)
         elif stop or self._timed_out(now):
             self._session_end(OK)
@@ -1324,67 +1680,273 @@ class Prov:
     def _path_is(req, route):
         return not req.path_long and req.path.split(b"?")[0] == route
 
-    def _form(self, i, now):
-        outcome, ssid, password = web_form(self._slots[i]["req"].body)
-        why = None
-        kind = PAGE_REFUSED
-        if outcome == FORM_BAD:
-            why = "the form was malformed"
-        elif outcome == FORM_LONG:
-            why = "a field is too long"
-        elif outcome == FORM_NO_SSID:
-            why = "no network name"
-        else:
-            net = self._network(ssid, password, i, now)
-            if net == _NET_BUSY:
-                why = "busy: a network is being tried"
-            elif net == _NET_BAD:
-                why = "not a valid network"
-            elif net == _NET_OPEN:
-                why = "this device can't join an open network"
-            elif self._state == TRYING and self._try_phase == _TRY_PAGE:
-                return PAGE_FINAL, web_response(PAGE_FINAL, ssid=self._ssid)
+    def _refuse(self, page, lead, why_id=0, why=None, field=0):
+        page.update(kind=PAGE_REFUSED, lead=lead, why_id=why_id, why=why, field=field)
+
+    def _fields_shown(self):
+        """The fields are on the page and decoded: a store, fields, the values known."""
+        return self._store is not None and bool(self._fields) and self._values_known
+
+    def _busy(self):
+        return self._state != ACTIVE or self._mgr[1] or self._mgr_unconfirmed
+
+    def _fields_decode(self, req):
+        """The fields decoded into the try's values and checked in field order, then by check:
+        (0, or the refusal's TEXT_* (TEXT_COUNT: the check's message), the field plus 1,
+        the message)."""
+        values = []
+        fail = field = 0
+        i = 0
+        while fail == 0 and i < len(self._fields):
+            f = self._fields[i]
+            got, v, present = web_field(req.body, ("f%d" % i).encode(), _VALUE_MAX)
+            stored = self._site.values[i]
+            if got == FORM_BAD:
+                fail = TEXT_MALFORMED
+            elif got == FORM_LONG:
+                fail, field = TEXT_FIELD_LONG, i + 1
+            elif f["type"] == FIELD_CHECKBOX:
+                if present and v != b"1":
+                    fail = TEXT_MALFORMED
+                v = b"1" if present else b"0"
+            elif not owlink._utf8_ok(v):
+                fail, field = TEXT_NOT_TEXT, i + 1
+            elif len(v) > f["max_len"]:
+                fail, field = TEXT_FIELD_LONG, i + 1
+            elif f["type"] == FIELD_NUMBER and any(not 0x30 <= c <= 0x39 for c in v):
+                fail, field = TEXT_DIGITS, i + 1
+            elif f["required"] and not v and (f["type"] != FIELD_PASSWORD or stored is None):
+                fail, field = TEXT_REQUIRED, i + 1
+            text = v.decode() if owlink._utf8_ok(v) else ""
+            self._try_values[i] = text
+            if f["type"] == FIELD_PASSWORD and not v:
+                values.append(stored if stored is not None else "")
             else:
-                kind = PAGE_TO_STATUS
-        return kind, web_response(kind, why=why)
+                values.append(text)
+            i += 1
+        if fail == 0 and self._check is not None and self._fields:
+            got = self._check(values)
+            if got is not None:
+                msg, index = got
+                ok = type(index) is int and 0 <= index < len(self._fields)
+                return TEXT_COUNT, (index + 1 if ok else 0), msg
+        return fail, field, None
+
+    def _settings(self, slot, page):
+        lead = TEXT_NOT_SAVED
+        if not self._fields_shown() or not self._live_stored or not self._prev:
+            self._refuse(page, lead, TEXT_LIST_CHANGED)
+        elif self._busy():
+            self._refuse(page, lead, TEXT_BUSY)
+        else:
+            fail, field, why = self._fields_decode(self._req)
+            if fail == TEXT_COUNT:
+                self._refuse(page, lead, 0, why, field)
+            elif fail:
+                self._refuse(page, lead, fail, None, field)
+            else:
+                slot["act"] = _ACT_SAVE
+
+    def _form(self, i, page, now):
+        """POST /save: the network received (the busy check first), or Save settings."""
+        req = self._req
+        lead = TEXT_NOT_TRIED
+        _, _, is_save = web_field(req.body, b"save", 1)
+        if req.body_long:
+            self._refuse(page, TEXT_NOT_SAVED if is_save else lead, TEXT_TOO_LONG)
+        elif is_save:
+            self._settings(self._slots[i], page)
+        elif self._state in (STOPPING, TRYING, LINGER) or self._mgr[1]:
+            self._refuse(page, lead, TEXT_TRYING)
+        elif self._mgr_unconfirmed:
+            self._refuse(page, lead, TEXT_BUSY)
+        else:
+            outcome, ssid, password = web_form(req.body)
+            if outcome == FORM_BAD:
+                self._refuse(page, lead, TEXT_MALFORMED)
+            elif outcome == FORM_LONG:
+                self._refuse(page, lead, TEXT_TOO_LONG)
+            elif outcome == FORM_NO_SSID:
+                self._refuse(page, lead, TEXT_NO_NAME)
+            else:
+                fail = field = 0
+                why = None
+                fields = self._fields_shown()
+                if fields:
+                    fail, field, why = self._fields_decode(req)
+                if fail == TEXT_COUNT:
+                    self._refuse(page, lead, 0, why, field)
+                elif fail:
+                    self._refuse(page, lead, fail, None, field)
+                else:
+                    net = self._network(ssid, password, i, now)
+                    if net == _NET_BAD:
+                        self._refuse(page, lead, TEXT_NOT_VALID)
+                    elif net == _NET_OPEN:
+                        self._refuse(page, lead, TEXT_NO_OPEN)
+                    elif net in (_NET_BUSY, _NET_WAIT):
+                        self._refuse(page, lead, TEXT_BUSY)
+                    else:
+                        self._try_fields = fields
+                        if self._state == TRYING and self._try_phase == _TRY_PAGE:
+                            page.update(kind=PAGE_FINAL, ssid=self._ssid)
+                        else:
+                            page["kind"] = PAGE_TO_STATUS
+
+    def _number(self, req, name, limit):
+        got, text, present = web_field(req.body, name, 11)
+        return web_number(text, limit) if present and got == FORM_OK else None
+
+    def _networks(self, slot, page):
+        """POST /networks: the checks in their order; a confirmation, or the write marked."""
+        req = self._req
+        lead = TEXT_NOT_SAVED
+        tok = None if req.body_long else self._number(req, b"tok", 0xFFFFFFFF)
+        if req.body_long:
+            self._refuse(page, lead, TEXT_TOO_LONG)
+        elif tok is None or tok != self._site.tok:
+            self._refuse(page, lead, TEXT_LIST_CHANGED)
+        elif self._busy():
+            self._refuse(page, lead, TEXT_BUSY)
+        elif not self._live_stored or self._store is None:
+            self._refuse(page, lead, TEXT_LIST_CHANGED)
+        else:
+            got_a, action, has_action = web_field(req.body, b"action", 7)
+            got_c, confirm, has_confirm = web_field(req.body, b"confirm", 1)
+            ok = (got_a == FORM_OK and has_action and got_c == FORM_OK and
+                  (not has_confirm or confirm == b"1"))
+            act, row, seq = 0, 0, 0
+            if ok and action == b"clear":
+                act = ACT_CLEAR
+            elif ok:
+                act = {b"up": ACT_UP, b"down": ACT_DOWN, b"forget": ACT_FORGET}.get(action, 0)
+                row = self._number(req, b"i", 255)
+                seq = self._number(req, b"seq", 0xFFFFFFFF)
+                ok = act != 0 and row is not None and seq is not None and seq != 0
+            if not ok:
+                self._refuse(page, lead, TEXT_MALFORMED)
+            elif not has_confirm and (act == ACT_CLEAR or
+                                      (act == ACT_FORGET and len(self._prev) == 1)):
+                page.update(kind=PAGE_CONFIRM, action=act, row=row, seq=seq)
+            else:
+                slot["act"], slot["act_i"], slot["act_seq"] = act, row, seq
+
+    def _act_network(self, slot, page):
+        act = slot["act"]
+        if act == ACT_CLEAR:
+            result = self._erase()
+        else:
+            i = slot["act_i"]
+            j = ((i - 1) if act == ACT_UP else (i + 1)) & 0xFF
+            op = _EDIT_FORGET if act == ACT_FORGET else _EDIT_MOVE
+            result, data, _ = self._store.edit(sequence=slot["act_seq"], op=op, i=i, j=j)
+            if result == OK:
+                self._make_live(data)
+                self._give_live()
+            elif result == ERR_NETWORKS and act == ACT_FORGET:
+                result = self._erase()  # the stored list has that one network: it erases
+            elif result == ERR_STALE:
+                self._reload_live(False)
+        if result == OK:
+            page["kind"] = PAGE_TO_ROOT
+        else:
+            self._refuse(page, TEXT_NOT_SAVED, TEXT_LIST_CHANGED
+                         if result in (ERR_STALE, ERR_CONFIG) else TEXT_STORE_FAILED)
+        e = ProvEvent(EVENT_NETWORKS)
+        e.result = result
+        self._emit(e)
+
+    def _act_settings(self, page, now):
+        keys = [f["key"] for f in self._fields]
+        result, data, values = self._store.edit(set_values=self._fields_set(), keep=keys,
+                                                make_room=True)
+        if result == OK:
+            self._values = values
+            self._values_known = True
+            self._refresh_site()
+            self._make_live(data)
+            self._give_live()
+            self._saved = True
+            self._store_result = OK
+            self._outcome = OUT_SETTINGS
+            page.update(kind=PAGE_STATUS, outcome=OUT_SETTINGS)
+            self._state = LINGER
+            self._session_joined = False  # the networks given back at its end
+            self._linger_t0 = now
+            self._linger_now = max(self._linger_ms, _SETTINGS_MS)
+        else:
+            self._refuse(page, TEXT_NOT_SAVED, TEXT_STORE_FAILED)
+        e = ProvEvent(EVENT_VALUES)
+        e.result = result
+        self._emit(e)
+
+    def _act(self, slot, now):
+        """The write a routing marked, ACTIVE and not busy checked again first."""
+        act = slot["act"]
+        page = slot["page"]
+        if not act:
+            return
+        if self._busy():
+            self._refuse(page, TEXT_NOT_SAVED, TEXT_BUSY)
+        elif act == _ACT_SAVE:
+            self._act_settings(page, now)
+        else:
+            self._act_network(slot, page)
+        slot["act"] = 0
+
+    def _setup_page(self, page):
+        shown = self._prev[:_LIST_MAX]
+        flags = 0
+        if (self._live_stored and self._live_seq is not None and self._prev and
+                self._store is not None):
+            flags |= F_BUTTONS
+        if self._fields_shown():
+            flags |= F_FIELDS
+            if self._live_stored and self._prev:
+                flags |= F_SAVE
+        page.update(kind=PAGE_SETUP, saved=[n[0] for n in shown],
+                    saved_more=len(self._prev) - len(shown), seq=self._live_seq or 0,
+                    flags=flags)
 
     def _route(self, i, outcome, now):
         slot = self._slots[i]
-        req = slot["req"]
-        ip, port = self._ap_ip, self._http_port
+        req = self._req
+        page = {"kind": PAGE_PORTAL, "ip": self._ap_ip, "port": self._http_port,
+                "site": self._site}
+        slot["act"] = 0
         if outcome != REQ_DONE:
-            kind = PAGE_BAD
+            page["kind"] = PAGE_BAD
         elif not self._host_ours(req):
-            kind = PAGE_PORTAL
+            page["kind"] = PAGE_PORTAL
         elif req.method == WEB_POST and self._path_is(req, b"/save"):
-            kind, data = self._form(i, now)
+            self._form(i, page, now)
+        elif req.method == WEB_POST and self._path_is(req, b"/networks"):
+            self._networks(slot, page)
         elif req.method == WEB_GET and self._path_is(req, b"/"):
-            kind = PAGE_SETUP
+            self._setup_page(page)
         elif req.method == WEB_GET and self._path_is(req, b"/status"):
-            kind = PAGE_STATUS
+            page.update(kind=PAGE_STATUS, outcome=self._outcome, ssid=self._ssid,
+                        sta_ip=self._sta_ip, why=self._why, why_id=self._why_id)
         elif req.method == WEB_GET and self._path_is(req, b"/scan"):
-            kind = PAGE_TO_ROOT
+            page["kind"] = PAGE_TO_ROOT
         elif req.method == WEB_GET and any(self._path_is(req, p) for p in _ICONS):
-            kind = PAGE_NOT_FOUND
-        else:
-            kind = PAGE_PORTAL
-        if kind == PAGE_STATUS:
-            data = web_response(PAGE_STATUS, outcome=self._outcome, ssid=self._ssid,
-                                sta_ip=self._sta_ip, why=self._why)
-        elif kind in (PAGE_BAD, PAGE_SETUP, PAGE_TO_ROOT, PAGE_NOT_FOUND, PAGE_PORTAL):
-            data = web_response(kind, ip, port)
+            page["kind"] = PAGE_NOT_FOUND
         if self._trace is not None:
             self._trace("PROV web %d: %s %s host=%s -> %s" % (
                 i, req.method_text.decode("utf-8", "replace"), req.path.decode("utf-8", "replace"),
-                req.host.decode("utf-8", "replace") if req.has_host else "-", _PAGE_NAMES[kind]))
+                req.host.decode("utf-8", "replace") if req.has_host else "-",
+                _PAGE_NAMES[page["kind"]]))
         slot["state"] = _SLOT_SEND
-        slot["data"] = data
+        slot["page"] = page
+        slot["data"] = None
         slot["sent"] = 0
         slot["t0"] = now
 
     def _slot_end(self, i, now):
         slot = self._slots[i]
         self._slots[i] = None
+        if self._req_slot == i:
+            self._req_slot = -1  # the one request buffer, given back
         try:
             self._poller.unregister(slot["sock"])
         except (KeyError, ValueError, OSError):
@@ -1395,7 +1957,11 @@ class Prov:
             self._final_end_t = now
 
     def _slot_read(self, i, now):
+        """A waiting slot takes the one request buffer with its first byte (400 after 10 s of
+        nothing); a reading one is routed when complete, or 400 after 5 s from its first byte."""
         slot = self._slots[i]
+        if slot["state"] == _SLOT_WAIT:
+            self._req = WebRequest()
         outcome = REQ_MORE
         while outcome == REQ_MORE:
             try:
@@ -1407,9 +1973,27 @@ class Prov:
             if not data:
                 self._slot_end(i, now)  # the connection ended
                 return
-            outcome, _ = slot["req"].feed(data)
-        if outcome != REQ_MORE or self._since(now, slot["t0"]) >= _REQUEST_MS:
+            if slot["state"] == _SLOT_WAIT:
+                slot["state"] = _SLOT_READ
+                slot["t0"] = now
+                self._req_slot = i
+                self._req_next = (i + 1) % _SLOTS
+            outcome, _ = self._req.feed(data)
+        if slot["state"] == _SLOT_WAIT:
+            if self._since(now, slot["t0"]) >= _IDLE_CONN_MS:
+                self._route(i, REQ_BAD, now)
+        elif outcome != REQ_MORE or self._since(now, slot["t0"]) >= _REQUEST_MS:
             self._route(i, REQ_DONE if outcome == REQ_DONE else REQ_BAD, now)
+
+    def _slot_after(self, i, now):
+        """After a read: a marked write run, the response built, the buffer given back."""
+        slot = self._slots[i]
+        if slot is not None and slot["state"] == _SLOT_SEND:
+            self._act(slot, now)
+            if slot["data"] is None:
+                slot["data"] = web_response(**slot["page"])
+        if self._req_slot == i and (slot is None or slot["state"] != _SLOT_READ):
+            self._req_slot = -1
 
     def _slot_send(self, i, now):
         slot = self._slots[i]
@@ -1434,6 +2018,8 @@ class Prov:
             self._slot_end(i, now)  # not taken in time: dropped
 
     def _web_step(self, now):
+        """(1) new connections wait; (2) the one buffer's holder reads; (3) while it is free the
+        waiting slots are offered it in turn, each once; (4) responses go out."""
         ready = set()
         for sock, _ in self._poller.ipoll(0):
             ready.add(id(sock))
@@ -1449,12 +2035,22 @@ class Prov:
                 conn.setblocking(False)
                 self._poller.register(conn, self._select_mod.POLLIN)
                 self._slots[self._slots.index(None)] = {
-                    "sock": conn, "state": _SLOT_READ, "req": WebRequest(), "t0": now,
-                    "data": b"", "sent": 0}
-        for i in range(_SLOTS):
+                    "sock": conn, "state": _SLOT_WAIT, "t0": now, "data": None, "sent": 0,
+                    "page": None, "act": 0, "act_i": 0, "act_seq": 0}
+        if self._req_slot >= 0:
+            h = self._req_slot
+            self._slot_read(h, now)
+            self._slot_after(h, now)
+        first = self._req_next  # the turns' order, fixed for this poll
+        for k in range(_SLOTS):
+            if not self._net_open:
+                return
+            i = (first + k) % _SLOTS
             slot = self._slots[i]
-            if slot is not None and slot["state"] == _SLOT_READ:
+            if slot is not None and slot["state"] == _SLOT_WAIT and self._req_slot < 0:
                 self._slot_read(i, now)
+                self._slot_after(i, now)
+        for i in range(_SLOTS):
             if not self._net_open:
                 return
             slot = self._slots[i]
@@ -1514,7 +2110,7 @@ class Prov:
         if cmd == IMPROV_CMD_WIFI:
             got = improv_wifi(data)
             net = self._network(got[0], got[1], -1, now) if got else _NET_BAD
-            if net == _NET_BUSY:
+            if net in (_NET_BUSY, _NET_WAIT):
                 self._out_add(_OUT_ERROR, IMPROV_ERROR_OTHER, reply)
             elif net == _NET_BAD:
                 self._out_add(_OUT_ERROR, IMPROV_ERROR_INVALID, reply)
@@ -1584,6 +2180,68 @@ class Prov:
                 self._refused = False
                 self._pop(True)
         self._parse(now)  # a command left waiting behind the reply just finished
+
+
+def _value_of(pairs, key):
+    for k, v in pairs or ():
+        if k == key:
+            return v
+    return None
+
+
+def _utf8_len(text, limit):
+    """text's UTF-8 length, or limit + 1 when it isn't a str (or can't be UTF-8)."""
+    if not isinstance(text, str):
+        return limit + 1
+    try:
+        return len(text.encode())
+    except UnicodeError:
+        return limit + 1
+
+
+def _check_page(fields, page_title, accent, accent_dark, logo_svg, strings):
+    """The C's checks of the page's fields, texts and looks (ValueError): the fields as dicts
+    with every key."""
+    out = []
+    for f in fields or ():
+        if not isinstance(f, dict) or "key" not in f:
+            raise ValueError("a field is a dict with a key")
+        d = {"key": f["key"], "label": f.get("label"), "type": f.get("type", FIELD_TEXT),
+             "max_len": f.get("max_len", _VALUE_MAX), "required": bool(f.get("required")),
+             "placeholder": f.get("placeholder")}
+        key = d["key"]
+        if (not isinstance(key, str) or not 1 <= len(key) <= 15 or
+                any(c not in _KEY_CHARS for c in key)):
+            raise ValueError("a field's key: 1 to 15 bytes of a-z, 0-9 and _")
+        if (d["type"] not in (FIELD_TEXT, FIELD_PASSWORD, FIELD_NUMBER, FIELD_CHECKBOX) or
+                type(d["max_len"]) is not int or not 1 <= d["max_len"] <= _VALUE_MAX or
+                (d["required"] and d["type"] == FIELD_CHECKBOX)):
+            raise ValueError("a field's type, max_len (1 to 63), or required on a checkbox")
+        for name in ("label", "placeholder"):
+            if d[name] is not None and _utf8_len(d[name], 48) > 48:
+                raise ValueError("a field's label and placeholder: at most 48 bytes")
+        if any(o["key"] == key for o in out):
+            raise ValueError("a field's key twice")
+        out.append(d)
+    if len(out) > FIELDS_MAX:
+        raise ValueError("at most %d fields" % FIELDS_MAX)
+    if page_title is not None and _utf8_len(page_title, 48) > 48:
+        raise ValueError("page_title: at most 48 bytes")
+    for colour in (accent, accent_dark):
+        if colour is not None and (not isinstance(colour, str) or not 1 <= len(colour) <= 24 or
+                                   any(c not in _CSS_CHARS for c in colour)):
+            raise ValueError("an accent: 1 to 24 bytes of #, letters, digits, ( ) , . % and space")
+    if logo_svg is not None:
+        n = _utf8_len(logo_svg, 2048)
+        if (not 5 <= n <= 2048 or not logo_svg.startswith("<svg") or
+                not logo_svg.endswith("</svg>") or "<script" in logo_svg.lower()):
+            raise ValueError("logo_svg: 5 to 2048 bytes from <svg to </svg>, without <script")
+    for name, text in (strings or {}).items():
+        if name not in TEXT_NAMES:
+            raise ValueError("not a text's name: %r" % (name,))
+        if text is not None and _utf8_len(text, 256) > 256:
+            raise ValueError("a text: at most 256 bytes")
+    return out
 
 
 def _check_values(ap_ssid, ap_password, ap_channel, web, improv, names, url, poll_period_ms,

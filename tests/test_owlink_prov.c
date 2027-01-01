@@ -763,6 +763,7 @@ static uint8_t s_mem[2][2048];
 static int s_read_fail_at;  /* this read (from 1) fails; 0: none */
 static int s_reads;
 static bool s_erase_fail;
+static int s_erase_lie_in; /* the Nth erase from now is done but reported failed; 0: none */
 static bool s_fail_read_after_write; /* after a save, the next header read (a reload's) fails */
 static bool s_header_fail;
 
@@ -803,13 +804,20 @@ static bool st_write(void *ctx, uint8_t slot, const uint8_t *data, size_t len)
 
 static bool st_erase(void *ctx, uint8_t slot)
 {
+  bool lie = false;
+
   (void)ctx;
   if (s_erase_fail)
   {
     return false;
   }
   (void)memset(s_mem[slot], 0xFF, sizeof(s_mem[slot]));
-  return true;
+  if (s_erase_lie_in > 0)
+  {
+    s_erase_lie_in--;
+    lie = (s_erase_lie_in == 0);
+  }
+  return !lie;
 }
 
 static owlink_store_t s_store;
@@ -1007,6 +1015,7 @@ static void reset_all(void)
   s_reads = 0;
   s_read_fail_at = 0;
   s_erase_fail = false;
+  s_erase_lie_in = 0;
   s_fail_read_after_write = false;
   s_header_fail = false;
   (void)memset(s_mem, 0xFF, sizeof(s_mem));
@@ -1135,7 +1144,7 @@ static const char *http_reply(int i)
 /* A form POST to /save. */
 static int http_save(const char *body)
 {
-  static char req[1024];
+  static char req[RX_MAX];
 
   (void)snprintf(req, sizeof(req),
                  "POST /save HTTP/1.1\r\nHost: 192.168.4.1\r\nContent-Type: "
@@ -1497,8 +1506,8 @@ static void test_V02_joins(void)
   {
     ASSERT_EQ(s_ev[k].result, OWLINK_ERR_STORAGE);
   }
-  ASSERT_EQ(s_prov.own.count, 1);
-  ASSERT_STR(s_prov.own.networks[0].ssid, "Cafe");
+  ASSERT_EQ(s_prov.prev_count, 1); /* the candidate alone is live */
+  ASSERT_STR(s_prov.prev_networks[0].ssid, "Cafe");
   s_erase_fail = false;
   run(11000U);
   to_active();
@@ -1510,7 +1519,8 @@ static void test_V02_joins(void)
   ASSERT_STR(s_check.networks[0].ssid, "Bar");
   ASSERT_STR(s_check.networks[1].ssid, "Home");
 
-  /* The first reload failing: no save, CONNECTED with ERR_STORAGE, the store still open. */
+  /* Nothing stored, the edit's first read (its read-back) failing: no save, CONNECTED with
+   * ERR_STORAGE, the store still open. */
   reset_all();
   ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
   run(200U);
@@ -1527,22 +1537,25 @@ static void test_V02_joins(void)
   }
   ASSERT_TRUE(s_store.opened);
 
-  /* The merge: 8 at most, the candidate's SSID once, first. */
+  /* The merge: the limit at most, the candidate's SSID once, first; full, the last dropped. */
   reset_all();
   {
-    owlink_network_t eight[8];
+    const size_t nmax = OWLINK_STORE_NETWORKS_MAX;
+    const size_t at = nmax / 2U; /* where "Cafe" is saved */
+    owlink_network_t list[8];
     char names[8][8];
-    int i;
+    size_t i;
+    size_t k2;
 
-    for (i = 0; i < 8; i++)
+    for (i = 0U; i < nmax; i++)
     {
-      (void)snprintf(names[i], sizeof(names[i]), "N%d", i);
-      eight[i].ssid = names[i];
-      eight[i].password = NULL;
+      (void)snprintf(names[i], sizeof(names[i]), "N%u", (unsigned int)i);
+      list[i].ssid = names[i];
+      list[i].password = NULL;
     }
-    (void)snprintf(names[5], sizeof(names[5]), "Cafe");
+    (void)snprintf(names[at], sizeof(names[at]), "Cafe");
     ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
-    ASSERT_EQ(owlink_store_save(&s_store, eight, NULL, 8U, NULL), OWLINK_OK);
+    ASSERT_EQ(owlink_store_save(&s_store, list, NULL, nmax, NULL), OWLINK_OK);
     ASSERT_EQ(prov_setup(1U, false), OWLINK_OK);
     s_prov.store = &s_store;
     run(200U);
@@ -1550,13 +1563,26 @@ static void test_V02_joins(void)
     improv_wifi("Cafe", "cafepass1");
     run(600U);
     ASSERT_EQ(owlink_store_reload(&s_store, &s_check), OWLINK_OK);
-    ASSERT_EQ(s_check.count, 8);
+    ASSERT_EQ(s_check.count, nmax);
     ASSERT_STR(s_check.networks[0].ssid, "Cafe");
     ASSERT_TRUE(s_check.networks[0].password != NULL);
-    ASSERT_STR(s_check.networks[1].ssid, "N0");
-    ASSERT_STR(s_check.networks[5].ssid, "N4");
-    ASSERT_STR(s_check.networks[6].ssid, "N6");
-    ASSERT_STR(s_check.networks[7].ssid, "N7");
+    for (i = 0U, k2 = 1U; i < nmax; i++)
+    {
+      if (i != at)
+      {
+        ASSERT_STR(s_check.networks[k2].ssid, names[i]);
+        k2++;
+      }
+    }
+    /* A new one with the list full: first, the last dropped. */
+    run(31000U);
+    to_active();
+    improv_wifi("Bar", "barpass12");
+    run(600U);
+    ASSERT_EQ(owlink_store_reload(&s_store, &s_check), OWLINK_OK);
+    ASSERT_EQ(s_check.count, nmax);
+    ASSERT_STR(s_check.networks[0].ssid, "Bar");
+    ASSERT_STR(s_check.networks[1].ssid, "Cafe");
   }
 }
 
@@ -2100,18 +2126,23 @@ static void test_V05_scan(void)
   ASSERT_TRUE(length_agrees(http_reply(k)));
   ASSERT_TRUE(strstr(http_reply(k), "&lt;b&gt;&amp;&quot;&#39;") != NULL);
   ASSERT_TRUE(strstr(http_reply(k), "<b>&") == NULL);
+  /* UTF-8 characters, not entities: a middle dot, a lock, the bars. */
   ASSERT_TRUE(strstr(http_reply(k), "<select name=\"ssid\" onchange=\"this.form.other.hidden="
-                                    "this.value!=''\"><option value=\"Late\">Late &middot; "
-                                    "&#128274; &middot; &#9602;&#9604;&#9606;&#9608;</option>"
-                                    "<option value=\"Alpha\">Alpha &middot; open &middot; "
-                                    "&#9602;&#9604;&#9606;&#9608;</option>") != NULL);
+                                    "this.value!=''\"><option value=\"Late\">Late \xC2\xB7 "
+                                    "\xF0\x9F\x94\x92 \xC2\xB7 \xE2\x96\x82\xE2\x96\x84"
+                                    "\xE2\x96\x86\xE2\x96\x88</option>"
+                                    "<option value=\"Alpha\">Alpha \xC2\xB7 open \xC2\xB7 "
+                                    "\xE2\x96\x82\xE2\x96\x84\xE2\x96\x86\xE2\x96\x88"
+                                    "</option>") != NULL);
   ASSERT_TRUE(strstr(http_reply(k), "<option value=\"&lt;b&gt;&amp;&quot;&#39;\">&lt;b&gt;&amp;"
-                                    "&quot;&#39; &middot; &#128274; &middot; &#9602;&#9604;"
-                                    "&#9606;</option><option value=\"Mid\">Mid &middot; &#128274;"
-                                    " &middot; &#9602;&#9604;</option><option value=\"W00\">W00 "
-                                    "&middot; &#128274; &middot; &#9602;</option>") != NULL);
+                                    "&quot;&#39; \xC2\xB7 \xF0\x9F\x94\x92 \xC2\xB7 "
+                                    "\xE2\x96\x82\xE2\x96\x84\xE2\x96\x86</option>"
+                                    "<option value=\"Mid\">Mid \xC2\xB7 \xF0\x9F\x94\x92"
+                                    " \xC2\xB7 \xE2\x96\x82\xE2\x96\x84</option>"
+                                    "<option value=\"W00\">W00 \xC2\xB7 \xF0\x9F\x94\x92 "
+                                    "\xC2\xB7 \xE2\x96\x82</option>") != NULL);
   ASSERT_TRUE(strstr(http_reply(k), "W12") == NULL);
-  ASSERT_TRUE(strstr(http_reply(k), "<option value=\"\">Other network&hellip;</option></select>"
+  ASSERT_TRUE(strstr(http_reply(k), "<option value=\"\">Other network\xE2\x80\xA6</option></select>"
                                     "</label><input name=\"other\" placeholder=\"Network name\""
                                     " maxlength=\"32\" autocapitalize=\"none\" "
                                     "autocomplete=\"off\" hidden>") != NULL);
@@ -2258,15 +2289,23 @@ static void test_V06_http(void)
   ASSERT_TRUE(strstr(http_reply(c), "302") != NULL);
   s_send_limit = 0U;
 
-  /* A body over 512 bytes: 400. A line over 256: 400. */
+  /* A body of 600 bytes is kept now (the buffer: 512 + 192 a field); one over the buffer is read
+   * to its end and refused with a page, not a 400. A line over 256: 400. */
   {
-    static char big[700];
+    static char big[OWLINK_WEB_BODY_MAX + 100U];
 
     (void)memset(big, 'a', 600U);
     big[600] = '\0';
     k = http_save(big);
     run(100U);
-    ASSERT_TRUE(strstr(http_reply(k), "400 Bad Request") != NULL);
+    ASSERT_TRUE(strstr(http_reply(k), "200 OK") != NULL);
+    ASSERT_TRUE(strstr(http_reply(k), "no network name") != NULL);
+    (void)memset(big, 'a', OWLINK_WEB_BODY_MAX + 1U);
+    big[OWLINK_WEB_BODY_MAX + 1U] = '\0';
+    k = http_save(big);
+    run(300U);
+    ASSERT_TRUE(strstr(http_reply(k), "200 OK") != NULL);
+    ASSERT_TRUE(strstr(http_reply(k), "a field is too long") != NULL);
     (void)memset(big, 'b', 300U);
     (void)memcpy(big, "GET /", 5U);
     (void)memcpy(&big[300], " HTTP/1.1\r\n\r\n", 14U);
@@ -2342,12 +2381,13 @@ static void test_V06_http(void)
     owlink_web_page_t pg;
     static uint8_t out[8192];
     size_t total = 0U;
+    size_t body = 0U;
     size_t n;
 
     (void)memset(&pg, 0, sizeof(pg));
     pg.port = 80U;
     pg.kind = OWLINK_WEB_PAGE_SETUP;
-    n = owlink_web_response(&pg, out, sizeof(out) - 1U, 0U, &total);
+    n = owlink_web_response(&pg, out, sizeof(out) - 1U, 0U, &total, &body);
     out[n] = 0U;
     ASSERT_TRUE(strstr((const char *)out, "<label>Network<input name=\"other\" "
                                           "placeholder=\"Network name\" maxlength=\"32\" "
@@ -3349,7 +3389,7 @@ static void test_V02b_joins(void)
   ASSERT_EQ(s_check.count, 1);
   ASSERT_STR(s_check.networks[0].ssid, "Bar");
 
-  /* Saved, but the reload after it fails: SAVED, the candidate alone, the store still open. */
+  /* Saved: the list written is live, read from nothing after the save (no reload). */
   reset_all();
   ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
   ASSERT_EQ(owlink_store_save(&s_store, s_home, NULL, 1U, NULL), OWLINK_OK);
@@ -3362,10 +3402,11 @@ static void test_V02b_joins(void)
   run(600U);
   k = ev_find(0, OWLINK_PROV_EVENT_SAVED);
   ASSERT_TRUE(k >= 0);
-  ASSERT_FALSE(s_header_fail); /* the reload's read did fail */
+  ASSERT_TRUE(s_header_fail); /* nothing read the store after the save */
+  s_header_fail = false;
   ASSERT_TRUE(s_store.opened);
-  ASSERT_EQ(s_prov.own.count, 1);
-  ASSERT_STR(s_prov.own.networks[0].ssid, "Cafe");
+  ASSERT_EQ(s_prov.prev_count, 2);
+  ASSERT_STR(s_prov.prev_networks[0].ssid, "Cafe");
   ASSERT_EQ(owlink_store_reload(&s_store, &s_check), OWLINK_OK);
   ASSERT_EQ(s_check.count, 2);
 
@@ -4338,9 +4379,10 @@ static bool pinned(const uint8_t *data, size_t n, size_t len, uint32_t crc)
 
 static bool page_pinned(const owlink_web_page_t *p, size_t len, uint32_t crc)
 {
-  static uint8_t out[4096];
+  static uint8_t out[16384];
   size_t total = 0U;
-  size_t n = owlink_web_response(p, out, sizeof(out), 0U, &total);
+  size_t body = 0U;
+  size_t n = owlink_web_response(p, out, sizeof(out), 0U, &total, &body);
 
   return (n == total) && pinned(out, n, len, crc);
 }
@@ -4367,34 +4409,34 @@ static void test_V06c_bytes(void)
   (void)memcpy(p.ip, ip, 4U);
   p.port = 80U;
   p.kind = OWLINK_WEB_PAGE_SETUP;
-  ASSERT_TRUE(page_pinned(&p, 2347U, 0xE70867B8UL));
+  ASSERT_TRUE(page_pinned(&p, 2665U, 0x9C383314UL));
   p.nets = nets;
   p.count = 2U;
-  ASSERT_TRUE(page_pinned(&p, 2633U, 0x16EDDB05UL));
+  ASSERT_TRUE(page_pinned(&p, 2889U, 0x3373C926UL));
   p.kind = OWLINK_WEB_PAGE_STATUS;
   p.outcome = OWLINK_WEB_OUT_NONE;
-  ASSERT_TRUE(page_pinned(&p, 1787U, 0xC159C278UL));
+  ASSERT_TRUE(page_pinned(&p, 2105U, 0x0F7AB18DUL));
   (void)snprintf(p.ssid, sizeof(p.ssid), "Caf\xc3\xa9 & Co");
   p.outcome = OWLINK_WEB_OUT_TRYING;
-  ASSERT_TRUE(page_pinned(&p, 2379U, 0x5FEAABA4UL));
+  ASSERT_TRUE(page_pinned(&p, 2692U, 0x3449230CUL));
   p.outcome = OWLINK_WEB_OUT_SAVED;
   p.has_ip = true;
   p.sta_ip[0] = 192U;
   p.sta_ip[1] = 168U;
   p.sta_ip[2] = 1U;
   p.sta_ip[3] = 50U;
-  ASSERT_TRUE(page_pinned(&p, 1902U, 0xAFAF0736UL));
+  ASSERT_TRUE(page_pinned(&p, 2215U, 0x610854D5UL));
   p.outcome = OWLINK_WEB_OUT_UNSAVED;
   p.has_ip = false;
-  ASSERT_TRUE(page_pinned(&p, 1890U, 0x3B3CC100UL));
+  ASSERT_TRUE(page_pinned(&p, 2203U, 0xD7070A73UL));
   p.outcome = OWLINK_WEB_OUT_FAILED;
   p.why = "AUTH_FAILED";
-  ASSERT_TRUE(page_pinned(&p, 1848U, 0xA6C60217UL));
+  ASSERT_TRUE(page_pinned(&p, 2165U, 0x9CCEFBC6UL));
   p.kind = OWLINK_WEB_PAGE_FINAL;
-  ASSERT_TRUE(page_pinned(&p, 1895U, 0x712650FBUL));
+  ASSERT_TRUE(page_pinned(&p, 2217U, 0xDE87CBEAUL));
   p.kind = OWLINK_WEB_PAGE_REFUSED;
   p.why = "no network name";
-  ASSERT_TRUE(page_pinned(&p, 1821U, 0x307970C0UL));
+  ASSERT_TRUE(page_pinned(&p, 2134U, 0x1D31A81AUL));
   p.kind = OWLINK_WEB_PAGE_TO_STATUS;
   ASSERT_TRUE(page_pinned(&p, 83U, 0x9745A062UL));
   p.kind = OWLINK_WEB_PAGE_TO_ROOT;
@@ -4407,6 +4449,73 @@ static void test_V06c_bytes(void)
   ASSERT_TRUE(page_pinned(&p, 104U, 0xE73A5322UL));
   p.kind = OWLINK_WEB_PAGE_NOT_FOUND;
   ASSERT_TRUE(page_pinned(&p, 64U, 0x66EBEB89UL));
+
+#if OWLINK_PROV_FIELDS_MAX > 0
+  /* 0.16.0's pages (the twin's P23 pins the same): the saved list with its buttons, the fields,
+   * Save settings; names only with "and K more"; the confirmations; Settings saved; a refusal
+   * about a field; a title, accents, a logo and the application's texts. */
+  {
+    static const owlink_prov_field_t fields[4] = {
+        {"mqtt", "MQTT server", OWLINK_PROV_FIELD_TEXT, 63U, true, "mqtt.local"},
+        {"key", "API key", OWLINK_PROV_FIELD_PASSWORD, 40U, true, NULL},
+        {"port", NULL, OWLINK_PROV_FIELD_NUMBER, 5U, false, "1883"},
+        {"tls", "Use TLS", OWLINK_PROV_FIELD_CHECKBOX, 1U, false, NULL}};
+    static const char *const texts[3] = {"de", NULL, "Keine Netze"};
+    owlink_network_t saved[3] = {{"Home", "pw"}, {"<b>Cafe</b>", NULL}, {"Office", "x"}};
+    owlink_web_site_t site;
+
+    (void)memset(&site, 0, sizeof(site));
+    site.fields = fields;
+    site.field_count = 4U;
+    site.tok = 305419896UL;
+    site.values[0] = "mqtt.example.com";
+    site.values[1] = "s3cret";
+    site.values[2] = NULL;
+    site.values[3] = "1";
+    (void)memset(&p, 0, sizeof(p));
+    (void)memcpy(p.ip, ip, 4U);
+    p.port = 80U;
+    p.site = &site;
+    p.kind = OWLINK_WEB_PAGE_SETUP;
+    p.nets = nets;
+    p.count = 2U;
+    p.saved = saved;
+    p.saved_count = 3U;
+    p.seq = 7U;
+    p.flags = OWLINK_WEB_F_BUTTONS | OWLINK_WEB_F_FIELDS | OWLINK_WEB_F_SAVE;
+    ASSERT_TRUE(page_pinned(&p, 4631U, 0x279989DFUL));
+    p.flags = 0U;
+    p.saved_count = 2U;
+    p.saved_more = 250U;
+    ASSERT_TRUE(page_pinned(&p, 3041U, 0xE1B87A91UL));
+    p.kind = OWLINK_WEB_PAGE_CONFIRM;
+    p.action = OWLINK_WEB_ACT_FORGET;
+    p.row = 0U;
+    ASSERT_TRUE(page_pinned(&p, 2451U, 0xB64C089FUL));
+    p.action = OWLINK_WEB_ACT_CLEAR;
+    ASSERT_TRUE(page_pinned(&p, 2368U, 0x2CAF076FUL));
+    p.kind = OWLINK_WEB_PAGE_STATUS;
+    p.outcome = OWLINK_WEB_OUT_SETTINGS;
+    ASSERT_TRUE(page_pinned(&p, 2168U, 0x4A238EB5UL));
+    p.kind = OWLINK_WEB_PAGE_REFUSED;
+    p.lead = (uint8_t)OWLINK_PROV_TEXT_NOT_SAVED;
+    p.why_id = (uint8_t)OWLINK_PROV_TEXT_REQUIRED;
+    p.field = 2U;
+    ASSERT_TRUE(page_pinned(&p, 2136U, 0xC9D3C1E0UL));
+    site.text = texts;
+    site.text_count = 3U;
+    site.title = "Lamp \"setup\"";
+    site.accent = "#e11d48";
+    site.accent_dark = "rgb(251, 113, 133)";
+    site.logo_svg = "<svg viewBox=\"0 0 1 1\"><rect width=\"1\" height=\"1\"/></svg>";
+    p.kind = OWLINK_WEB_PAGE_SETUP;
+    p.nets = NULL;
+    p.count = 0U;
+    p.saved_count = 0U;
+    p.saved_more = 0U;
+    ASSERT_TRUE(page_pinned(&p, 2696U, 0x13888DF0UL));
+  }
+#endif
 
   n = owlink_improv_frame(f, sizeof(f), OWLINK_IMPROV_TYPE_STATE, &four, 1U);
   ASSERT_TRUE(pinned(f, n, 13U, 0x437BF003UL));
@@ -4547,9 +4656,984 @@ static void test_V04c_channel(void)
   }
 }
 
+/*=======================================================================================
+ * 0.16.0: helpers
+ *=======================================================================================*/
+
+/* A POST to @p path with @p body. */
+static int http_post(const char *path, const char *body)
+{
+  static char req[RX_MAX];
+
+  (void)snprintf(req, sizeof(req),
+                 "POST %s HTTP/1.1\r\nHost: 192.168.4.1\r\nContent-Length: %u\r\n\r\n%s", path,
+                 (unsigned int)strlen(body), body);
+  return http_connect(req);
+}
+
+static int http_get(const char *path)
+{
+  static char req[256];
+
+  (void)snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n", path);
+  return http_connect(req);
+}
+
+/* More bytes from the client of slot @p k. */
+static void http_more(int k, const char *text)
+{
+  size_t n = strlen(text);
+
+  (void)memcpy(&s_ns[k].rx[s_ns[k].rx_len], text, n);
+  s_ns[k].rx_len += n;
+}
+
+static bool reply_has(int k, const char *text)
+{
+  return (k >= 0) && (strstr(http_reply(k), text) != NULL);
+}
+
+/* The store holding @p n of @p nets and @p nv values, before the handler's setup. */
+static void store_prepare(const owlink_network_t *nets, size_t n, const owlink_store_value_t *vals,
+                          uint8_t nv)
+{
+  owlink_store_backend_t b = store_backend();
+
+  (void)owlink_store_open(&s_store, &b, NULL, NULL, &s_data);
+  ASSERT_EQ(owlink_store_save(&s_store, nets, NULL, n, NULL), OWLINK_OK);
+  if (nv > 0U)
+  {
+    owlink_store_edit_t e;
+
+    (void)memset(&e, 0, sizeof(e));
+    e.set = vals;
+    e.set_count = nv;
+    ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_OK);
+  }
+}
+
+
+static int count_events(owlink_prov_event_id_t id)
+{
+  int k;
+  int n = 0;
+
+  for (k = 0; k < s_ev_n; k++)
+  {
+    n += (s_ev[k].id == id) ? 1 : 0;
+  }
+  return n;
+}
+
+#if OWLINK_PROV_FIELDS_MAX > 0
+/*=======================================================================================
+ * V12 the page's fields
+ *=======================================================================================*/
+
+static const owlink_prov_field_t s_fields[4] = {
+    {"mqtt", "MQTT server", OWLINK_PROV_FIELD_TEXT, 20U, true, NULL},
+    {"key", "API key", OWLINK_PROV_FIELD_PASSWORD, 20U, true, NULL},
+    {"port", "Port", OWLINK_PROV_FIELD_NUMBER, 5U, false, NULL},
+    {"tls", "TLS", OWLINK_PROV_FIELD_CHECKBOX, 1U, false, NULL}};
+/* The stored values now (a fresh read). */
+static const char *stored_value(const char *key)
+{
+  static owlink_store_values_t v;
+
+  (void)owlink_store_read_values(&s_store, &v);
+  return owlink_store_value(&v, key);
+}
+
+static int s_check_calls;
+static const char *s_check_msg;
+static bool s_check_set_bad;
+static uint8_t s_check_bad;
+static char s_check_seen[4][OWLINK_STORE_VALUE_MAX + 1U];
+
+static const char *check_cb(void *user, const char *const values[], uint8_t count, uint8_t *bad)
+{
+  uint8_t i;
+
+  (void)user;
+  s_check_calls++;
+  for (i = 0U; (i < count) && (i < 4U); i++)
+  {
+    (void)snprintf(s_check_seen[i], sizeof(s_check_seen[i]), "%s", values[i]);
+  }
+  if ((s_check_msg != NULL) && s_check_set_bad)
+  {
+    *bad = s_check_bad;
+  }
+  return s_check_msg;
+}
+
+static owlink_result_t fields_setup(void)
+{
+  s_pcfg.fields = s_fields;
+  s_pcfg.field_count = 4U;
+  s_pcfg.check = check_cb;
+  s_check_calls = 0;
+  s_check_msg = NULL;
+  s_check_set_bad = false;
+  return prov_setup(1U, true);
+}
+
+static void test_V12_fields(void)
+{
+  static const owlink_store_value_t vals[2] = {{"mqtt", "broker.local"}, {"key", "oldkey"}};
+  owlink_prov_field_t bad[2];
+  int k;
+
+  /* Init's checks: a bad key, a duplicate, a length, a type, a required checkbox, a label over
+   * 48 bytes, fields NULL with a count, too many. */
+  {
+    static const char long_label[] = "0123456789012345678901234567890123456789012345678";
+    size_t c;
+
+    for (c = 0U; c < 9U; c++)
+    {
+      reset_all();
+      bad[0] = s_fields[0];
+      bad[1] = s_fields[1];
+      s_pcfg.fields = bad;
+      s_pcfg.field_count = 2U;
+      if (c == 0U)
+      {
+        bad[0].key = "Bad";
+      }
+      else if (c == 1U)
+      {
+        bad[1].key = "mqtt";
+      }
+      else if (c == 2U)
+      {
+        bad[0].max_len = 0U;
+      }
+      else if (c == 3U)
+      {
+        bad[0].max_len = 64U;
+      }
+      else if (c == 4U)
+      {
+        bad[0].type = 4U;
+      }
+      else if (c == 5U)
+      {
+        bad[0].type = OWLINK_PROV_FIELD_CHECKBOX;
+        bad[0].required = true;
+      }
+      else if (c == 6U)
+      {
+        bad[0].label = long_label;
+      }
+      else if (c == 7U)
+      {
+        s_pcfg.fields = NULL;
+      }
+      else
+      {
+        s_pcfg.field_count = OWLINK_PROV_FIELDS_MAX + 1U;
+      }
+      ASSERT_EQ(prov_setup(1U, true), OWLINK_ERR_CONFIG);
+    }
+  }
+
+  /* Without a store: no fields on the page, Wi-Fi provisioning as before. */
+  reset_all();
+  s_pcfg.fields = s_fields;
+  s_pcfg.field_count = 4U;
+  ASSERT_EQ(prov_setup(1U, false), OWLINK_OK);
+  run(200U);
+  to_active();
+  k = http_get("/");
+  run(300U);
+  ASSERT_TRUE(reply_has(k, "<button>Connect</button>"));
+  ASSERT_FALSE(reply_has(k, "name=\"f0\""));
+  ASSERT_FALSE(reply_has(k, "Save settings"));
+  ASSERT_TRUE(owlink_prov_value(&s_prov, "mqtt") == NULL);
+
+  /* Values stored before boot: read at init, prefilled (never the password), the password's
+   * required attribute off since one is stored; Save settings and the buttons shown. */
+  reset_all();
+  store_prepare(s_home, 1U, vals, 2U);
+  s_pcfg.ap_linger_ms = 0U; /* Save settings' linger: its 5 s least */
+  ASSERT_EQ(fields_setup(), OWLINK_OK);
+  ASSERT_STR(owlink_prov_value(&s_prov, "mqtt"), "broker.local");
+  ASSERT_STR(owlink_prov_value(&s_prov, "key"), "oldkey");
+  ASSERT_TRUE(owlink_prov_value(&s_prov, "port") == NULL);
+  ASSERT_TRUE(owlink_prov_value(&s_prov, NULL) == NULL);
+  ASSERT_TRUE(owlink_prov_value(NULL, "mqtt") == NULL);
+  run(200U);
+  to_active();
+  k = http_get("/");
+  run(300U);
+  ASSERT_TRUE(reply_has(k, "<label>MQTT server<input name=\"f0\" type=\"text\" maxlength=\"20\" "
+                           "value=\"broker.local\" required autocomplete=\"off\"></label>"));
+  ASSERT_TRUE(reply_has(k, "<label>API key<input name=\"f1\" type=\"password\" maxlength=\"20\" "
+                           "autocomplete=\"off\"></label>"));
+  ASSERT_TRUE(reply_has(k, "inputmode=\"numeric\""));
+  ASSERT_TRUE(reply_has(k, "name=\"f3\" value=\"1\"> TLS"));
+  ASSERT_TRUE(reply_has(k, "formnovalidate>Save settings"));
+  ASSERT_TRUE(reply_has(k, "value=\"forget\">Forget</button>"));
+  ASSERT_FALSE(reply_has(k, "oldkey"));
+
+  /* The refusals, each with no try: required, digits, too long, not text, the check (its field,
+   * then no field). */
+  {
+    static const char *const bodies[6] = {
+        "other=Cafe&password=cafepass1&f0=&f1=&f2=", "other=Cafe&password=cafepass1&f0=a&f2=1x",
+        "other=Cafe&password=cafepass1&f0=aaaaaaaaaaaaaaaaaaaaa",
+        "other=Cafe&password=cafepass1&f0=%C0%80", "other=Cafe&password=cafepass1&f0=a",
+        "other=Cafe&password=cafepass1&f0=a"};
+    static const char *const want[6] = {"MQTT server: required.", "Port: digits only.",
+                                        "MQTT server: too long.", "MQTT server: not valid text.",
+                                        "API key: no such host.", "Not tried: no such host."};
+    size_t c;
+
+    for (c = 0U; c < 6U; c++)
+    {
+      s_check_msg = (c >= 4U) ? "no such host" : NULL;
+      s_check_set_bad = (c == 4U);
+      s_check_bad = 1U;
+      k = http_save(bodies[c]);
+      run(200U);
+      ASSERT_TRUE(reply_has(k, want[c]));
+      ASSERT_EQ(ev_find(0, OWLINK_PROV_EVENT_TRYING), -1);
+    }
+    s_check_msg = NULL;
+    /* The check saw the stored password for an empty one, and a checkbox's "0". */
+    ASSERT_STR(s_check_seen[1], "oldkey");
+    ASSERT_STR(s_check_seen[3], "0");
+  }
+
+  /* A try with the fields: SAVED, then VALUES; the empty password kept, the rest saved. */
+  k = http_save("ssid=&other=Cafe&password=cafepass1&f0=new.broker&f1=&f2=1883&f3=1");
+  run(2000U);
+  k = ev_find(0, OWLINK_PROV_EVENT_SAVED);
+  ASSERT_TRUE(k >= 0);
+  ASSERT_TRUE((k >= 0) && (ev_find(k, OWLINK_PROV_EVENT_VALUES) == (k + 1)));
+  ASSERT_STR(stored_value("mqtt"), "new.broker");
+  ASSERT_STR(stored_value("key"), "oldkey");
+  ASSERT_STR(stored_value("port"), "1883");
+  ASSERT_STR(stored_value("tls"), "1");
+  ASSERT_STR(owlink_prov_value(&s_prov, "mqtt"), "new.broker");
+
+  /* An Improv try after it: SAVED, no VALUES, the values as they were. */
+  run(31000U);
+  s_ev_n = 0;
+  to_active();
+  improv_wifi("Bar", "barpass12");
+  run(2000U);
+  ASSERT_TRUE(ev_find(0, OWLINK_PROV_EVENT_SAVED) >= 0);
+  ASSERT_EQ(count_events(OWLINK_PROV_EVENT_VALUES), 0);
+  ASSERT_STR(stored_value("mqtt"), "new.broker");
+
+  /* Save settings: the status page, VALUES, LINGER at least 5 s, the networks given back. */
+  run(31000U);
+  s_ev_n = 0;
+  to_active();
+  k = http_save("save=1&f0=x.local&f1=newkey&f2=&other=");
+  run(100U);
+  ASSERT_TRUE(reply_has(k, "Settings saved."));
+  ASSERT_EQ(prov_state(), OWLINK_PROV_LINGER);
+  ASSERT_EQ(count_events(OWLINK_PROV_EVENT_VALUES), 1);
+  ASSERT_EQ(s_ev[ev_find(0, OWLINK_PROV_EVENT_VALUES)].result, OWLINK_OK);
+  ASSERT_STR(stored_value("mqtt"), "x.local");
+  ASSERT_STR(stored_value("key"), "newkey");
+  ASSERT_STR(stored_value("port"), "");
+  ASSERT_STR(stored_value("tls"), "0");
+  run(4000U);
+  ASSERT_EQ(prov_state(), OWLINK_PROV_LINGER);
+  run(2000U);
+  ASSERT_EQ(prov_state(), OWLINK_PROV_OFF);
+  run(500U);
+  ASSERT_TRUE(mgr_state() != OWLINK_STATE_IDLE); /* given back and started */
+
+  /* Save settings refused: busy outside ACTIVE, and with the values unknown (the fields
+   * hidden then); no edit, no event. */
+  s_ev_n = 0;
+  to_active();
+  s_prov.values_known = false;
+  k = http_get("/");
+  run(300U);
+  ASSERT_FALSE(reply_has(k, "name=\"f0\""));
+  ASSERT_FALSE(reply_has(k, "Save settings"));
+  k = http_save("save=1&f0=y.local");
+  run(100U);
+  ASSERT_TRUE(reply_has(k, "Not saved: the list changed."));
+  ASSERT_EQ(count_events(OWLINK_PROV_EVENT_VALUES), 0);
+  ASSERT_STR(stored_value("mqtt"), "x.local");
+  ASSERT_TRUE(owlink_prov_value(&s_prov, "mqtt") == NULL);
+
+  /* A blank store: the values known and empty, the fields shown; the setup's list isn't from
+   * the store, so no Save settings, and one sent anyway is refused with no event. */
+  reset_all();
+  ASSERT_EQ(fields_setup(), OWLINK_OK);
+  run(200U);
+  to_active();
+  ASSERT_TRUE(s_prov.values_known);
+  k = http_get("/");
+  run(300U);
+  ASSERT_TRUE(reply_has(k, "name=\"f0\""));
+  ASSERT_FALSE(reply_has(k, "Save settings"));
+  s_ev_n = 0;
+  k = http_save("save=1&f0=y.local&f1=k");
+  run(100U);
+  ASSERT_TRUE(reply_has(k, "Not saved: the list changed."));
+  ASSERT_EQ(count_events(OWLINK_PROV_EVENT_VALUES), 0);
+  ASSERT_EQ(owlink_store_reload(&s_store, &s_check), OWLINK_ERR_NO_ENTRY);
+}
+#endif
+
+/*=======================================================================================
+ * V13 the saved networks on the page
+ *=======================================================================================*/
+
+static owlink_network_t s_three[3] = {{"Home", "homepass"}, {"Office", "officepass"},
+                                      {"Cafe", "cafepass1"}};
+
+static int net_post(const char *action, int i, uint32_t seq, uint32_t tok, bool confirm)
+{
+  static char body[160];
+
+  if (i < 0)
+  {
+    (void)snprintf(body, sizeof(body), "action=%s&tok=%lu%s", action, (unsigned long)tok,
+                   confirm ? "&confirm=1" : "");
+  }
+  else
+  {
+    (void)snprintf(body, sizeof(body), "action=%s&i=%d&seq=%lu&tok=%lu%s", action, i,
+                   (unsigned long)seq, (unsigned long)tok, confirm ? "&confirm=1" : "");
+  }
+  return http_post("/networks", body);
+}
+
+static uint32_t live_seq(void)
+{
+  return (s_prov.live >= 0) ? s_prov.own[s_prov.live].sequence : 0U;
+}
+
+static void test_V13_networks(void)
+{
+  uint32_t tok;
+  uint32_t seq;
+  int k;
+
+  reset_all();
+  store_prepare(s_three, 3U, NULL, 0U);
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  tok = s_prov.site.tok;
+  seq = live_seq();
+  ASSERT_EQ(s_prov.prev_count, 3);
+
+  /* The list with its buttons: no Up on the first, no Down on the last. */
+  k = http_get("/");
+  run(300U);
+  {
+    char row[400];
+
+    (void)snprintf(row, sizeof(row),
+                   "<li><form method=\"post\" action=\"/networks\"><span>Home</span>"
+                   "<input type=\"hidden\" name=\"i\" value=\"0\"><input type=\"hidden\" "
+                   "name=\"seq\" value=\"%lu\"><input type=\"hidden\" name=\"tok\" "
+                   "value=\"%lu\"><button name=\"action\" value=\"down\">Down</button>"
+                   "<button name=\"action\" value=\"forget\">Forget</button></form></li>",
+                   (unsigned long)seq, (unsigned long)tok);
+    ASSERT_TRUE(reply_has(k, row));
+  }
+  ASSERT_TRUE(reply_has(k, "value=\"clear\">"));
+
+  /* Down: 303 /, the store's order, NETWORKS OK, the manager given the new list. */
+  k = net_post("down", 0, seq, tok, false);
+  run(100U);
+  ASSERT_TRUE(reply_has(k, "303 See Other"));
+  ASSERT_EQ(owlink_store_reload(&s_store, &s_check), OWLINK_OK);
+  ASSERT_STR(s_check.networks[0].ssid, "Office");
+  ASSERT_STR(s_check.networks[1].ssid, "Home");
+  k = ev_find(0, OWLINK_PROV_EVENT_NETWORKS);
+  ASSERT_TRUE((k >= 0) && (s_ev[k].result == OWLINK_OK));
+  run(200U);
+  ASSERT_EQ(s_prov.mgr_list, s_prov.live);
+  ASSERT_FALSE(s_prov.mgr_unconfirmed);
+  ASSERT_EQ(prov_state(), OWLINK_PROV_ACTIVE);
+
+  /* A stale sequence: the list changed, NETWORKS ERR_STALE; a bad token: the list changed, no
+   * event; malformed fields: the form was malformed. */
+  s_ev_n = 0;
+  k = net_post("up", 1, seq, tok, false);
+  run(100U);
+  ASSERT_TRUE(reply_has(k, "Not saved: the list changed."));
+  ASSERT_EQ(s_ev[ev_find(0, OWLINK_PROV_EVENT_NETWORKS)].result, OWLINK_ERR_STALE);
+  seq = live_seq();
+  s_ev_n = 0;
+  k = net_post("up", 1, seq, tok + 1U, false);
+  run(100U);
+  ASSERT_TRUE(reply_has(k, "the list changed"));
+  ASSERT_EQ(count_events(OWLINK_PROV_EVENT_NETWORKS), 0);
+  {
+    static const char *const bodies[6] = {"action=up&i=1&seq=0&tok=%lu",
+                                          "action=up&i=256&seq=%lu&tok=%lu",
+                                          "action=up&i=00000000001&seq=%lu&tok=%lu",
+                                          "action=up&i=1&seq=%lu&tok=%lu&confirm=2",
+                                          "action=sideways&i=1&seq=%lu&tok=%lu",
+                                          "action=up&i=+1&seq=%lu&tok=%lu"};
+    char body[120];
+    size_t c;
+
+    for (c = 0U; c < 6U; c++)
+    {
+      if (c == 0U)
+      {
+        (void)snprintf(body, sizeof(body), bodies[c], (unsigned long)tok);
+      }
+      else
+      {
+        (void)snprintf(body, sizeof(body), bodies[c], (unsigned long)seq, (unsigned long)tok);
+      }
+      k = http_post("/networks", body);
+      run(100U);
+      ASSERT_TRUE(reply_has(k, "the form was malformed"));
+    }
+    /* A token with a sign: not the current one. */
+    (void)snprintf(body, sizeof(body), "action=up&i=1&seq=%lu&tok=+%lu", (unsigned long)seq,
+                   (unsigned long)tok);
+    k = http_post("/networks", body);
+    run(100U);
+    ASSERT_TRUE(reply_has(k, "the list changed"));
+    ASSERT_EQ(count_events(OWLINK_PROV_EVENT_NETWORKS), 0);
+  }
+
+  /* Down on the last: the edit's CONFIG, shown as the list changed; nothing switched. */
+  {
+    int8_t live = s_prov.live;
+
+    s_ev_n = 0;
+    k = net_post("down", 2, seq, tok, false);
+    run(100U);
+    ASSERT_TRUE(reply_has(k, "Not saved: the list changed."));
+    ASSERT_EQ(s_ev[ev_find(0, OWLINK_PROV_EVENT_NETWORKS)].result, OWLINK_ERR_CONFIG);
+    ASSERT_EQ(s_prov.live, live);
+  }
+
+  /* The manager holding the list that isn't live: the write goes into the live one. */
+  {
+    int8_t live = s_prov.live;
+    int8_t other = (int8_t)(1 - live);
+    static owlink_store_data_t held;
+
+    (void)memcpy(&held, &s_prov.own[other], sizeof(held));
+    s_prov.mgr_list = other;
+    k = net_post("down", 0, seq, tok, false);
+    run(100U);
+    ASSERT_TRUE(reply_has(k, "303 See Other"));
+    ASSERT_EQ(s_prov.live, live);
+    ASSERT_TRUE(memcmp(&held, &s_prov.own[other], sizeof(held)) == 0);
+    run(200U);
+    seq = live_seq();
+  }
+
+  /* Busy while the manager hasn't taken the last list: two actions routed in one poll, the
+   * second refused; a Connect behind them too. */
+  {
+    int b;
+    int c;
+
+    k = net_post("up", 1, seq, tok, false);
+    b = net_post("down", 0, seq, tok, false);
+    c = http_save("other=Cafe&password=cafepass1");
+    s_prov.req_next = (uint8_t)k; /* offered in this order: the action first */
+    step(50U);
+    ASSERT_TRUE(s_prov.mgr_unconfirmed);
+    run(100U);
+    ASSERT_TRUE(reply_has(k, "303 See Other"));
+    ASSERT_TRUE(reply_has(b, "Not saved: busy, try again."));
+    ASSERT_TRUE(reply_has(c, "Not tried: busy, try again."));
+    ASSERT_EQ(prov_state(), OWLINK_PROV_ACTIVE);
+    run(200U);
+  }
+
+  /* Forget one, then the last: a confirmation first, then the erase. */
+  seq = live_seq();
+  k = net_post("forget", 2, seq, tok, false);
+  run(300U);
+  ASSERT_EQ(s_prov.prev_count, 2);
+  seq = live_seq();
+  k = net_post("forget", 1, seq, tok, false);
+  run(300U);
+  ASSERT_EQ(s_prov.prev_count, 1);
+  seq = live_seq();
+  k = net_post("forget", 0, seq, tok, false);
+  run(100U);
+  ASSERT_TRUE(reply_has(k, "This erases every saved network, the configuration and the "
+                           "settings."));
+  ASSERT_TRUE(reply_has(k, "name=\"confirm\" value=\"1\""));
+  ASSERT_EQ(s_prov.prev_count, 1);
+  s_ev_n = 0;
+  k = net_post("forget", 0, seq, tok, true);
+  run(100U);
+  ASSERT_TRUE(reply_has(k, "303 See Other"));
+  ASSERT_EQ(owlink_store_reload(&s_store, &s_check), OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(s_prov.prev_count, 0);
+  ASSERT_TRUE(s_prov.prev_networks == NULL);
+  ASSERT_EQ(s_ev[ev_find(0, OWLINK_PROV_EVENT_NETWORKS)].result, OWLINK_OK);
+  /* Nothing to give back: no timeout; the setup's networks never shown again. */
+  k = http_get("/");
+  run(300U);
+  ASSERT_FALSE(reply_has(k, "Saved networks"));
+  ASSERT_FALSE(reply_has(k, "<span>Home</span>"));
+  s_prov.cfg.timeout_ms = 30000U; /* it would end within the next 31 s */
+  run(31000U);
+  ASSERT_EQ(prov_state(), OWLINK_PROV_ACTIVE);
+  s_prov.cfg.timeout_ms = 0U;
+
+  /* A new network joins, then clear: a confirmation, then the erase. */
+  improv_wifi("Bar", "barpass12");
+  run(2000U);
+  run(31000U);
+  to_active();
+  k = net_post("clear", -1, 0U, tok, false);
+  run(100U);
+  ASSERT_TRUE(reply_has(k, "value=\"clear\"><input type=\"hidden\" name=\"tok\""));
+  k = net_post("clear", -1, 0U, tok, true);
+  run(100U);
+  ASSERT_TRUE(reply_has(k, "303 See Other"));
+  ASSERT_EQ(s_prov.prev_count, 0);
+
+  /* A failed erase: the store failed, the live list read back from the store. */
+  reset_all();
+  store_prepare(s_three, 2U, NULL, 0U);
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  tok = s_prov.site.tok;
+  s_erase_fail = true;
+  {
+    int8_t live = s_prov.live;
+
+    k = net_post("clear", -1, 0U, tok, true);
+    run(100U);
+    ASSERT_TRUE(reply_has(k, "Not saved: the store failed."));
+    ASSERT_EQ(s_prov.prev_count, 2);
+    ASSERT_EQ(s_prov.live, live); /* the same record read back: nothing switched */
+  }
+  s_erase_fail = false;
+  run(200U);
+  /* An erase reported failed that erased all the same: nothing live, from the store. */
+  s_erase_lie_in = 2; /* the second, the current record's */
+  k = net_post("clear", -1, 0U, tok, true);
+  run(100U);
+  ASSERT_TRUE(reply_has(k, "Not saved: the store failed."));
+  ASSERT_EQ(s_prov.prev_count, 0);
+  ASSERT_TRUE(s_prov.live_stored);
+
+  /* Two tabs: Forget all, a new save; a stale Forget on the last (old sequence) erases nothing,
+   * a stale Forget all erases the newer list (by design). */
+  reset_all();
+  store_prepare(s_three, 1U, NULL, 0U);
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  tok = s_prov.site.tok;
+  seq = live_seq();
+  k = net_post("clear", -1, 0U, tok, true);
+  run(100U);
+  improv_wifi("Bar", "barpass12");
+  run(2000U);
+  run(31000U);
+  to_active();
+  s_ev_n = 0;
+  k = net_post("forget", 0, seq, tok, true);
+  run(100U);
+  ASSERT_TRUE(reply_has(k, "the list changed"));
+  ASSERT_EQ(s_ev[ev_find(0, OWLINK_PROV_EVENT_NETWORKS)].result, OWLINK_ERR_STALE);
+  ASSERT_EQ(owlink_store_reload(&s_store, &s_check), OWLINK_OK);
+  ASSERT_STR(s_check.networks[0].ssid, "Bar");
+  k = net_post("clear", -1, 0U, tok, true);
+  run(100U);
+  ASSERT_EQ(owlink_store_reload(&s_store, &s_check), OWLINK_ERR_NO_ENTRY);
+
+  /* The application saves behind the page: an action's stale sequence reloads it, the fresh
+   * list shown. */
+  reset_all();
+  store_prepare(s_three, 3U, NULL, 0U);
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  tok = s_prov.site.tok;
+  seq = live_seq();
+  ASSERT_EQ(owlink_store_save(&s_store, &s_three[2], NULL, 1U, NULL), OWLINK_OK);
+  k = net_post("down", 0, seq, tok, false);
+  run(100U);
+  ASSERT_TRUE(reply_has(k, "the list changed"));
+  ASSERT_EQ(s_prov.prev_count, 1);
+  ASSERT_STR(s_prov.prev_networks[0].ssid, "Cafe");
+  ASSERT_TRUE(s_prov.live_stored);
+  run(300U);
+  /* Then erases it: the list kept but no longer from the store; no buttons, and a Forget all
+   * refused with no event. */
+  ASSERT_EQ(owlink_store_erase(&s_store), OWLINK_OK);
+  k = net_post("forget", 0, live_seq(), tok, true);
+  run(100U);
+  ASSERT_TRUE(reply_has(k, "the list changed"));
+  ASSERT_EQ(s_prov.prev_count, 1);
+  ASSERT_FALSE(s_prov.live_stored);
+  run(300U);
+  k = http_get("/");
+  run(300U);
+  ASSERT_TRUE(reply_has(k, "<span>Cafe</span>"));
+  ASSERT_FALSE(reply_has(k, "value=\"forget\""));
+  s_ev_n = 0;
+  k = net_post("clear", -1, 0U, tok, true);
+  run(100U);
+  ASSERT_TRUE(reply_has(k, "the list changed"));
+  ASSERT_EQ(count_events(OWLINK_PROV_EVENT_NETWORKS), 0);
+
+  /* The setup's list (not from the store): names only, the limit shown and "and K more";
+   * POST /networks refused with no event. */
+  reset_all();
+  {
+    owlink_network_t five[5] = {{"A", NULL}, {"B", NULL}, {"C", NULL}, {"D", NULL}, {"E", NULL}};
+    size_t more = 5U - OWLINK_STORE_NETWORKS_MAX;
+    char text[40];
+
+    s_port = mgr_port();
+    ASSERT_EQ(owlink_init_networks_bssid(&s_mgr, &s_port, &s_cfg, five, NULL, 5U), OWLINK_OK);
+    ASSERT_EQ(owlink_set_lock(&s_mgr, mp_lock, NULL), OWLINK_OK);
+    ASSERT_EQ(owlink_start(&s_mgr), OWLINK_OK);
+    (void)memset(&s_setup, 0, sizeof(s_setup));
+    s_setup.m = &s_mgr;
+    s_setup.port = &s_port;
+    s_setup.config = &s_cfg;
+    s_setup.networks = five;
+    s_setup.count = 5U;
+    s_setup.prov_port = &s_pport;
+    s_setup.serial = &s_serial;
+    s_setup.cfg = &s_pcfg;
+    ASSERT_EQ(owlink_prov_init(&s_prov, &s_setup), OWLINK_OK);
+    ASSERT_EQ(owlink_prov_set_event_cb(&s_prov, ev_cb, NULL), OWLINK_OK);
+    run(200U);
+    to_active();
+    k = http_get("/");
+    run(300U);
+    (void)snprintf(text, sizeof(text), "<li class=\"m\">and %u more</li>", (unsigned int)more);
+    ASSERT_TRUE(reply_has(k, text));
+    ASSERT_TRUE(reply_has(k, "<li><span>A</span></li>"));
+    ASSERT_FALSE(reply_has(k, "value=\"forget\""));
+    s_ev_n = 0;
+    k = net_post("clear", -1, 0U, s_prov.site.tok, true);
+    run(100U);
+    ASSERT_TRUE(reply_has(k, "the list changed"));
+    ASSERT_EQ(count_events(OWLINK_PROV_EVENT_NETWORKS), 0);
+    ASSERT_EQ(s_prov.prev_count, 5);
+  }
+}
+
+/*=======================================================================================
+ * V14 the page's looks and texts
+ *=======================================================================================*/
+
+static void test_V14_customisation(void)
+{
+  static const char *const texts[11] = {"de", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                                        NULL, "Verbinden <jetzt>"};
+  static char big[300];
+  int k;
+  size_t c;
+
+  /* Init's checks. */
+  (void)memset(big, 'x', sizeof(big) - 1U);
+  big[sizeof(big) - 1U] = '\0';
+  for (c = 0U; c < 9U; c++)
+  {
+    reset_all();
+    if (c == 0U)
+    {
+      s_pcfg.page_title = "0123456789012345678901234567890123456789012345678";
+    }
+    else if (c == 1U)
+    {
+      s_pcfg.accent = "red;}";
+    }
+    else if (c == 2U)
+    {
+      s_pcfg.accent_dark = "0123456789012345678901234";
+    }
+    else if (c == 3U)
+    {
+      s_pcfg.accent = "";
+    }
+    else if (c == 4U)
+    {
+      s_pcfg.logo_svg = "<svg></sv>";
+    }
+    else if (c == 5U)
+    {
+      s_pcfg.logo_svg = "<svg><SCRIPT>x</SCRIPT></svg>";
+    }
+    else if (c == 6U)
+    {
+      s_pcfg.text_count = (uint8_t)OWLINK_PROV_TEXT_COUNT + 1U;
+      s_pcfg.text = texts;
+    }
+    else if (c == 7U)
+    {
+      s_pcfg.text_count = 1U;
+      s_pcfg.text = NULL;
+    }
+    else
+    {
+      static const char *one[1];
+
+      one[0] = big;
+      s_pcfg.text = one;
+      s_pcfg.text_count = 1U;
+    }
+    ASSERT_EQ(prov_setup(1U, false), OWLINK_ERR_CONFIG);
+  }
+
+  /* A title, accents, a logo and texts: escaped (the logo as given), NULL entries English. */
+  reset_all();
+  s_pcfg.page_title = "Lamp & co";
+  s_pcfg.accent = "#e11d48";
+  s_pcfg.accent_dark = "rgb(251, 113, 133)";
+  s_pcfg.logo_svg = "<svg viewBox=\"0 0 1 1\"></svg>";
+  s_pcfg.text = texts;
+  s_pcfg.text_count = 11U;
+  ASSERT_EQ(prov_setup(1U, false), OWLINK_OK);
+  run(200U);
+  to_active();
+  k = http_get("/");
+  run(300U);
+  ASSERT_TRUE(reply_has(k, "<html lang=\"de\">"));
+  ASSERT_TRUE(reply_has(k, "<title>Lamp &amp; co</title>"));
+  ASSERT_TRUE(reply_has(k, "--a:#e11d48;"));
+  ASSERT_TRUE(reply_has(k, "--a:rgb(251, 113, 133);"));
+  ASSERT_TRUE(reply_has(k, "<div class=\"logo\"><svg viewBox=\"0 0 1 1\"></svg></div>"
+                           "<h1>Lamp &amp; co</h1>"));
+  ASSERT_TRUE(reply_has(k, "<button>Verbinden &lt;jetzt&gt;</button>"));
+  ASSERT_TRUE(reply_has(k, "Scan again"));
+}
+
+/*=======================================================================================
+ * V17 one request buffer for the connections
+ *=======================================================================================*/
+
+static void test_V17_request_buffer(void)
+{
+  int a;
+  int b;
+  int c;
+
+  reset_all();
+  ASSERT_EQ(prov_setup(1U, false), OWLINK_OK);
+  run(200U);
+  to_active();
+
+  /* Two complete requests: both read one after the other in one poll. */
+  a = http_get("/status");
+  b = http_get("/scan");
+  step(50U);
+  ASSERT_TRUE(reply_has(a, "200 OK"));
+  ASSERT_TRUE(reply_has(b, "303 See Other"));
+
+  ASSERT_EQ(s_prov.req_slot, -1);
+
+  /* An idle connection never holds the buffer; another is served; the idle one 400 at 10 s. */
+  a = http_connect("");
+  step(50U);
+  b = http_get("/status");
+  step(50U);
+  ASSERT_TRUE(reply_has(b, "200 OK"));
+  ASSERT_EQ(s_prov.req_slot, -1);
+  run(9700U);
+  ASSERT_EQ(s_ns[a].tx_len, 0U);
+  run(300U);
+  ASSERT_TRUE(reply_has(a, "400 Bad Request"));
+
+  /* A staller holds it: a request waiting behind it (over 10 s from its accept) is served once
+   * the staller's 5 s end in a 400. */
+  a = http_connect("");
+  run(8000U);
+  b = http_connect("GET /status HTTP/1.1\r\nHost: 192.168.4.1\r\n");
+  step(50U);
+  ASSERT_EQ(s_prov.req_slot, b);
+  http_more(a, "GET /status HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n");
+  run(4000U);
+  ASSERT_EQ(s_ns[a].tx_len, 0U);
+  run(1200U);
+  ASSERT_TRUE(reply_has(b, "400 Bad Request"));
+  ASSERT_TRUE(reply_has(a, "200 OK"));
+
+  /* A partial request whose connection ends frees the buffer for the next one. */
+  a = http_connect("GET /sta");
+  step(50U);
+  ASSERT_EQ(s_prov.req_slot, a);
+  s_ns[a].reset = true;
+  c = http_get("/status");
+  step(50U);
+  step(50U);
+  ASSERT_TRUE(reply_has(c, "200 OK"));
+
+  /* A stop and a start while a connection holds it: given back. */
+  a = http_connect("GET /sta");
+  step(50U);
+  ASSERT_EQ(s_prov.req_slot, a);
+  ASSERT_EQ(owlink_prov_stop(&s_prov), OWLINK_OK);
+  run(200U);
+  ASSERT_EQ(s_prov.req_slot, -1);
+  to_active();
+  c = http_get("/status");
+  run(100U);
+  ASSERT_TRUE(reply_has(c, "200 OK"));
+
+  /* The 5 s count from the first byte, not from the accept: quiet 4 s, then a slow request. */
+  a = http_connect("");
+  run(4000U);
+  http_more(a, "GET /status HTTP/1.1\r\n");
+  run(2000U);
+  ASSERT_EQ(s_ns[a].tx_len, 0U);
+  http_more(a, "Host: 192.168.4.1\r\n\r\n");
+  run(100U);
+  ASSERT_TRUE(reply_has(a, "200 OK"));
+}
+
+#if defined(OWLINK_TEST_VARIANT) && (OWLINK_TEST_VARIANT == 15)
+/*=======================================================================================
+ * V15 no fields, no editing, 2 networks: one list buffer
+ *=======================================================================================*/
+
+static void test_V15_small(void)
+{
+  static const owlink_prov_field_t one[1] = {{"mqtt", NULL, OWLINK_PROV_FIELD_TEXT, 20U, false,
+                                             NULL}};
+  owlink_network_t two[2] = {{"Home", "homepass"}, {"Office", "officepass"}};
+  int k;
+
+  ASSERT_EQ(OWLINK_PROV_LISTS, 1);
+  /* Fields refused: there is no room for any. */
+  reset_all();
+  s_pcfg.fields = one;
+  s_pcfg.field_count = 1U;
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_ERR_CONFIG);
+
+  /* The stored list by name only, no fields, no Save settings; POST /networks not found. */
+  reset_all();
+  store_prepare(two, 2U, NULL, 0U);
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  k = http_get("/");
+  run(300U);
+  ASSERT_TRUE(reply_has(k, "<li><span>Home</span></li><li><span>Office</span></li>"));
+  ASSERT_FALSE(reply_has(k, "value=\"forget\""));
+  ASSERT_FALSE(reply_has(k, "Save settings"));
+  ASSERT_FALSE(reply_has(k, "name=\"f0\""));
+  k = http_post("/networks", "action=clear&tok=1&confirm=1");
+  run(100U);
+  ASSERT_TRUE(reply_has(k, "404 Not Found"));
+  ASSERT_EQ(count_events(OWLINK_PROV_EVENT_NETWORKS), 0);
+
+  /* A join: its edit into the live buffer, the one there is; the limit 2 drops the last. */
+  improv_wifi("Cafe", "cafepass1");
+  run(2000U);
+  ASSERT_TRUE(ev_find(0, OWLINK_PROV_EVENT_SAVED) >= 0);
+  ASSERT_EQ(owlink_store_reload(&s_store, &s_check), OWLINK_OK);
+  ASSERT_EQ(s_check.count, 2);
+  ASSERT_STR(s_check.networks[0].ssid, "Cafe");
+  ASSERT_STR(s_check.networks[1].ssid, "Home");
+  ASSERT_EQ(s_prov.live, 0);
+  ASSERT_EQ(s_prov.prev_count, 2);
+
+  /* Its failure (the store refusing to erase): the candidate alone is live. */
+  run(31000U);
+  s_ev_n = 0;
+  to_active();
+  s_erase_fail = true;
+  improv_wifi("Bar", "barpass12");
+  run(2000U);
+  k = ev_find(0, OWLINK_PROV_EVENT_CONNECTED);
+  ASSERT_TRUE((k >= 0) && (s_ev[k].result == OWLINK_ERR_STORAGE));
+  ASSERT_EQ(s_prov.prev_count, 1);
+  ASSERT_STR(s_prov.prev_networks[0].ssid, "Bar");
+  s_erase_fail = false;
+}
+#endif
+
+#if defined(OWLINK_TEST_VARIANT) && (OWLINK_TEST_VARIANT == 16)
+/*=======================================================================================
+ * V16 the UNO R4 WiFi's defaults: 2 networks, editing, no fields
+ *=======================================================================================*/
+
+static void test_V16_unor4(void)
+{
+  owlink_network_t two[2] = {{"Home", "homepass"}, {"Office", "officepass"}};
+  uint32_t tok;
+  int k;
+
+  ASSERT_EQ(OWLINK_PROV_LISTS, 2);
+  reset_all();
+  store_prepare(two, 2U, NULL, 0U);
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  tok = s_prov.site.tok;
+  k = http_get("/");
+  run(300U);
+  ASSERT_TRUE(reply_has(k, "value=\"down\">Down</button><button name=\"action\" "
+                           "value=\"forget\">Forget</button></form></li><li>"));
+  ASSERT_TRUE(reply_has(k, "value=\"up\">Up</button><button name=\"action\" "
+                           "value=\"forget\">Forget</button></form></li></ul>"));
+  ASSERT_FALSE(reply_has(k, "name=\"f0\""));
+
+  /* Up and Down: a swap. */
+  k = net_post("up", 1, live_seq(), tok, false);
+  run(300U);
+  ASSERT_TRUE(reply_has(k, "303 See Other"));
+  ASSERT_EQ(owlink_store_reload(&s_store, &s_check), OWLINK_OK);
+  ASSERT_STR(s_check.networks[0].ssid, "Office");
+  ASSERT_STR(s_check.networks[1].ssid, "Home");
+  k = net_post("down", 0, live_seq(), tok, false);
+  run(300U);
+  ASSERT_EQ(owlink_store_reload(&s_store, &s_check), OWLINK_OK);
+  ASSERT_STR(s_check.networks[0].ssid, "Home");
+  ASSERT_STR(s_check.networks[1].ssid, "Office");
+
+  /* A third network joins: first, the last dropped. */
+  improv_wifi("Cafe", "cafepass1");
+  run(2000U);
+  ASSERT_EQ(owlink_store_reload(&s_store, &s_check), OWLINK_OK);
+  ASSERT_EQ(s_check.count, 2);
+  ASSERT_STR(s_check.networks[0].ssid, "Cafe");
+  ASSERT_STR(s_check.networks[1].ssid, "Home");
+}
+#endif
+
 int main(void)
 {
   printf("OpenWiFiLink provisioning tests\n");
+#if defined(OWLINK_TEST_VARIANT)
+  {
+    /* Built with the variant's switches, not run (they assume the defaults). */
+    static void (*const built[])(void) = {
+        test_V01_sessions, test_V02_joins,  test_V03_fails,  test_V04_access_point,
+        test_V05_scan,     test_V06_http,   test_V07_dns,    test_V08_dhcp,
+        test_V09_improv,   test_V10_results, test_V11_ring,  test_V01b_sessions,
+        test_V02b_joins,   test_V03b_fails, test_V03c_retries, test_V04b_access_point,
+        test_V04c_channel, test_V05b_scan,  test_V06b_http,  test_V09b_improv,
+        test_V10b_lock,    test_V06c_bytes, test_V13_networks, test_V14_customisation,
+        test_V17_request_buffer};
+
+    (void)built;
+  }
+#if OWLINK_TEST_VARIANT == 15
+  RUN(test_V15_small);
+#else
+  RUN(test_V16_unor4);
+#endif
+#else
   RUN(test_V01_sessions);
   RUN(test_V02_joins);
   RUN(test_V03_fails);
@@ -4572,6 +5656,11 @@ int main(void)
   RUN(test_V09b_improv);
   RUN(test_V10b_lock);
   RUN(test_V06c_bytes);
+  RUN(test_V12_fields);
+  RUN(test_V13_networks);
+  RUN(test_V14_customisation);
+  RUN(test_V17_request_buffer);
+#endif
   printf("%d tests, %d asserts, %d failures\n", s_tests_run, s_asserts, s_tests_fail);
   return (s_tests_fail == 0) ? 0 : 1;
 }

@@ -1,7 +1,7 @@
 /**
  * @file owlink_prov.c
- * @brief The provisioning handler: sessions, tries, the manager's requests, the store's merge,
- *        the scan list, the setup page, DNS, DHCP and Improv.
+ * @brief The provisioning handler: sessions, tries, the manager's requests, the handler's lists
+ *        and the store's edits, the scan list, the setup page, DNS, DHCP and Improv.
  *
  * docs/provisioning.md describes the rules this file follows: the owed requests and readings,
  * what "stopped" means, sessions and tries, and each way in.
@@ -33,9 +33,19 @@
 
 /* A connection slot's states. */
 #define SLOT_FREE 0U
-#define SLOT_READ 1U
+#define SLOT_READ 1U /* reading into the one request buffer */
 #define SLOT_SEND 2U
 #define SLOT_ENDING 3U
+#define SLOT_WAIT 4U /* accepted, nothing read, no buffer */
+
+/* The list the manager was last given, besides an own index. */
+#define LIST_NONE (-1)
+#define LIST_CAND (-2)
+#define LIST_OTHER (-3) /* the setup's, or the application's */
+
+/* A write marked at routing (besides OWLINK_WEB_ACT_*). */
+#define ACT_NONE 0U
+#define ACT_SAVE 9U
 
 /* Improv's queued packets. */
 #define OUT_STATE 1U
@@ -46,9 +56,10 @@
 
 /* A network received: accepted, or why not. */
 #define NET_OK 0U
-#define NET_BUSY 1U
+#define NET_BUSY 1U /* a session stopping, a try, a linger, a change pending */
 #define NET_BAD 2U
 #define NET_OPEN 3U
+#define NET_WAIT 4U /* the manager hasn't taken the last list yet */
 
 #define OWLINK_PROV_IMPROV_TRY_MS 28000U /* inside the Improv client's 30 s wait */
 #define OWLINK_PROV_REQUEST_MS 5000U     /* a request's, and a response's, limit */
@@ -60,6 +71,8 @@
 #define OWLINK_PROV_IDLE_MS 1000U        /* OFF with nothing to do */
 #define OWLINK_PROV_IMPROV_MS 250U       /* the most wait while Improv listens */
 #define OWLINK_PROV_LINGER_MOVED_MS 30000U /* the linger once the access point changed channel */
+#define OWLINK_PROV_IDLE_CONN_MS 10000U /* a connection that sends nothing */
+#define OWLINK_PROV_SETTINGS_MS 5000U  /* the least linger after Save settings */
 #define OWLINK_PROV_CHUNK 256U
 #define OWLINK_PROV_TRY_RETRIES 3U /* passing failures left to the manager's backoff, at most */
 
@@ -77,9 +90,9 @@ static const char owlink_prov_default_name[] = "OpenWiFiLink";
 #endif
 #define PROV_TRACE(...) ((void)OWLINK_DEBUG_PRINTF(__VA_ARGS__))
 static const char *const prov_state_names[] = {"OFF", "STOPPING", "ACTIVE", "TRYING", "LINGER"};
-static const char *const prov_page_names[] = {"none",    "setup",   "status", "final",
-                                              "refused", "303 /status", "303 /", "302 portal",
-                                              "400",     "404"};
+static const char *const prov_page_names[] = {"none",    "setup",       "status", "final",
+                                              "refused", "303 /status", "303 /",  "302 portal",
+                                              "400",     "404",         "confirm"};
 #else
 #define PROV_TRACE(...) ((void)0)
 #endif
@@ -153,6 +166,27 @@ static void prov_event_init(owlink_prov_event_t *e, owlink_prov_event_id_t id)
  * The manager: owed requests and readings
  *-------------------------------------------------------------------------------------*/
 
+/* Which list @p networks is: an own index, LIST_CAND or LIST_OTHER. */
+static int8_t prov_list_of(const owlink_prov_t *p, const owlink_network_t *networks)
+{
+  int8_t which = LIST_OTHER;
+  uint8_t k;
+
+  for (k = 0U; k < (uint8_t)OWLINK_PROV_LISTS; k++)
+  {
+    if (networks == p->own[k].networks)
+    {
+      which = (int8_t)k;
+    }
+  }
+  if ((networks == &p->cand[0].net) || (networks == &p->cand[1].net))
+  {
+    which = LIST_CAND;
+  }
+
+  return which;
+}
+
 /* Issue what is owed, in order, until one meets a lock that refuses (retried at a later poll). */
 static void prov_issue(owlink_prov_t *p)
 {
@@ -199,6 +233,11 @@ static void prov_issue(owlink_prov_t *p)
 
     if ((result == OWLINK_OK) || (result == OWLINK_ERR_UNLOCK))
     {
+      if ((r->op == OP_SET) || (r->op == OP_INIT))
+      {
+        p->mgr_list = prov_list_of(p, r->networks);
+        p->mgr_unconfirmed = true; /* until a reading shows the change taken */
+      }
       p->owed_at++;
     }
     else if (result == OWLINK_ERR_LOCK)
@@ -303,10 +342,23 @@ static void prov_intent_give_back(owlink_prov_t *p)
 
 static void prov_intent_switch(owlink_prov_t *p)
 {
-  prov_req(&p->owed[0], OP_SET, p->own.networks, p->own.bssids, p->own.count);
+  prov_req(&p->owed[0], OP_SET, p->prev_networks, p->prev_bssids, p->prev_count);
   prov_req(&p->owed[1], OP_WAKE, NULL, NULL, 0U);
   prov_intent(p, INTENT_SWITCH, 2U);
 }
+
+#if OWLINK_PROV_NETWORK_EDIT || (OWLINK_PROV_FIELDS_MAX > 0)
+/* In a session, a new live list given to the stopped manager: a stop first, so one not taken yet
+ * stays ahead and "stopped" still holds once all is taken. */
+static void prov_intent_stop_set(owlink_prov_t *p)
+{
+  prov_req(&p->owed[0], OP_STOP, NULL, NULL, 0U);
+  prov_req(&p->owed[1], OP_WAKE, NULL, NULL, 0U);
+  prov_req(&p->owed[2], OP_SET, p->prev_networks, p->prev_bssids, p->prev_count);
+  prov_req(&p->owed[3], OP_WAKE, NULL, NULL, 0U);
+  prov_intent(p, INTENT_STOP, 4U);
+}
+#endif
 
 /* The manager's status: a reading (OK, ERR_UNLOCK), or none this poll (ERR_LOCK). */
 static void prov_read(owlink_prov_t *p)
@@ -338,6 +390,16 @@ static void prov_read(owlink_prov_t *p)
       p->mgr_raw = st.last_raw;
     }
   }
+  if (p->reading_ok && !p->mgr_ncp)
+  {
+    p->mgr_unconfirmed = false; /* the list last given is the manager's own now */
+  }
+}
+
+/* Busy for a new list: something owed, or the last list not yet taken by the manager. */
+static bool prov_waiting(const owlink_prov_t *p)
+{
+  return prov_owed(p) || p->mgr_unconfirmed;
 }
 
 /* Stopped: nothing owed, the last intent a stop, and this poll's reading IDLE. */
@@ -431,8 +493,11 @@ static void prov_slots_reset(owlink_prov_t *p)
   for (i = 0U; i < OWLINK_PROV_WEB_SLOTS; i++)
   {
     p->slots[i].state = SLOT_FREE;
+    p->slots[i].list = -1;
+    p->slots[i].act = ACT_NONE;
   }
   p->final_slot = -1;
+  p->req_slot = -1;
 }
 
 static void prov_ap_down(owlink_prov_t *p)
@@ -517,6 +582,196 @@ static bool prov_ap_up(owlink_prov_t *p)
 }
 
 /*---------------------------------------------------------------------------------------
+ * The handler's lists and values
+ *-------------------------------------------------------------------------------------*/
+
+static void prov_slot_end(owlink_prov_t *p, uint8_t i, uint32_t now);
+
+static bool prov_store_open(const owlink_prov_t *p)
+{
+  return (p->store != NULL) && p->store->opened;
+}
+
+/* Own list @p k live: given back and shown. */
+static void prov_make_live(owlink_prov_t *p, uint8_t k, bool stored)
+{
+  p->live = (int8_t)k;
+  p->live_stored = stored;
+  p->prev_networks = p->own[k].networks;
+  p->prev_bssids = p->own[k].bssids;
+  p->prev_count = p->own[k].count;
+}
+
+#if OWLINK_PROV_NETWORK_EDIT
+/* Nothing live: after an erase; the setup's networks never come back (they were erased). */
+static void prov_make_empty(owlink_prov_t *p, bool stored)
+{
+  p->live = -1;
+  p->live_stored = stored;
+  p->prev_networks = NULL;
+  p->prev_bssids = NULL;
+  p->prev_count = 0U;
+}
+#endif
+
+/* An own list a write may fill: never the manager's; the one that isn't live first, else the live
+ * one when @p live_ok (a store edit leaves it untouched on failure). -1: none. */
+static int8_t prov_free_list(const owlink_prov_t *p, bool live_ok)
+{
+  int8_t found = -1;
+  uint8_t k;
+
+  for (k = 0U; (k < (uint8_t)OWLINK_PROV_LISTS) && (found < 0); k++)
+  {
+    if (((int8_t)k != p->mgr_list) && ((int8_t)k != p->live))
+    {
+      found = (int8_t)k;
+    }
+  }
+  if ((found < 0) && live_ok && (p->live >= 0) && (p->live != p->mgr_list))
+  {
+    found = p->live;
+  }
+
+  return found;
+}
+
+/* The slots still sending a page that reads own list @p k (-1: none), or with @p values the live
+ * values, closed: their page is stale and the browser loads it again. */
+static void prov_close_pages(owlink_prov_t *p, int8_t k, bool values, uint32_t now)
+{
+  uint8_t i;
+
+  for (i = 0U; i < OWLINK_PROV_WEB_SLOTS; i++)
+  {
+    const owlink_prov_slot_t *s = &p->slots[i];
+
+    if ((s->state == SLOT_SEND) &&
+        (((k >= 0) && (s->list == k)) ||
+         (values && (s->page.kind == OWLINK_WEB_PAGE_SETUP) &&
+          ((s->page.flags & OWLINK_WEB_F_FIELDS) != 0U))))
+    {
+      PROV_TRACE("PROV web %u: closed, its page is stale\n", (unsigned)i);
+      prov_slot_end(p, i, now);
+    }
+  }
+}
+
+#if OWLINK_PROV_FIELDS_MAX > 0
+/* Each field's live value, as the pages show it. */
+static void prov_values_refresh(owlink_prov_t *p)
+{
+  uint8_t i;
+
+  for (i = 0U; i < OWLINK_PROV_FIELDS_MAX; i++)
+  {
+    p->site.values[i] = (p->values_known && (i < p->cfg.field_count))
+                            ? owlink_store_value(&p->values, p->field_keys[i])
+                            : NULL;
+  }
+}
+
+/* The live values read from the store (pages reading them closed first): OK and NO_ENTRY make
+ * them known, a failed read unknown. */
+static void prov_values_read(owlink_prov_t *p, uint32_t now)
+{
+  owlink_result_t r;
+
+  prov_close_pages(p, -1, true, now);
+  r = owlink_store_read_values(p->store, &p->values);
+  p->values_known = (r == OWLINK_OK) || (r == OWLINK_ERR_NO_ENTRY);
+  prov_values_refresh(p);
+}
+
+#if OWLINK_PROV_NETWORK_EDIT
+/* No values, known: after an erase, or a reload that found nothing. */
+static void prov_values_clear(owlink_prov_t *p, uint32_t now)
+{
+  prov_close_pages(p, -1, true, now);
+  (void)memset(&p->values, 0, sizeof(p->values));
+  p->values_known = true;
+  prov_values_refresh(p);
+}
+#endif
+
+/* The edit's values: each field's, but an empty password's (the stored one stays). */
+static uint8_t prov_fields_set(const owlink_prov_t *p, owlink_store_value_t *set)
+{
+  uint8_t n = 0U;
+  uint8_t i;
+
+  for (i = 0U; i < p->cfg.field_count; i++)
+  {
+    if ((p->cfg.fields[i].type != OWLINK_PROV_FIELD_PASSWORD) || (p->try_values[i][0] != '\0'))
+    {
+      set[n].key = p->field_keys[i];
+      set[n].value = p->try_values[i];
+      n++;
+    }
+  }
+
+  return n;
+}
+#endif
+
+#if OWLINK_PROV_NETWORK_EDIT || (OWLINK_PROV_FIELDS_MAX > 0)
+/* In ACTIVE, a new live list with networks given to the stopped manager at once. */
+static void prov_give_live(owlink_prov_t *p)
+{
+  if ((p->state == OWLINK_PROV_ACTIVE) && (p->prev_count > 0U))
+  {
+    prov_intent_stop_set(p);
+  }
+}
+#endif
+
+#if OWLINK_PROV_NETWORK_EDIT
+/* After a refusal (STALE, a failed erase): the store read again into an own list that is neither
+ * live nor the manager's. OK, with another sequence, makes it live (given to the manager, the
+ * values read); NO_ENTRY leaves nothing live with @p empty, else the live list not from the
+ * store; a failure or no such list changes nothing. */
+static void prov_reload_live(owlink_prov_t *p, bool empty, uint32_t now)
+{
+  int8_t k = prov_free_list(p, false);
+
+  if (k >= 0)
+  {
+    owlink_result_t r;
+
+    prov_close_pages(p, k, false, now);
+    r = owlink_store_reload(p->store, &p->own[k]);
+    if ((r == OWLINK_OK) &&
+        ((p->live < 0) || !p->live_stored || (p->own[k].sequence != p->own[p->live].sequence)))
+    {
+      prov_make_live(p, (uint8_t)k, true);
+      prov_give_live(p);
+#if OWLINK_PROV_FIELDS_MAX > 0
+      prov_values_read(p, now);
+#endif
+    }
+    else if (r == OWLINK_ERR_NO_ENTRY)
+    {
+      if (empty)
+      {
+        prov_make_empty(p, true);
+      }
+      else
+      {
+        p->live_stored = false;
+      }
+#if OWLINK_PROV_FIELDS_MAX > 0
+      prov_values_clear(p, now);
+#endif
+    }
+    else
+    {
+      /* A failure, or the same record: nothing changes. */
+    }
+  }
+}
+#endif
+
+/*---------------------------------------------------------------------------------------
  * Sessions and tries
  *-------------------------------------------------------------------------------------*/
 
@@ -568,13 +823,15 @@ static void prov_fail_event(owlink_prov_t *p, owlink_prov_fail_t fail, owlink_re
   p->st.fail_reason = (fail == OWLINK_PROV_FAIL_JOIN) ? p->mgr_reason : OWLINK_REASON_NONE;
   p->st.fail_raw = (fail == OWLINK_PROV_FAIL_JOIN) ? p->mgr_raw : 0;
   p->outcome = OWLINK_WEB_OUT_FAILED;
+  p->why = NULL;
+  p->why_id = 0U;
   if (fail == OWLINK_PROV_FAIL_JOIN)
   {
     p->why = owlink_reason_name(p->mgr_reason);
   }
   else if (fail == OWLINK_PROV_FAIL_TIMEOUT)
   {
-    p->why = "not joined in time";
+    p->why_id = (uint8_t)OWLINK_PROV_TEXT_TIMEOUT;
   }
   else if (fail == OWLINK_PROV_FAIL_REFUSED)
   {
@@ -582,7 +839,7 @@ static void prov_fail_event(owlink_prov_t *p, owlink_prov_fail_t fail, owlink_re
   }
   else
   {
-    p->why = "setup ended";
+    p->why_id = (uint8_t)OWLINK_PROV_TEXT_ENDED;
   }
   prov_event_init(&e, OWLINK_PROV_EVENT_FAILED);
   e.ssid = p->st.ssid;
@@ -622,66 +879,62 @@ static void prov_session_end(owlink_prov_t *p, owlink_result_t result)
   prov_emit(p, &e);
 }
 
-/* The candidate becomes the handler's list (no store, or a save or reload that failed). */
-static void prov_own_candidate(owlink_prov_t *p)
-{
-  const owlink_prov_cand_t *c = &p->cand[p->cand_cur];
-
-  (void)owlink_store_data_fill(&p->own, &c->net, &c->bssid, 1U, NULL);
-}
-
-/* The store read again, the candidate saved first with the stored networks and configuration,
- * then read back: the event's id and *saved, *store_result set. */
-static owlink_prov_event_id_t prov_save(owlink_prov_t *p, bool *saved, owlink_result_t *result)
+/* The join saved: an edit putting the candidate first (with the page's values when its fields
+ * were decoded) into an own list the manager doesn't hold; when it fails, the candidate alone
+ * is live, as 0.15.0. The event's id, and *saved and *result, set. */
+static owlink_prov_event_id_t prov_save(owlink_prov_t *p, bool *saved, owlink_result_t *result,
+                                        uint32_t now)
 {
   const owlink_prov_cand_t *c = &p->cand[p->cand_cur];
   owlink_prov_event_id_t id = OWLINK_PROV_EVENT_CONNECTED;
   owlink_result_t r = OWLINK_OK;
+  int8_t k = prov_free_list(p, true);
 
   *saved = false;
+  if (k < 0)
+  {
+    k = 0; /* not reached: at a join the manager holds the candidate, not an own list */
+  }
+  prov_close_pages(p, k, true, now); /* a page shows fields only with fields */
   if (p->store != NULL)
   {
-    r = owlink_store_reload(p->store, &p->own);
-    if ((r == OWLINK_OK) || (r == OWLINK_ERR_NO_ENTRY))
-    {
-      size_t n = 1U;
-      size_t i;
-      const owlink_config_t *cfg = ((r == OWLINK_OK) && p->own.has_config) ? &p->own.config : NULL;
+    owlink_store_edit_t e;
+#if OWLINK_PROV_FIELDS_MAX > 0
+    owlink_store_value_t set[OWLINK_PROV_FIELDS_MAX];
+#endif
 
-      p->merged[0] = c->net;
-      (void)memset(&p->merged_pins[0], 0, sizeof(p->merged_pins[0]));
-      for (i = 0U; (i < p->own.count) && (n < OWLINK_STORE_NETWORKS_MAX); i++)
-      {
-        if (strcmp(p->own.networks[i].ssid, c->ssid) != 0)
-        {
-          p->merged[n] = p->own.networks[i];
-          p->merged_pins[n] = p->own.bssids[i];
-          n++;
-        }
-      }
-      r = owlink_store_save(p->store, p->merged, p->merged_pins, n, cfg);
-      if (r == OWLINK_OK)
-      {
-        *saved = true;
-        id = OWLINK_PROV_EVENT_SAVED;
-        if (owlink_store_reload(p->store, &p->own) != OWLINK_OK)
-        {
-          prov_own_candidate(p); /* stored, and loaded at the next boot */
-        }
-      }
-      else
-      {
-        prov_own_candidate(p);
-      }
-    }
-    else
+    (void)memset(&e, 0, sizeof(e));
+    e.op = OWLINK_STORE_EDIT_FIRST;
+    e.net = &c->net;
+    e.bssid = &c->bssid;
+#if OWLINK_PROV_FIELDS_MAX > 0
+    if (p->try_fields)
     {
-      prov_own_candidate(p);
+      e.set_count = prov_fields_set(p, set);
+      e.set = set;
+      e.keep = p->field_keys;
+      e.keep_count = p->cfg.field_count;
+      e.make_room = true;
+    }
+    r = owlink_store_edit(p->store, &e, &p->own[k], &p->values);
+#else
+    r = owlink_store_edit(p->store, &e, &p->own[k], NULL);
+#endif
+    if (r == OWLINK_OK)
+    {
+      *saved = true;
+      id = OWLINK_PROV_EVENT_SAVED;
+      prov_make_live(p, (uint8_t)k, true);
+#if OWLINK_PROV_FIELDS_MAX > 0
+      p->values_known = true;
+      prov_values_refresh(p);
+#endif
     }
   }
-  else
+  if (!*saved)
   {
-    prov_own_candidate(p);
+    (void)owlink_store_data_fill(&p->own[k], &c->net, &c->bssid, 1U, NULL);
+    prov_make_live(p, (uint8_t)k, false);
   }
   *result = r;
 
@@ -703,10 +956,7 @@ static void prov_try_joined(owlink_prov_t *p, uint32_t now)
   }
   p->has_sta_ip = info.has_ip;
   (void)memcpy(p->sta_ip, info.ip, 4U);
-  id = prov_save(p, &saved, &result);
-  p->prev_networks = p->own.networks;
-  p->prev_bssids = p->own.bssids;
-  p->prev_count = p->own.count;
+  id = prov_save(p, &saved, &result, now);
   p->switch_pending = true; /* when the manager next leaves CONNECTED */
   p->st.fail = OWLINK_PROV_FAIL_NONE;
   p->st.saved = saved;
@@ -719,6 +969,14 @@ static void prov_try_joined(owlink_prov_t *p, uint32_t now)
   e.saved = saved;
   e.result = result;
   prov_emit(p, &e);
+#if OWLINK_PROV_FIELDS_MAX > 0
+  if (p->try_fields)
+  {
+    prov_event_init(&e, OWLINK_PROV_EVENT_VALUES);
+    e.result = result;
+    prov_emit(p, &e);
+  }
+#endif
   prov_out(p, OUT_STATE, OWLINK_IMPROV_STATE_PROVISIONED, 0U);
   if (p->try_improv)
   {
@@ -794,6 +1052,9 @@ static void prov_try_begin(owlink_prov_t *p, int8_t slot, uint32_t now)
   p->try_base = p->mgr_failures;
   p->try_retries = 0U;
   p->try_refused = OWLINK_OK;
+#if OWLINK_PROV_FIELDS_MAX > 0
+  p->try_fields = false; /* the form sets it once this try began from a page with fields */
+#endif
   p->switch_pending = false; /* its list is this try's previous list */
   p->ap_retrying = false;    /* a try cancels the access point's retry */
   p->ap_wait_scan = false;   /* and its wait for the scan */
@@ -838,6 +1099,10 @@ static uint8_t prov_network(owlink_prov_t *p, const char *ssid, const char *pass
   {
     outcome = NET_BUSY;
   }
+  else if (prov_waiting(p))
+  {
+    outcome = NET_WAIT;
+  }
   else
   {
     prov_copy(c->ssid, ssid, OWLINK_SSID_MAX_LEN);
@@ -870,10 +1135,12 @@ static uint8_t prov_network(owlink_prov_t *p, const char *ssid, const char *pass
  * The states
  *-------------------------------------------------------------------------------------*/
 
-/* The session's timeout reached. */
+/* The session's timeout reached; never while nothing can be given back (a board without a
+ * network stays reachable for setup). */
 static bool prov_timed_out(const owlink_prov_t *p, uint32_t now)
 {
-  return (p->cfg.timeout_ms > 0U) && (prov_since(now, p->session_t0) >= p->cfg.timeout_ms);
+  return (p->cfg.timeout_ms > 0U) && (p->prev_count > 0U) &&
+         (prov_since(now, p->session_t0) >= p->cfg.timeout_ms);
 }
 
 /* ACTIVE: the access point up (or brought back) once the manager is stopped, after the
@@ -1299,6 +1566,10 @@ static void prov_slot_end(owlink_prov_t *p, uint8_t i, uint32_t now)
   net->end(net->ctx, (int32_t)i);
   p->slots[i].state = (net->ended != NULL) ? SLOT_ENDING : SLOT_FREE;
   p->slots[i].end_t = now;
+  if (p->req_slot == (int8_t)i)
+  {
+    p->req_slot = -1; /* the one request buffer, given back */
+  }
   if ((int8_t)i == p->final_slot)
   {
     p->final_ending = true;
@@ -1378,44 +1649,207 @@ static bool prov_icon(const owlink_web_request_t *r)
          prov_path_is(r, "/apple-touch-icon-precomposed.png");
 }
 
-/* POST /save: the form decoded and the network received. */
-static void prov_form(owlink_prov_t *p, uint8_t i, uint32_t now)
+/* A refusal's page: its lead, its reason (a text, or a static text) and the field it is about. */
+static void prov_refuse(owlink_prov_slot_t *s, uint8_t lead, uint8_t why_id, const char *why,
+                        uint8_t field)
+{
+  s->page.kind = OWLINK_WEB_PAGE_REFUSED;
+  s->page.lead = lead;
+  s->page.why_id = why_id;
+  s->page.why = why;
+  s->page.field = field;
+}
+
+#if OWLINK_PROV_FIELDS_MAX > 0
+/* The fields decoded into the try's values and checked, in field order, then by the
+ * application's check: 0, or the refusal's text with *field (plus 1; 0: none) and *why (the
+ * check's message, with text 0). */
+static uint8_t prov_fields_decode(owlink_prov_t *p, const owlink_web_request_t *r,
+                                  uint8_t *field, const char **why)
+{
+  const char *values[OWLINK_PROV_FIELDS_MAX];
+  uint8_t fail = 0U;
+  uint8_t i = 0U;
+
+  *field = 0U;
+  *why = NULL;
+  while ((fail == 0U) && (i < p->cfg.field_count))
+  {
+    const owlink_prov_field_t *f = &p->cfg.fields[i];
+    const char name[3] = {'f', (char)('0' + (int)i), '\0'};
+    char *v = p->try_values[i];
+    bool present = false;
+    uint8_t got = owlink_web_field(r->body, r->body_len, name, v, OWLINK_STORE_VALUE_MAX,
+                                   &present);
+    size_t len = strlen(v);
+    const char *stored = p->site.values[i];
+
+    if (got == OWLINK_WEB_FORM_BAD)
+    {
+      fail = (uint8_t)OWLINK_PROV_TEXT_MALFORMED;
+    }
+    else if (got == OWLINK_WEB_FORM_LONG)
+    {
+      fail = (uint8_t)OWLINK_PROV_TEXT_FIELD_LONG;
+      *field = (uint8_t)(i + 1U);
+    }
+    else if (f->type == OWLINK_PROV_FIELD_CHECKBOX)
+    {
+      if (present && (strcmp(v, "1") != 0))
+      {
+        fail = (uint8_t)OWLINK_PROV_TEXT_MALFORMED;
+      }
+      v[0] = present ? '1' : '0';
+      v[1] = '\0';
+    }
+    else if (!owlink_store_utf8(v, len))
+    {
+      fail = (uint8_t)OWLINK_PROV_TEXT_NOT_TEXT;
+      *field = (uint8_t)(i + 1U);
+    }
+    else if (len > (size_t)f->max_len)
+    {
+      fail = (uint8_t)OWLINK_PROV_TEXT_FIELD_LONG;
+      *field = (uint8_t)(i + 1U);
+    }
+    else if ((f->type == OWLINK_PROV_FIELD_NUMBER) && (strspn(v, "0123456789") != len))
+    {
+      fail = (uint8_t)OWLINK_PROV_TEXT_DIGITS;
+      *field = (uint8_t)(i + 1U);
+    }
+    else if (f->required && (len == 0U) &&
+             ((f->type != OWLINK_PROV_FIELD_PASSWORD) || (stored == NULL)))
+    {
+      fail = (uint8_t)OWLINK_PROV_TEXT_REQUIRED;
+      *field = (uint8_t)(i + 1U);
+    }
+    else
+    {
+      /* This one passes. */
+    }
+    values[i] = ((f->type == OWLINK_PROV_FIELD_PASSWORD) && (len == 0U))
+                    ? ((stored != NULL) ? stored : "")
+                    : v;
+    i++;
+  }
+  if ((fail == 0U) && (p->cfg.check != NULL) && (p->cfg.field_count > 0U))
+  {
+    uint8_t bad = p->cfg.field_count; /* left as it is: no field */
+    const char *msg = p->cfg.check(p->cfg.check_user, values, p->cfg.field_count, &bad);
+
+    if (msg != NULL)
+    {
+      *why = msg;
+      *field = (bad < p->cfg.field_count) ? (uint8_t)(bad + 1U) : 0U;
+      fail = (uint8_t)OWLINK_PROV_TEXT_COUNT; /* the message, not a text */
+    }
+  }
+
+  return fail;
+}
+
+/* The fields are on the page and decoded: a store that opened, fields, the values known. */
+static bool prov_fields_shown(const owlink_prov_t *p)
+{
+  return prov_store_open(p) && (p->cfg.field_count > 0U) && p->values_known;
+}
+#endif
+
+/* Busy for a page's request: a try, a linger, a change pending, or the manager's list untaken. */
+static bool prov_busy(const owlink_prov_t *p)
+{
+  return (p->state != OWLINK_PROV_ACTIVE) || p->mgr_ncp || prov_waiting(p);
+}
+
+/* The fields decoded and checked when shown: true when they refused the form (its page set). */
+static bool prov_fields_refused(owlink_prov_t *p, owlink_prov_slot_t *s, uint8_t lead)
+{
+  bool refused = false;
+#if OWLINK_PROV_FIELDS_MAX > 0
+  uint8_t field = 0U;
+  const char *why = NULL;
+
+  if (prov_fields_shown(p))
+  {
+    uint8_t fail = prov_fields_decode(p, &p->req, &field, &why);
+
+    if (fail == (uint8_t)OWLINK_PROV_TEXT_COUNT)
+    {
+      prov_refuse(s, lead, 0U, why, field);
+      refused = true;
+    }
+    else if (fail != 0U)
+    {
+      prov_refuse(s, lead, fail, NULL, field);
+      refused = true;
+    }
+    else
+    {
+      /* All passed. */
+    }
+  }
+#else
+  (void)p;
+  (void)s;
+  (void)lead;
+#endif
+  return refused;
+}
+
+/* POST /save with "save": the fields decoded, the settings saved once the request is read. */
+static void prov_settings(owlink_prov_t *p, uint8_t i)
 {
   owlink_prov_slot_t *s = &p->slots[i];
-  char ssid[OWLINK_SSID_MAX_LEN + 1U];
-  char password[OWLINK_PASSWORD_MAX_LEN + 1U];
-  uint8_t form = owlink_web_form(s->req.body, s->req.body_len, ssid, password);
+  const uint8_t lead = (uint8_t)OWLINK_PROV_TEXT_NOT_SAVED;
 
-  s->page.kind = OWLINK_WEB_PAGE_REFUSED;
-  if (form == OWLINK_WEB_FORM_BAD)
+#if OWLINK_PROV_FIELDS_MAX > 0
+  if (!prov_fields_shown(p) || !p->live_stored || (p->prev_count == 0U))
   {
-    s->page.why = "the form was malformed";
+    prov_refuse(s, lead, (uint8_t)OWLINK_PROV_TEXT_LIST_CHANGED, NULL, 0U);
   }
-  else if (form == OWLINK_WEB_FORM_LONG)
+  else if (prov_busy(p))
   {
-    s->page.why = "a field is too long";
+    prov_refuse(s, lead, (uint8_t)OWLINK_PROV_TEXT_BUSY, NULL, 0U);
   }
-  else if (form == OWLINK_WEB_FORM_NO_SSID)
+  else if (!prov_fields_refused(p, s, lead))
   {
-    s->page.why = "no network name";
+    s->act = ACT_SAVE;
   }
   else
   {
-    uint8_t outcome = prov_network(p, ssid, password, (int8_t)i, now);
+    /* Refused: its page set. */
+  }
+#else
+  prov_refuse(s, lead, (uint8_t)OWLINK_PROV_TEXT_LIST_CHANGED, NULL, 0U);
+#endif
+}
 
-    if (outcome == NET_BUSY)
-    {
-      s->page.why = "busy: a network is being tried";
-    }
-    else if (outcome == NET_BAD)
-    {
-      s->page.why = "not a valid network";
-    }
-    else if (outcome == NET_OPEN)
-    {
-      s->page.why = "this device can't join an open network";
-    }
-    else if ((p->state == OWLINK_PROV_TRYING) && (p->try_phase == TRY_PAGE))
+/* The network received for a form that passed: refused, or the try's page. */
+static void prov_form_network(owlink_prov_t *p, uint8_t i, const char *ssid,
+                              const char *password, uint32_t now)
+{
+  owlink_prov_slot_t *s = &p->slots[i];
+  const uint8_t lead = (uint8_t)OWLINK_PROV_TEXT_NOT_TRIED;
+  uint8_t outcome = prov_network(p, ssid, password, (int8_t)i, now);
+
+  if (outcome == NET_BAD)
+  {
+    prov_refuse(s, lead, (uint8_t)OWLINK_PROV_TEXT_NOT_VALID, NULL, 0U);
+  }
+  else if (outcome == NET_OPEN)
+  {
+    prov_refuse(s, lead, (uint8_t)OWLINK_PROV_TEXT_NO_OPEN, NULL, 0U);
+  }
+  else if ((outcome == NET_BUSY) || (outcome == NET_WAIT))
+  {
+    prov_refuse(s, lead, (uint8_t)OWLINK_PROV_TEXT_BUSY, NULL, 0U);
+  }
+  else
+  {
+#if OWLINK_PROV_FIELDS_MAX > 0
+    p->try_fields = prov_fields_shown(p);
+#endif
+    if ((p->state == OWLINK_PROV_TRYING) && (p->try_phase == TRY_PAGE))
     {
       s->page.kind = OWLINK_WEB_PAGE_FINAL;
       prov_copy(s->page.ssid, p->st.ssid, OWLINK_SSID_MAX_LEN);
@@ -1427,15 +1861,386 @@ static void prov_form(owlink_prov_t *p, uint8_t i, uint32_t now)
   }
 }
 
+/* POST /save: the form decoded and the network received (the busy check first); or, with
+ * "save", Save settings. */
+static void prov_form(owlink_prov_t *p, uint8_t i, uint32_t now)
+{
+  owlink_prov_slot_t *s = &p->slots[i];
+  const owlink_web_request_t *r = &p->req;
+  const uint8_t lead = (uint8_t)OWLINK_PROV_TEXT_NOT_TRIED;
+  char ssid[OWLINK_SSID_MAX_LEN + 1U];
+  char password[OWLINK_PASSWORD_MAX_LEN + 1U];
+  char save[2];
+  bool is_save = false;
+  uint8_t form;
+
+  (void)owlink_web_field(r->body, r->body_len, "save", save, 1U, &is_save);
+  form = owlink_web_form(r->body, r->body_len, ssid, password);
+  if (r->body_long)
+  {
+    prov_refuse(s, is_save ? (uint8_t)OWLINK_PROV_TEXT_NOT_SAVED : lead,
+                (uint8_t)OWLINK_PROV_TEXT_TOO_LONG, NULL, 0U);
+  }
+  else if (is_save)
+  {
+    prov_settings(p, i);
+  }
+  else if ((p->state == OWLINK_PROV_STOPPING) || (p->state == OWLINK_PROV_TRYING) ||
+           (p->state == OWLINK_PROV_LINGER) || p->mgr_ncp)
+  {
+    prov_refuse(s, lead, (uint8_t)OWLINK_PROV_TEXT_TRYING, NULL, 0U);
+  }
+  else if (prov_waiting(p))
+  {
+    prov_refuse(s, lead, (uint8_t)OWLINK_PROV_TEXT_BUSY, NULL, 0U);
+  }
+  else if (form == OWLINK_WEB_FORM_BAD)
+  {
+    prov_refuse(s, lead, (uint8_t)OWLINK_PROV_TEXT_MALFORMED, NULL, 0U);
+  }
+  else if (form == OWLINK_WEB_FORM_LONG)
+  {
+    prov_refuse(s, lead, (uint8_t)OWLINK_PROV_TEXT_TOO_LONG, NULL, 0U);
+  }
+  else if (form == OWLINK_WEB_FORM_NO_SSID)
+  {
+    prov_refuse(s, lead, (uint8_t)OWLINK_PROV_TEXT_NO_NAME, NULL, 0U);
+  }
+  else if (prov_fields_refused(p, s, lead))
+  {
+    /* A field refused: its page set. */
+  }
+  else
+  {
+    prov_form_network(p, i, ssid, password, now);
+  }
+}
+
+#if OWLINK_PROV_NETWORK_EDIT
+/* A form number (1 to 10 digits, at most @p max) into *value: false when missing or malformed. */
+static bool prov_number(const owlink_web_request_t *r, const char *name, uint32_t max,
+                        uint32_t *value)
+{
+  char text[12];
+  bool present = false;
+  uint8_t got = owlink_web_field(r->body, r->body_len, name, text, 11U, &present);
+
+  return present && (got == OWLINK_WEB_FORM_OK) && owlink_web_number(text, max, value);
+}
+
+/* A network action's fields parsed: true when well formed, with its action, row, sequence and
+ * whether it carries confirm=1. */
+static bool prov_networks_parse(const owlink_web_request_t *r, uint8_t *act, uint32_t *row,
+                                uint32_t *seq, bool *has_confirm)
+{
+  char action[8];
+  char confirm[2];
+  bool has_action = false;
+  bool ok = (owlink_web_field(r->body, r->body_len, "action", action, 7U, &has_action) ==
+             OWLINK_WEB_FORM_OK) &&
+            has_action &&
+            (owlink_web_field(r->body, r->body_len, "confirm", confirm, 1U, has_confirm) ==
+             OWLINK_WEB_FORM_OK) &&
+            (!*has_confirm || (strcmp(confirm, "1") == 0));
+
+  *act = ACT_NONE;
+  if (ok && (strcmp(action, "clear") == 0))
+  {
+    *act = OWLINK_WEB_ACT_CLEAR;
+  }
+  else if (ok)
+  {
+    *act = (strcmp(action, "up") == 0)       ? OWLINK_WEB_ACT_UP
+           : (strcmp(action, "down") == 0)   ? OWLINK_WEB_ACT_DOWN
+           : (strcmp(action, "forget") == 0) ? OWLINK_WEB_ACT_FORGET
+                                             : ACT_NONE;
+    ok = (*act != ACT_NONE) && prov_number(r, "i", 255U, row) &&
+         prov_number(r, "seq", 0xFFFFFFFFU, seq) && (*seq != 0U);
+  }
+  else
+  {
+    /* Malformed. */
+  }
+
+  return ok;
+}
+
+/* POST /networks: the checks in their order; a confirmation asked for, or the write marked. */
+static void prov_networks(owlink_prov_t *p, uint8_t i)
+{
+  owlink_prov_slot_t *s = &p->slots[i];
+  const owlink_web_request_t *r = &p->req;
+  const uint8_t lead = (uint8_t)OWLINK_PROV_TEXT_NOT_SAVED;
+  bool has_confirm = false;
+  uint8_t act = ACT_NONE;
+  uint32_t tok = 0U;
+  uint32_t row = 0U;
+  uint32_t seq = 0U;
+
+  if (r->body_long)
+  {
+    prov_refuse(s, lead, (uint8_t)OWLINK_PROV_TEXT_TOO_LONG, NULL, 0U);
+  }
+  else if (!prov_number(r, "tok", 0xFFFFFFFFU, &tok) || (tok != p->site.tok))
+  {
+    prov_refuse(s, lead, (uint8_t)OWLINK_PROV_TEXT_LIST_CHANGED, NULL, 0U);
+  }
+  else if (prov_busy(p))
+  {
+    prov_refuse(s, lead, (uint8_t)OWLINK_PROV_TEXT_BUSY, NULL, 0U);
+  }
+  else if (!p->live_stored || !prov_store_open(p))
+  {
+    prov_refuse(s, lead, (uint8_t)OWLINK_PROV_TEXT_LIST_CHANGED, NULL, 0U);
+  }
+  else if (!prov_networks_parse(r, &act, &row, &seq, &has_confirm))
+  {
+    prov_refuse(s, lead, (uint8_t)OWLINK_PROV_TEXT_MALFORMED, NULL, 0U);
+  }
+  else if (!has_confirm && ((act == OWLINK_WEB_ACT_CLEAR) ||
+                            ((act == OWLINK_WEB_ACT_FORGET) && (p->prev_count == 1U))))
+  {
+    s->page.kind = OWLINK_WEB_PAGE_CONFIRM;
+    s->page.action = act;
+    s->page.row = (uint8_t)row;
+    s->page.seq = seq;
+    s->page.site = &p->site;
+  }
+  else
+  {
+    s->act = act;
+    s->act_i = (uint8_t)row;
+    s->act_seq = seq;
+  }
+}
+
+/* An erase (Forget all, or Forget of the only network): nothing live after it; a failed one is
+ * handled like STALE. The store's result. */
+static owlink_result_t prov_erase(owlink_prov_t *p, uint32_t now)
+{
+  owlink_result_t r = owlink_store_erase(p->store);
+
+  if (r == OWLINK_OK)
+  {
+    prov_make_empty(p, true);
+#if OWLINK_PROV_FIELDS_MAX > 0
+    prov_values_clear(p, now);
+#endif
+  }
+  else
+  {
+    prov_reload_live(p, true, now);
+  }
+
+  return r;
+}
+
+/* A network action's write, run once its request is read: its page and its NETWORKS event. */
+static void prov_act_network(owlink_prov_t *p, uint8_t i, uint32_t now)
+{
+  owlink_prov_slot_t *s = &p->slots[i];
+  const uint8_t lead = (uint8_t)OWLINK_PROV_TEXT_NOT_SAVED;
+  owlink_prov_event_t ev;
+  owlink_result_t r = OWLINK_OK;
+  int8_t k = prov_free_list(p, true);
+
+  if (s->act == OWLINK_WEB_ACT_CLEAR)
+  {
+    r = prov_erase(p, now);
+    PROV_TRACE("PROV networks: forget all -> %s\n", owlink_result_name(r));
+  }
+  else
+  {
+    owlink_store_edit_t e;
+
+    (void)memset(&e, 0, sizeof(e));
+    e.sequence = s->act_seq;
+    e.op = (s->act == OWLINK_WEB_ACT_FORGET) ? OWLINK_STORE_EDIT_FORGET : OWLINK_STORE_EDIT_MOVE;
+    e.i = s->act_i;
+    e.j = (s->act == OWLINK_WEB_ACT_UP) ? (uint8_t)(s->act_i - 1U) : (uint8_t)(s->act_i + 1U);
+    if (k < 0)
+    {
+      r = OWLINK_ERR_LOCK; /* not reached: the busy check keeps a list free */
+    }
+    else
+    {
+      prov_close_pages(p, k, false, now);
+      r = owlink_store_edit(p->store, &e, &p->own[k], NULL);
+    }
+    PROV_TRACE("PROV networks: %s %u -> %s\n", (s->act == OWLINK_WEB_ACT_UP)     ? "up"
+                                               : (s->act == OWLINK_WEB_ACT_DOWN) ? "down"
+                                                                                 : "forget",
+               (unsigned)s->act_i, owlink_result_name(r));
+    if (r == OWLINK_OK)
+    {
+      prov_make_live(p, (uint8_t)k, true);
+      prov_give_live(p);
+    }
+    else if ((r == OWLINK_ERR_NETWORKS) && (s->act == OWLINK_WEB_ACT_FORGET))
+    {
+      r = prov_erase(p, now); /* the stored list has that one network: forgetting it erases */
+    }
+    else if (r == OWLINK_ERR_STALE)
+    {
+      prov_reload_live(p, false, now);
+    }
+    else
+    {
+      /* Another refusal: nothing switches. */
+    }
+  }
+  if (r == OWLINK_OK)
+  {
+    s->page.kind = OWLINK_WEB_PAGE_TO_ROOT;
+  }
+  else
+  {
+    prov_refuse(s, lead,
+                ((r == OWLINK_ERR_STALE) || (r == OWLINK_ERR_CONFIG))
+                    ? (uint8_t)OWLINK_PROV_TEXT_LIST_CHANGED
+                    : (uint8_t)OWLINK_PROV_TEXT_STORE_FAILED,
+                NULL, 0U);
+  }
+  prov_event_init(&ev, OWLINK_PROV_EVENT_NETWORKS);
+  ev.result = r;
+  prov_emit(p, &ev);
+}
+#endif
+
+#if OWLINK_PROV_FIELDS_MAX > 0
+/* Save settings' write, run once its request is read: the status page and LINGER, or the refused
+ * page; its VALUES event either way. */
+static void prov_act_settings(owlink_prov_t *p, uint8_t i, uint32_t now)
+{
+  owlink_prov_slot_t *s = &p->slots[i];
+  owlink_store_value_t set[OWLINK_PROV_FIELDS_MAX];
+  owlink_store_edit_t e;
+  owlink_prov_event_t ev;
+  owlink_result_t r;
+  int8_t k = -1;
+
+  (void)memset(&e, 0, sizeof(e));
+  e.set_count = prov_fields_set(p, set);
+  e.set = set;
+  e.keep = p->field_keys;
+  e.keep_count = p->cfg.field_count;
+  e.make_room = true;
+#if OWLINK_PROV_NETWORK_EDIT
+  k = prov_free_list(p, true);
+  prov_close_pages(p, k, true, now);
+#else
+  prov_close_pages(p, -1, true, now);
+#endif
+  r = owlink_store_edit(p->store, &e, (k >= 0) ? &p->own[k] : NULL, &p->values);
+  PROV_TRACE("PROV settings: saved -> %s\n", owlink_result_name(r));
+  if (r == OWLINK_OK)
+  {
+    p->values_known = true;
+    prov_values_refresh(p);
+    if (k >= 0)
+    {
+      prov_make_live(p, (uint8_t)k, true);
+      prov_give_live(p);
+    }
+    p->st.saved = true;
+    p->st.store_result = r;
+    p->outcome = OWLINK_WEB_OUT_SETTINGS;
+    s->page.kind = OWLINK_WEB_PAGE_STATUS;
+    s->page.outcome = OWLINK_WEB_OUT_SETTINGS;
+    s->page.site = &p->site;
+    p->state = OWLINK_PROV_LINGER;
+    p->session_joined = false; /* the networks given back at its end */
+    p->linger_t0 = now;
+    p->linger_ms = (p->cfg.ap_linger_ms < OWLINK_PROV_SETTINGS_MS) ? OWLINK_PROV_SETTINGS_MS
+                                                                  : p->cfg.ap_linger_ms;
+  }
+  else
+  {
+    prov_refuse(s, (uint8_t)OWLINK_PROV_TEXT_NOT_SAVED, (uint8_t)OWLINK_PROV_TEXT_STORE_FAILED,
+                NULL, 0U);
+  }
+  prov_event_init(&ev, OWLINK_PROV_EVENT_VALUES);
+  ev.result = r;
+  prov_emit(p, &ev);
+}
+#endif
+
+/* The write a routing marked, run once the request is read (its stack apart from the read's):
+ * ACTIVE and not busy checked again first. */
+static void prov_act(owlink_prov_t *p, uint8_t i, uint32_t now)
+{
+  owlink_prov_slot_t *s = &p->slots[i];
+
+  (void)now; /* with neither fields nor editing, no write uses it */
+  if (s->act == ACT_NONE)
+  {
+    /* Nothing marked. */
+  }
+  else if (prov_busy(p))
+  {
+    prov_refuse(s, (uint8_t)OWLINK_PROV_TEXT_NOT_SAVED, (uint8_t)OWLINK_PROV_TEXT_BUSY, NULL, 0U);
+  }
+#if OWLINK_PROV_FIELDS_MAX > 0
+  else if (s->act == ACT_SAVE)
+  {
+    prov_act_settings(p, i, now);
+  }
+#endif
+  else
+  {
+#if OWLINK_PROV_NETWORK_EDIT
+    prov_act_network(p, i, now);
+#endif
+  }
+  s->act = ACT_NONE;
+}
+
+/* The setup page's inputs: the scan list, the live list (the names, the limit shown), the
+ * buttons, the fields and Save settings as they apply. */
+static void prov_setup_page(owlink_prov_t *p, owlink_prov_slot_t *s)
+{
+  size_t shown = (p->prev_count < OWLINK_STORE_NETWORKS_MAX) ? p->prev_count
+                                                             : (size_t)OWLINK_STORE_NETWORKS_MAX;
+
+  s->page.kind = OWLINK_WEB_PAGE_SETUP;
+  s->page.nets = p->nets;
+  s->page.count = p->net_count;
+  s->page.saved = p->prev_networks;
+  s->page.saved_count = (uint8_t)shown;
+  s->page.saved_more = (uint8_t)(p->prev_count - shown);
+  s->page.seq = (p->live >= 0) ? p->own[p->live].sequence : 0U;
+  s->list = p->live;
+#if OWLINK_PROV_NETWORK_EDIT
+  if (p->live_stored && (p->live >= 0) && (p->prev_count > 0U) && prov_store_open(p))
+  {
+    s->page.flags |= OWLINK_WEB_F_BUTTONS;
+  }
+#endif
+#if OWLINK_PROV_FIELDS_MAX > 0
+  if (prov_fields_shown(p))
+  {
+    s->page.flags |= OWLINK_WEB_F_FIELDS;
+    if (p->live_stored && (p->prev_count > 0U))
+    {
+      s->page.flags |= OWLINK_WEB_F_SAVE;
+    }
+  }
+#endif
+}
+
 /* A complete (or bad) request: its response chosen, with its inputs fixed now. */
 static void prov_route(owlink_prov_t *p, uint8_t i, uint8_t req, uint32_t now)
 {
   owlink_prov_slot_t *s = &p->slots[i];
-  const owlink_web_request_t *r = &s->req;
+  const owlink_web_request_t *r = &p->req;
 
   (void)memset(&s->page, 0, sizeof(s->page));
   (void)memcpy(s->page.ip, p->ap_ip, 4U);
   s->page.port = p->pport.net->http_port;
+  s->page.site = &p->site;
+  s->list = -1;
+  s->act = ACT_NONE;
+  s->body = 0U;
   if (req != OWLINK_WEB_REQ_DONE)
   {
     s->page.kind = OWLINK_WEB_PAGE_BAD;
@@ -1448,11 +2253,17 @@ static void prov_route(owlink_prov_t *p, uint8_t i, uint8_t req, uint32_t now)
   {
     prov_form(p, i, now);
   }
+  else if ((r->method == OWLINK_WEB_POST) && prov_path_is(r, "/networks"))
+  {
+#if OWLINK_PROV_NETWORK_EDIT
+    prov_networks(p, i);
+#else
+    s->page.kind = OWLINK_WEB_PAGE_NOT_FOUND;
+#endif
+  }
   else if ((r->method == OWLINK_WEB_GET) && prov_path_is(r, "/"))
   {
-    s->page.kind = OWLINK_WEB_PAGE_SETUP;
-    s->page.nets = p->nets;
-    s->page.count = p->net_count;
+    prov_setup_page(p, s);
   }
   else if ((r->method == OWLINK_WEB_GET) && prov_path_is(r, "/status"))
   {
@@ -1462,6 +2273,7 @@ static void prov_route(owlink_prov_t *p, uint8_t i, uint8_t req, uint32_t now)
     s->page.has_ip = p->has_sta_ip;
     (void)memcpy(s->page.sta_ip, p->sta_ip, 4U);
     s->page.why = p->why;
+    s->page.why_id = p->why_id;
   }
   else if ((r->method == OWLINK_WEB_GET) && prov_path_is(r, "/scan"))
   {
@@ -1486,6 +2298,9 @@ static void prov_route(owlink_prov_t *p, uint8_t i, uint8_t req, uint32_t now)
   s->t0 = now;
 }
 
+/* A slot's bytes read into the one request buffer: a waiting slot takes it with its first byte
+ * (the parser reset first), else stays waiting (400 after 10 s); a reading one is routed when
+ * its request is complete, or 400 after 5 s from its first byte. */
 static void prov_slot_read(owlink_prov_t *p, uint8_t i, uint32_t now)
 {
   const owlink_prov_net_t *net = p->pport.net;
@@ -1494,6 +2309,10 @@ static void prov_slot_read(owlink_prov_t *p, uint8_t i, uint32_t now)
   uint8_t req = OWLINK_WEB_REQ_MORE;
   bool more = true;
 
+  if (s->state == SLOT_WAIT)
+  {
+    owlink_web_request_reset(&p->req);
+  }
   while (more)
   {
     int32_t n = net->recv(net->ctx, (int32_t)i, buf, sizeof(buf));
@@ -1502,7 +2321,14 @@ static void prov_slot_read(owlink_prov_t *p, uint8_t i, uint32_t now)
     {
       size_t used = 0U;
 
-      req = owlink_web_feed(&s->req, buf, (size_t)n, &used);
+      if (s->state == SLOT_WAIT)
+      {
+        s->state = SLOT_READ;
+        s->t0 = now; /* its 5 s from its first byte */
+        p->req_slot = (int8_t)i;
+        p->req_next = (uint8_t)((i + 1U) % OWLINK_PROV_WEB_SLOTS);
+      }
+      req = owlink_web_feed(&p->req, buf, (size_t)n, &used);
       more = (req == OWLINK_WEB_REQ_MORE);
     }
     else
@@ -1514,7 +2340,14 @@ static void prov_slot_read(owlink_prov_t *p, uint8_t i, uint32_t now)
       }
     }
   }
-  if (s->state != SLOT_READ)
+  if (s->state == SLOT_WAIT)
+  {
+    if (prov_since(now, s->t0) >= OWLINK_PROV_IDLE_CONN_MS)
+    {
+      prov_route(p, i, OWLINK_WEB_REQ_BAD, now); /* nothing sent: 400, the buffer untouched */
+    }
+  }
+  else if (s->state != SLOT_READ)
   {
     /* Ended. */
   }
@@ -1528,6 +2361,20 @@ static void prov_slot_read(owlink_prov_t *p, uint8_t i, uint32_t now)
   }
 }
 
+/* After a read: a marked write run (outside the read's stack), and the buffer given back once its
+ * holder is no longer reading. */
+static void prov_slot_after(owlink_prov_t *p, uint8_t i, uint32_t now)
+{
+  if (p->slots[i].state == SLOT_SEND)
+  {
+    prov_act(p, i, now);
+  }
+  if ((p->req_slot == (int8_t)i) && (p->slots[i].state != SLOT_READ))
+  {
+    p->req_slot = -1;
+  }
+}
+
 static void prov_slot_send(owlink_prov_t *p, uint8_t i, uint32_t now)
 {
   const owlink_prov_net_t *net = p->pport.net;
@@ -1538,7 +2385,7 @@ static void prov_slot_send(owlink_prov_t *p, uint8_t i, uint32_t now)
 
   while (more && (rounds < 8U))
   {
-    size_t n = owlink_web_response(&s->page, buf, sizeof(buf), s->sent, &s->total);
+    size_t n = owlink_web_response(&s->page, buf, sizeof(buf), s->sent, &s->total, &s->body);
     int32_t taken = (n > 0U) ? net->send(net->ctx, (int32_t)i, buf, n) : 0;
 
     rounds++;
@@ -1573,14 +2420,16 @@ static void prov_slot_send(owlink_prov_t *p, uint8_t i, uint32_t now)
   }
 }
 
+/* The web step: (1) new connections wait; (2) the buffer's holder reads; (3) while it is free
+ * the waiting slots are offered it in turn, each once; (4) responses go out, ended slots free. */
 static void prov_web(owlink_prov_t *p, uint32_t now)
 {
   const owlink_prov_net_t *net = p->pport.net;
   uint8_t i;
   uint8_t k = 0U;
+  uint8_t first;
   int32_t slot = 0;
 
-  /* New connections, each in its slot. */
   while ((k < OWLINK_PROV_WEB_SLOTS) && p->net_open && (slot >= 0))
   {
     slot = net->accept(net->ctx);
@@ -1588,20 +2437,34 @@ static void prov_web(owlink_prov_t *p, uint32_t now)
     {
       owlink_prov_slot_t *s = &p->slots[slot];
 
-      s->state = SLOT_READ;
+      s->state = SLOT_WAIT;
       s->t0 = now;
-      owlink_web_request_reset(&s->req);
+      s->act = ACT_NONE;
+      s->list = -1;
     }
     k++;
+  }
+  if ((p->req_slot >= 0) && p->net_open)
+  {
+    uint8_t h = (uint8_t)p->req_slot;
+
+    prov_slot_read(p, h, now);
+    prov_slot_after(p, h, now);
+  }
+  first = p->req_next; /* the turns' order, fixed for this poll */
+  for (k = 0U; (k < OWLINK_PROV_WEB_SLOTS) && p->net_open; k++)
+  {
+    i = (uint8_t)((first + k) % OWLINK_PROV_WEB_SLOTS);
+    if ((p->slots[i].state == SLOT_WAIT) && (p->req_slot < 0))
+    {
+      prov_slot_read(p, i, now);
+      prov_slot_after(p, i, now);
+    }
   }
   for (i = 0U; (i < OWLINK_PROV_WEB_SLOTS) && p->net_open; i++)
   {
     owlink_prov_slot_t *s = &p->slots[i];
 
-    if (s->state == SLOT_READ)
-    {
-      prov_slot_read(p, i, now);
-    }
     if (s->state == SLOT_SEND)
     {
       prov_slot_send(p, i, now);
@@ -1693,7 +2556,7 @@ static void prov_command(owlink_prov_t *p, uint32_t now)
       {
         outcome = prov_network(p, ssid, password, -1, now);
       }
-      if (outcome == NET_BUSY)
+      if ((outcome == NET_BUSY) || (outcome == NET_WAIT))
       {
         prov_out(p, OUT_ERROR, OWLINK_IMPROV_ERROR_OTHER, reply);
       }
@@ -2013,6 +2876,127 @@ static owlink_result_t prov_check_values(const owlink_prov_config_t *c,
   return ok ? OWLINK_OK : OWLINK_ERR_CONFIG;
 }
 
+/* UTF-8 text of at most @p max bytes (NULL passes). */
+static bool prov_utf8_ok(const char *s, size_t max)
+{
+  size_t n = (s != NULL) ? prov_len(s, max) : 0U;
+
+  return (s == NULL) || ((n <= max) && owlink_store_utf8(s, n));
+}
+
+/* A CSS colour token: 1 to 24 bytes of #, letters, digits, ( ) , . % and space (NULL passes), so
+ * it can't leave the style block. */
+static bool prov_css_ok(const char *s)
+{
+  static const char allowed[] = "#()%,. 0123456789abcdefghijklmnopqrstuvwxyz"
+                                "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  size_t n = (s != NULL) ? prov_len(s, 24U) : 0U;
+
+  return (s == NULL) || ((n >= 1U) && (n <= 24U) && (strspn(s, allowed) == n));
+}
+
+/* The logo: 5 to 2048 bytes from "<svg" to "</svg>", without "<script" in any case (NULL
+ * passes). */
+static bool prov_logo_ok(const char *s)
+{
+  static const char script[] = "<script";
+  size_t n = (s != NULL) ? prov_len(s, 2048U) : 0U;
+  bool ok = (s == NULL) || ((n >= 5U) && (n <= 2048U) && (strncmp(s, "<svg", 4U) == 0) &&
+                            (n >= 6U) && (strcmp(&s[n - 6U], "</svg>") == 0));
+  size_t i;
+
+  for (i = 0U; ok && (s != NULL) && (i < n); i++)
+  {
+    size_t k = 0U;
+
+    while ((k < 7U) && ((i + k) < n) &&
+           ((char)((s[i + k] >= 'A') && (s[i + k] <= 'Z') ? (s[i + k] - 'A' + 'a') : s[i + k]) ==
+            script[k]))
+    {
+      k++;
+    }
+    ok = (k < 7U);
+  }
+
+  return ok;
+}
+
+/* Step 5: the page's fields, texts and looks. */
+static owlink_result_t prov_check_page(const owlink_prov_config_t *c)
+{
+#if OWLINK_PROV_FIELDS_MAX > 0
+  bool ok = (c->field_count <= OWLINK_PROV_FIELDS_MAX) &&
+            ((c->fields != NULL) || (c->field_count == 0U));
+#else
+  bool ok = (c->field_count == 0U); /* no room for any */
+#endif
+  uint8_t i;
+  uint8_t j;
+
+  for (i = 0U; ok && (i < c->field_count); i++)
+  {
+    const owlink_prov_field_t *f = &c->fields[i];
+
+    ok = owlink_store_key_ok(f->key) && (f->type <= OWLINK_PROV_FIELD_CHECKBOX) &&
+         (f->max_len >= 1U) && (f->max_len <= OWLINK_STORE_VALUE_MAX) &&
+         !(f->required && (f->type == OWLINK_PROV_FIELD_CHECKBOX)) &&
+         prov_utf8_ok(f->label, 48U) && prov_utf8_ok(f->placeholder, 48U);
+    for (j = 0U; ok && (j < i); j++)
+    {
+      ok = (strcmp(c->fields[j].key, f->key) != 0);
+    }
+  }
+  ok = ok && prov_utf8_ok(c->page_title, 48U) && prov_css_ok(c->accent) &&
+       prov_css_ok(c->accent_dark) && prov_logo_ok(c->logo_svg);
+  ok = ok && (c->text_count <= (uint8_t)OWLINK_PROV_TEXT_COUNT) &&
+       ((c->text != NULL) || (c->text_count == 0U));
+  for (i = 0U; ok && (i < c->text_count); i++)
+  {
+    ok = prov_utf8_ok(c->text[i], OWLINK_PROV_TEXT_MAX);
+  }
+
+  return ok ? OWLINK_OK : OWLINK_ERR_CONFIG;
+}
+
+/* The page's settings, the lists and the values at init: the store's list loaded only when the
+ * manager is initialised (nothing is given to one that doesn't exist). */
+static void prov_init_page(owlink_prov_t *p, size_t setup_count)
+{
+  uint32_t now = prov_now(p);
+  uint8_t i;
+
+  p->live = -1;
+  p->live_stored = false;
+  p->mgr_list = p->mgr_init ? LIST_OTHER : LIST_NONE;
+  p->req_slot = -1;
+  prov_slots_reset(p);
+  p->site.text = p->cfg.text;
+  p->site.text_count = p->cfg.text_count;
+  p->site.title = p->cfg.page_title;
+  p->site.accent = p->cfg.accent;
+  p->site.accent_dark = p->cfg.accent_dark;
+  p->site.logo_svg = p->cfg.logo_svg;
+  p->site.fields = p->cfg.fields;
+  p->site.field_count = p->cfg.field_count;
+  p->site.tok = (p->port.rand32 != NULL) ? p->port.rand32(p->port.ctx) : now;
+  for (i = 0U; i < p->cfg.field_count; i++)
+  {
+#if OWLINK_PROV_FIELDS_MAX > 0
+    p->field_keys[i] = p->cfg.fields[i].key;
+#endif
+  }
+  if (prov_store_open(p))
+  {
+#if OWLINK_PROV_FIELDS_MAX > 0
+    prov_values_read(p, now);
+#endif
+    if ((setup_count > 0U) && (owlink_store_reload(p->store, &p->own[0]) == OWLINK_OK))
+    {
+      prov_make_live(p, 0U, true);
+    }
+  }
+}
+
 static const char owlink_prov_hex[] = "0123456789ABCDEF";
 
 owlink_result_t owlink_prov_init(owlink_prov_t *p, const owlink_prov_setup_t *setup)
@@ -2073,6 +3057,10 @@ owlink_result_t owlink_prov_init(owlink_prov_t *p, const owlink_prov_setup_t *se
   {
     result = prov_check_values(&cfg, setup->prov_port, setup->serial);
   }
+  if (result == OWLINK_OK)
+  {
+    result = prov_check_page(&cfg);
+  }
 
   if (result == OWLINK_OK)
   {
@@ -2120,6 +3108,7 @@ owlink_result_t owlink_prov_init(owlink_prov_t *p, const owlink_prov_setup_t *se
     }
     owlink_improv_reset(&p->parser);
     prov_read(p);
+    prov_init_page(p, setup->count);
     p->initialised = true;
   }
 
@@ -2223,6 +3212,23 @@ owlink_result_t owlink_prov_get_status(const owlink_prov_t *p, owlink_prov_statu
   }
 
   return result;
+}
+
+const char *owlink_prov_value(const owlink_prov_t *p, const char *key)
+{
+  const char *value = NULL;
+
+#if OWLINK_PROV_FIELDS_MAX > 0
+  if ((p != NULL) && p->initialised && p->values_known && (key != NULL))
+  {
+    value = owlink_store_value(&p->values, key);
+  }
+#else
+  (void)p;
+  (void)key;
+#endif
+
+  return value;
 }
 
 uint32_t owlink_prov_poll(owlink_prov_t *p)

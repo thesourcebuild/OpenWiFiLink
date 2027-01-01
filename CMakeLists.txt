@@ -135,7 +135,9 @@ endif()
 #  and the provisioning handler's portable part. The ports are built by their platforms
 #  (ports/pico_w, ports/esp_idf/owlink, Arduino's src/).
 # ---------------------------------------------------------------------------------------
-add_library(owlink STATIC
+# owlink_core: the sources no build-wide switch changes; owlink: the store, the handler and
+# the web server on top of it (what applications link).
+set(OWLINK_CORE_SOURCES
   src/owlink.c
   src/owlink_health.c
   src/owlink_history.c
@@ -146,29 +148,51 @@ add_library(owlink STATIC
   src/owlink_scan.c
   src/owlink_select.c
   src/owlink_status.c
-  src/extensions/storage/owlink_store.c
   src/extensions/provisioning/owlink_dhcpd.c
   src/extensions/provisioning/owlink_improv.c
-  src/extensions/provisioning/owlink_prov.c
-  src/extensions/provisioning/owlink_web.c
   src/extensions/provisioning/serial/owlink_ring.c)
-add_library(OpenWiFiLink::owlink ALIAS owlink)
-target_include_directories(owlink PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-set_target_properties(owlink PROPERTIES
-  C_STANDARD 99
-  C_STANDARD_REQUIRED ON
-  C_EXTENSIONS OFF)
+set(OWLINK_SWITCHED_SOURCES
+  src/extensions/storage/owlink_store.c
+  src/extensions/provisioning/owlink_prov.c
+  src/extensions/provisioning/owlink_web.c)
+
 # The full warning set, as errors, only in OpenWiFiLink's own build: a project that adds it
 # keeps its own flags.
-if(OWLINK_TOP_LEVEL)
-  if(MSVC)
-    target_compile_options(owlink PRIVATE /W4 /WX)
-  else()
-    target_compile_options(owlink PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wconversion
-                                          -Wundef -Wstrict-prototypes -Wmissing-prototypes
-                                          -Werror)
+function(owlink_strict target)
+  set_target_properties(${target} PROPERTIES
+    C_STANDARD 99
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF)
+  if(OWLINK_TOP_LEVEL)
+    if(MSVC)
+      target_compile_options(${target} PRIVATE /W4 /WX)
+    else()
+      target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wconversion
+                                               -Wundef -Wstrict-prototypes -Wmissing-prototypes
+                                               -Werror)
+    endif()
   endif()
-endif()
+endfunction()
+
+add_library(owlink_core STATIC ${OWLINK_CORE_SOURCES})
+target_include_directories(owlink_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+owlink_strict(owlink_core)
+add_library(owlink STATIC ${OWLINK_SWITCHED_SOURCES})
+add_library(OpenWiFiLink::owlink ALIAS owlink)
+target_link_libraries(owlink PUBLIC owlink_core)
+owlink_strict(owlink)
+
+# The build-wide switches (docs/provisioning.md#the-switches): given to every file that uses
+# the library, and only when set; empty keeps the headers' defaults, the same in every file.
+set(OWLINK_PROV_FIELDS_MAX "" CACHE STRING "The setup page's most fields, 0 to 6 (empty: 6)")
+set(OWLINK_PROV_NETWORK_EDIT "" CACHE STRING
+    "The saved networks' buttons, 1 or 0 (empty: 1)")
+set(OWLINK_STORE_NETWORKS_MAX "" CACHE STRING "The store's most networks, 1 to 8 (empty: 4)")
+foreach(sw OWLINK_PROV_FIELDS_MAX OWLINK_PROV_NETWORK_EDIT OWLINK_STORE_NETWORKS_MAX)
+  if(NOT "${${sw}}" STREQUAL "")
+    target_compile_definitions(owlink PUBLIC ${sw}=${${sw}})
+  endif()
+endforeach()
 
 # OpenRTOSAL (OWLINK_RTOSAL_DIR): INTERFACE libraries rtosal_<name> for the applications,
 # and the host's (pthread or Win32) for the threaded test. Optional: without it there is no
@@ -202,7 +226,16 @@ if(OWLINK_BUILD_TESTS)
   endif()
   add_test(NAME test_owlink COMMAND test_owlink)
 
-  # The store (K01 to K10) on a RAM fake backend.
+  # A variant's switched sources, built with the library's warnings and the variant's switches,
+  # for a test that links them with owlink_core only (so no object has other sizes).
+  function(owlink_variant name)
+    add_library(${name} OBJECT ${OWLINK_SWITCHED_SOURCES})
+    target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(${name} PRIVATE ${ARGN})
+    owlink_strict(${name})
+  endfunction()
+
+  # The store (K01 to K11) on a RAM fake backend: at the default limit, and at 2 and 8.
   add_executable(test_owlink_store tests/test_owlink_store.c)
   target_link_libraries(test_owlink_store PRIVATE owlink)
   set_target_properties(test_owlink_store PROPERTIES
@@ -215,6 +248,23 @@ if(OWLINK_BUILD_TESTS)
     target_compile_options(test_owlink_store PRIVATE -Wall -Wextra -Wpedantic -Werror)
   endif()
   add_test(NAME test_owlink_store COMMAND test_owlink_store)
+  foreach(n 2 8)
+    owlink_variant(owlink_store_${n} OWLINK_STORE_NETWORKS_MAX=${n})
+    add_executable(test_owlink_store_${n} tests/test_owlink_store.c
+                   $<TARGET_OBJECTS:owlink_store_${n}>)
+    target_compile_definitions(test_owlink_store_${n} PRIVATE OWLINK_STORE_NETWORKS_MAX=${n})
+    target_link_libraries(test_owlink_store_${n} PRIVATE owlink_core)
+    set_target_properties(test_owlink_store_${n} PROPERTIES
+      C_STANDARD 99
+      C_STANDARD_REQUIRED ON
+      C_EXTENSIONS OFF)
+    if(MSVC)
+      target_compile_options(test_owlink_store_${n} PRIVATE /W4 /WX)
+    else()
+      target_compile_options(test_owlink_store_${n} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME test_owlink_store_${n} COMMAND test_owlink_store_${n})
+  endforeach()
 
   # Provisioning (V01 to V11) with the real manager on fakes, and the ring under two threads:
   # Win32 threads on Windows, else pthreads.
@@ -225,13 +275,28 @@ if(OWLINK_BUILD_TESTS)
                  src/extensions/provisioning/owlink_prov.c)
   target_compile_definitions(test_owlink_prov_trace PRIVATE OWLINK_DEBUG_PROV_TRACE=1)
   target_link_libraries(test_owlink_prov_trace PRIVATE owlink)
+  # V15 (no fields, no editing, 2 networks) and V16 (the UNO R4 WiFi's defaults: 2 networks,
+  # editing, no fields): the same suite, each running its own test.
+  owlink_variant(owlink_small OWLINK_PROV_FIELDS_MAX=0 OWLINK_PROV_NETWORK_EDIT=0
+                 OWLINK_STORE_NETWORKS_MAX=2)
+  add_executable(test_owlink_prov_small tests/test_owlink_prov.c $<TARGET_OBJECTS:owlink_small>)
+  target_compile_definitions(test_owlink_prov_small PRIVATE OWLINK_PROV_FIELDS_MAX=0
+                             OWLINK_PROV_NETWORK_EDIT=0 OWLINK_STORE_NETWORKS_MAX=2
+                             OWLINK_TEST_VARIANT=15)
+  target_link_libraries(test_owlink_prov_small PRIVATE owlink_core)
+  owlink_variant(owlink_unor4 OWLINK_PROV_FIELDS_MAX=0 OWLINK_STORE_NETWORKS_MAX=2)
+  add_executable(test_owlink_prov_unor4 tests/test_owlink_prov.c $<TARGET_OBJECTS:owlink_unor4>)
+  target_compile_definitions(test_owlink_prov_unor4 PRIVATE OWLINK_PROV_FIELDS_MAX=0
+                             OWLINK_STORE_NETWORKS_MAX=2 OWLINK_TEST_VARIANT=16)
+  target_link_libraries(test_owlink_prov_unor4 PRIVATE owlink_core)
   add_executable(test_owlink_ring tests/test_owlink_ring.c)
   target_link_libraries(test_owlink_ring PRIVATE owlink)
   if(NOT WIN32)
     find_package(Threads REQUIRED)
     target_link_libraries(test_owlink_ring PRIVATE Threads::Threads)
   endif()
-  foreach(t test_owlink_prov test_owlink_prov_trace test_owlink_ring)
+  foreach(t test_owlink_prov test_owlink_prov_trace test_owlink_prov_small test_owlink_prov_unor4
+            test_owlink_ring)
     set_target_properties(${t} PROPERTIES
       C_STANDARD 99
       C_STANDARD_REQUIRED ON

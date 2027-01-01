@@ -6259,7 +6259,7 @@ def test_P19_store_round_trip():
     b = RamBackend()
     s = ws.Store(b)
     cfg = _st_full_config()
-    nets = _st_eight()
+    nets = _st_eight()[:ws.NETWORKS_MAX]
     s.save(nets, cfg)
     s2 = ws.Store(b)
     d = s2.data
@@ -6321,7 +6321,7 @@ def test_P19_store_slots():
     b.mem[0][6:8] = struct.pack("<H", _ST_SLOT - 15)
     assert ws.Store(b).data is None
     b.mem[0][6:8] = struct.pack("<H", _ST_SLOT - 16)
-    b.mem[0][16 + 1316:_ST_SLOT] = bytes(_ST_SLOT - 16 - 1316)
+    b.mem[0][16 + 1800:_ST_SLOT] = bytes(_ST_SLOT - 16 - 1800)
     _st_fix_crc(b, 0)
     assert _st_loads(b, "A") and not b.bad
 
@@ -6414,11 +6414,13 @@ def test_P19_store_checks():
         return _st_loads(b, "A") is not None
 
     b, s = _st_setup(True)
-    b.mem[1][6:8] = struct.pack("<H", 1316 + 20)
-    b.mem[1][16 + 1316:16 + 1336] = b"\x5a" * 20
+    b.mem[1][6:8] = struct.pack("<H", 1800 + 20)
+    b.mem[1][16 + 1800:16 + 1820] = b"\x5a" * 20
     _st_fix_crc(b, 1)
     assert _st_loads(b, "B")
-    assert invalid(lambda b: b.mem[1].__setitem__(slice(6, 8), struct.pack("<H", 1300)))
+    # Shorter than 1800 (a 0.15.0 record of 1316 too): invalid
+    assert invalid(lambda b: b.mem[1].__setitem__(slice(6, 8), struct.pack("<H", 1316)))
+    assert invalid(lambda b: b.mem[1].__setitem__(slice(6, 8), struct.pack("<H", 1799)))
     assert invalid(lambda b: b.mem[1].__setitem__(4, 2))
     assert invalid(lambda b: b.mem[1].__setitem__(0, ord("X")))
     assert invalid(lambda b: b.mem[1].__setitem__(slice(_ST_NET0, _ST_NET0 + 33), b"x" * 33))
@@ -6429,13 +6431,13 @@ def test_P19_store_checks():
     assert invalid(lambda b: b.mem[1].__setitem__(_ST_NET0, 0))
     for offset, value in ((73, 2), (0, 0)):  # a boolean of 2; poll_period_ms 0
         b, s = _st_setup()
-        s.save(_st_eight(), _st_full_config())
+        s.save(_st_eight()[:ws.NETWORKS_MAX], _st_full_config())
         _st_poke(b, offset, value)
         assert _st_loads(b, "A")
     b, s = _st_setup()
     cfg = _st_full_config()
     cfg["inet_period_ms"] = 0  # the host unchecked by the configuration: only its NUL counts
-    s.save(_st_eight(), cfg)
+    s.save(_st_eight()[:ws.NETWORKS_MAX], cfg)
     b.mem[1][16 + 92:16 + 346] = b"h" * 254
     _st_fix_crc(b, 1)
     assert _st_loads(b, "A")
@@ -6482,7 +6484,7 @@ def test_P19_store_results():
     b.clear()
     s = ws.Store(RamBackend())
     one = [("X", None)]
-    for networks in ([], [("n%d" % i, None) for i in range(9)], [("", None)],
+    for networks in ([], [("n%d" % i, None) for i in range(ws.NETWORKS_MAX + 1)], [("", None)],
                      [("X", "p" * 65)], [("X", None, b"\x01\x00\x00\x00\x00\x00")]):
         assert _st_raises(ValueError, s.save, networks)
     for config in ({"poll_period_ms": 0}, {"poll_period_ms": 1.5}, {"poll_period_ms": "50"},
@@ -6497,6 +6499,68 @@ def test_P19_store_results():
     s.save(one)
     s.erase()
     assert s.current == -1 and ws.Store(s._backend).data is None
+
+
+def test_P19_store_edit():
+    """The C K11 as the twin has it: the UTF-8 check, the edit's steps and results, make_room
+    and keep, an exact fill, the sequence never repeated after an erase."""
+    for good in (b"", b"abc", b"\xc3\xa9", b"\xe2\x82\xac", b"\xf0\x9f\x98\x80",
+                 b"\xf4\x8f\xbf\xbf", b"\xed\x9f\xbf", b"\xc2\x80"):
+        assert w._utf8_ok(good), good
+    for bad in (b"\xc0\x80", b"\xe0\x80\x80", b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"\xf5",
+                b"\x80", b"\xc3", b"\xe2\x82", b"\xf0\x9f\x98", b"\xc3\x28"):
+        assert not w._utf8_ok(bad), bad
+    s = ws.Store(RamBackend())
+    nets = [("n%d" % k, None) for k in range(ws.NETWORKS_MAX)]
+    # Nothing stored: NO_ENTRY unless FIRST; a stale sequence first
+    assert s.edit(op=ws.EDIT_MOVE, j=1)[0] == "ERR_NO_ENTRY"
+    assert s.edit(sequence=5, op=ws.EDIT_FIRST, net=("A", None))[0] == "ERR_STALE"
+    assert s.edit(op=9)[0] == "ERR_CONFIG" and s.edit(op=ws.EDIT_FIRST)[0] == "ERR_NULL"
+    s.save(nets)
+    seq = s.highest
+    # Full, a new one first: the last dropped from the record itself
+    result, data, values = s.edit(op=ws.EDIT_FIRST, net=("fresh", "pw"))
+    assert result == "OK" and [n[0] for n in data.networks] == (
+        ["fresh"] + [n[0] for n in nets[:-1]])
+    body = bytes(s._backend.mem[s.current][16:16 + struct.calcsize(ws._BODY)])
+    assert struct.unpack(ws._BODY, body)[ws._V_COUNT] == ws.NETWORKS_MAX  # dropped in the record
+    result, data, _ = s.edit(op=ws.EDIT_FORGET, i=0)
+    assert [n[0] for n in data.networks] == [n[0] for n in nets[:-1]]
+    # Move, forget, the index checks, the only network
+    result, data, _ = s.edit(op=ws.EDIT_MOVE, i=0, j=1)
+    assert result == "OK" and data.networks[1][0] == "n0"
+    assert s.edit(op=ws.EDIT_MOVE, i=0, j=9)[0] == "ERR_CONFIG"
+    assert s.edit(sequence=seq, op=ws.EDIT_FORGET, i=0)[0] == "ERR_STALE"
+    s.save([("A", None)])
+    assert s.edit(op=ws.EDIT_FORGET, i=0)[0] == "ERR_NETWORKS"
+    # Values: a bad key or value refused before a stale sequence; read back sorted
+    assert s.edit(sequence=1, set_values=[("a", "v" * 64)])[0] == "ERR_CONFIG"
+    assert s.edit(set_values=[("Name", "x")])[0] == "ERR_CONFIG"
+    result, _, values = s.edit(set_values=[("b", "2"), ("a", "1")])
+    assert result == "OK" and values == [("a", "1"), ("b", "2")]
+    assert s.read_values() == ("OK", [("a", "1"), ("b", "2")])
+    s.save([("B", None)])  # a save keeps them
+    assert s.read_values()[1] == [("a", "1"), ("b", "2")]
+    assert ws.store_value(values, "a") == "1" and ws.store_value(values, "zz") is None
+    # Six pairs of 80 bytes fill the area exactly, from empty, without make_room
+    s.erase()
+    s.save([("A", None)])
+    six = [("k%014d" % k, "v" * 63) for k in range(6)]
+    result, _, values = s.edit(set_values=six)
+    assert result == "OK" and sum(len(k) + len(v) + 2 for k, v in values) == ws.VALUES_MAX
+    # Full: a new key refused without make_room; with it the last unnamed key goes, never one
+    # kept
+    assert s.edit(set_values=[("new", "x")])[0] == "ERR_CONFIG"
+    result, _, values = s.edit(set_values=[("new", "x")], keep=[six[5][0]], make_room=True)
+    assert result == "OK"
+    keys = [k for k, _ in values]
+    assert "new" in keys and six[5][0] in keys and six[4][0] not in keys and six[0][0] in keys
+    # After an erase and a reload, the sequence goes on: never repeated
+    before = s.highest
+    s.erase()
+    assert s.reload() is None and s.highest == before
+    s.save([("C", None)])
+    assert s.highest == before + 1
 
 
 def test_P22_store_defaults():
@@ -6535,7 +6599,8 @@ def test_P22_store_defaults():
     def raises():
         raise OSError(5)
     assert _st_raises(OSError, ws.Store, RamBackend(), raises)
-    for bad in (([("", None)], None), ([("n%d" % i, None) for i in range(9)], None),
+    for bad in (([("", None)], None), ([("n%d" % i, None) for i in range(ws.NETWORKS_MAX + 1)],
+                                       None),
                 ([("ok", None)], {"poll_period_ms": 0}), ([("ok", None)], {"now_ms": 0})):
         b = RamBackend()
         assert _st_raises((ValueError, TypeError), ws.Store, b, lambda: bad)
@@ -6547,7 +6612,7 @@ def test_P22_store_defaults():
 def test_P20_store_bytes():
     assert struct.calcsize(ws._HEADER) == 16
     assert struct.calcsize("<" + ws._NET) == 105
-    assert struct.calcsize(ws._BODY) == 1316
+    assert struct.calcsize(ws._BODY) == 1800
     assert ws.crc32(b"123456789") == 0xCBF43926
     saved = ws._binascii_crc32
     ws._binascii_crc32 = None
@@ -6561,8 +6626,9 @@ def test_P20_store_bytes():
     s.save([("home", "secret-pass", b"\x02\x11\x22\x33\x44\x55"), ("cafe", None)],
            _st_full_config("example.com", "/generate_204"))
     m = b.mem[0]
-    assert struct.unpack_from("<I", m, 12)[0] == 0x0C69A7A4  # K06's constant
-    assert bytes(m[:4]) == b"OWLS" and m[6] == 0x24 and m[7] == 0x05
+    assert struct.unpack_from("<I", m, 12)[0] == 0x47C6EF4A  # K06's constant
+    assert bytes(m[:4]) == b"OWLS" and m[6] == 0x08 and m[7] == 0x07
+    assert bytes(m[16 + 1316:16 + 1800]) == bytes(484)  # no values
     assert m[16 + 90] == 0x07 and m[16 + 91] == 2 and m[_ST_NET0 + 104] == 1
 
 
@@ -6628,16 +6694,21 @@ import re  # noqa: E402
 
 # (name, length, CRC-32) of the C's bytes for test_V06c_bytes's inputs
 _PV_PINNED = (
-    ("setup_empty", 2347, 0xE70867B8), ("setup_two", 2633, 0x16EDDB05),
-    ("status_none", 1787, 0xC159C278), ("status_trying", 2379, 0x5FEAABA4),
-    ("status_saved", 1902, 0xAFAF0736), ("status_unsaved", 1890, 0x3B3CC100),
-    ("status_failed", 1848, 0xA6C60217), ("final", 1895, 0x712650FB),
-    ("refused", 1821, 0x307970C0), ("to_status", 83, 0x9745A062), ("to_root", 77, 0x5427371E),
+    ("setup_empty", 2665, 0x9C383314), ("setup_two", 2889, 0x3373C926),
+    ("status_none", 2105, 0x0F7AB18D), ("status_trying", 2692, 0x3449230C),
+    ("status_saved", 2215, 0x610854D5), ("status_unsaved", 2203, 0xD7070A73),
+    ("status_failed", 2165, 0x9CCEFBC6), ("final", 2217, 0xDE87CBEA),
+    ("refused", 2134, 0x1D31A81A), ("to_status", 83, 0x9745A062), ("to_root", 77, 0x5427371E),
     ("portal", 91, 0x85FE9460), ("portal_8080", 96, 0x0D92AB6B), ("bad", 104, 0xE73A5322),
     ("not_found", 64, 0x66EBEB89),
     ("frame_state", 13, 0x437BF003), ("result_info", 56, 0x72404B38),
     ("result_url", 29, 0x38CF5D8E), ("result_empty", 14, 0x7E532EA8),
     ("dns_a", 45, 0xCEE76514), ("dns_aaaa", 29, 0x07244C01),
+    # 0.16.0's pages, as the C V06c pins them
+    ("setup_full", 4631, 0x279989DF), ("setup_names", 3041, 0xE1B87A91),
+    ("confirm_forget", 2451, 0xB64C089F), ("confirm_clear", 2368, 0x2CAF076F),
+    ("settings", 2168, 0x4A238EB5), ("refused_field", 2136, 0xC9D3C1E0),
+    ("setup_custom", 2696, 0x13888DF0),
 )
 _PV_AP = (192, 168, 4, 1)
 _PV_QUERY = (bytes((0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 7)) + b"example" +
@@ -7058,12 +7129,368 @@ def test_P23_bytes():
         "dns_a": pv.web_dns(_PV_QUERY, _PV_AP),
         "dns_aaaa": pv.web_dns(bytes(q2), _PV_AP),
     }
+    fields = [dict(key="mqtt", label="MQTT server", type=pv.FIELD_TEXT, max_len=63,
+                   required=True, placeholder="mqtt.local"),
+              dict(key="key", label="API key", type=pv.FIELD_PASSWORD, max_len=40,
+                   required=True),
+              dict(key="port", type=pv.FIELD_NUMBER, max_len=5, placeholder="1883"),
+              dict(key="tls", label="Use TLS", type=pv.FIELD_CHECKBOX, max_len=1)]
+    fields = pv._check_page(fields, None, None, None, None, None)
+    values = ["mqtt.example.com", "s3cret", None, "1"]
+    site = pv.WebSite(fields=fields, values=values, tok=305419896)
+    saved = ["Home", "<b>Cafe</b>", "Office"]
+    got["setup_full"] = pv.web_response(pv.PAGE_SETUP, _PV_AP, nets=nets, site=site,
+                                        saved=saved, seq=7,
+                                        flags=pv.F_BUTTONS | pv.F_FIELDS | pv.F_SAVE)
+    got["setup_names"] = pv.web_response(pv.PAGE_SETUP, _PV_AP, nets=nets, site=site,
+                                         saved=saved[:2], saved_more=250, seq=7)
+    got["confirm_forget"] = pv.web_response(pv.PAGE_CONFIRM, _PV_AP, site=site,
+                                            action=pv.ACT_FORGET, row=0, seq=7)
+    got["confirm_clear"] = pv.web_response(pv.PAGE_CONFIRM, _PV_AP, site=site,
+                                           action=pv.ACT_CLEAR, seq=7)
+    got["settings"] = pv.web_response(pv.PAGE_STATUS, _PV_AP, site=site,
+                                      outcome=pv.OUT_SETTINGS)
+    got["refused_field"] = pv.web_response(pv.PAGE_REFUSED, _PV_AP, site=site,
+                                           lead=pv.TEXT_NOT_SAVED, why_id=pv.TEXT_REQUIRED,
+                                           field=2)
+    custom = pv.WebSite(strings={"lang": "de", "none_found": "Keine Netze"},
+                        title='Lamp "setup"', accent="#e11d48", accent_dark="rgb(251, 113, 133)",
+                        logo_svg='<svg viewBox="0 0 1 1"><rect width="1" height="1"/></svg>',
+                        fields=fields, values=values, tok=305419896)
+    got["setup_custom"] = pv.web_response(pv.PAGE_SETUP, _PV_AP, site=custom)
     for name, n, crc in _PV_PINNED:
         assert len(got[name]) == n and ws.crc32(got[name]) == crc, name
     # Every response's Content-Length is its body's
     for name in ("setup_two", "status_saved", "bad", "portal_8080"):
         head, body = got[name].split(b"\r\n\r\n", 1)
         assert b"Content-Length: %d\r\n" % len(body) in head + b"\r\n", name
+
+
+def _pv_req(method, path, body=b""):
+    head = b"%s %s HTTP/1.1\r\nHost: 192.168.4.1\r\n" % (method, path)
+    if method == b"POST":
+        head += b"Content-Length: %d\r\n" % len(body)
+    return head + b"\r\n" + body
+
+
+_PV_FIELDS = [dict(key="mqtt", label="MQTT server", type=pv.FIELD_TEXT, max_len=20,
+                   required=True),
+              dict(key="key", label="API key", type=pv.FIELD_PASSWORD, max_len=20,
+                   required=True),
+              dict(key="port", label="Port", type=pv.FIELD_NUMBER, max_len=5),
+              dict(key="tls", label="TLS", type=pv.FIELD_CHECKBOX, max_len=1)]
+
+
+def test_P23_page():
+    """The C V12 to V14 and V17, as the twin has them: fields, the saved networks, the looks and
+    texts, one request buffer."""
+    # Init's checks
+    for bad in ([dict(key="Bad")], [dict(key="a"), dict(key="a")], [dict(key="a", max_len=64)],
+                [dict(key="a", type=4)], [dict(key="a", type=pv.FIELD_CHECKBOX, required=True)],
+                [dict(key="a", label="x" * 49)], [dict(key="k%d" % i) for i in range(7)]):
+        assert _st_raises(ValueError, PvRig, fields=bad), bad
+    for kw in ({"page_title": "x" * 49}, {"accent": "red;}"}, {"accent_dark": "x" * 25},
+               {"accent": ""}, {"logo_svg": "<svg></sv>"}, {"logo_svg": "<svg><SCRIPT/></svg>"},
+               {"strings": {"nope": "x"}}, {"strings": {"connect": "x" * 257}}):
+        assert _st_raises(ValueError, PvRig, **kw), kw
+    # Values stored before boot: read at init, prefilled, the password's required off
+    store = _pv_store([("Home", "homepass")])
+    assert store.edit(set_values=[("mqtt", "broker.local"), ("key", "oldkey")])[0] == "OK"
+    r = _pv_rig_with(store, fields=_PV_FIELDS, ap_linger_ms=0)
+    assert r.prov.value("mqtt") == "broker.local" and r.prov.value("port") is None
+    r.run(200)
+    r.to_active()
+    c = r.mod.connect(_pv_req(b"GET", b"/"))
+    r.run(300)
+    page = bytes(c.tx)
+    assert (b'<label>MQTT server<input name="f0" type="text" maxlength="20" '
+            b'value="broker.local" required autocomplete="off"></label>') in page
+    assert (b'<label>API key<input name="f1" type="password" maxlength="20" '
+            b'autocomplete="off"></label>') in page
+    assert b"formnovalidate>Save settings" in page and b'value="forget"' in page
+    assert b"oldkey" not in page
+    # The refusals, no try
+    checks = []
+
+    def check(values):
+        checks.append(list(values))
+        return r.check_answer
+    r.prov._check = check
+    r.check_answer = None
+    for body, want, answer in (
+            (b"other=Cafe&password=cafepass1&f0=&f1=", b"MQTT server: required.", None),
+            (b"other=Cafe&password=cafepass1&f0=a&f2=1x", b"Port: digits only.", None),
+            (b"other=Cafe&password=cafepass1&f0=" + b"a" * 21, b"MQTT server: too long.", None),
+            (b"other=Cafe&password=cafepass1&f0=%C0%80", b"MQTT server: not valid text.",
+             None),
+            (b"other=Cafe&password=cafepass1&f0=a", b"API key: no such host.",
+             ("no such host", 1)),
+            (b"other=Cafe&password=cafepass1&f0=a", b"Not tried: no such host.",
+             ("no such host", None))):
+        r.check_answer = answer
+        c = r.mod.connect(_pv_post(body))
+        r.run(200)
+        assert want in bytes(c.tx), (body, bytes(c.tx)[-200:])
+        assert pv.EVENT_TRYING not in r.ids()
+    assert checks[-1][1] == "oldkey" and checks[-1][3] == "0"
+    r.check_answer = None
+    # A try with the fields: SAVED then VALUES; the empty password kept
+    c = r.mod.connect(_pv_post(b"other=Cafe&password=cafepass1&f0=new.broker&f1=&f2=1883&f3=1"))
+    r.run(2000)
+    ids = r.ids()
+    assert pv.EVENT_SAVED in ids and ids[ids.index(pv.EVENT_SAVED) + 1] == pv.EVENT_VALUES
+    values = r.store.read_values()[1]
+    assert values == [("key", "oldkey"), ("mqtt", "new.broker"), ("port", "1883"), ("tls", "1")]
+    assert r.prov.value("mqtt") == "new.broker"
+    # An Improv try after it: no VALUES
+    r.run(31000)
+    del r.events[:]
+    r.to_active()
+    r.serial.inbox += pv_wifi("Bar", "barpass12")
+    r.run(2000)
+    assert pv.EVENT_SAVED in r.ids() and pv.EVENT_VALUES not in r.ids()
+    # Save settings: the status page, VALUES, LINGER 5 s, then the networks given back
+    r.run(31000)
+    del r.events[:]
+    r.to_active()
+    c = r.mod.connect(_pv_post(b"save=1&f0=x.local&f1=newkey&f2=&other="))
+    r.run(100)
+    assert b"Settings saved." in bytes(c.tx) and r.state() == pv.LINGER
+    assert r.event(pv.EVENT_VALUES).result == pv.OK
+    assert dict(r.store.read_values()[1]) == {"mqtt": "x.local", "key": "newkey", "port": "",
+                                             "tls": "0"}
+    r.run(4000)
+    assert r.state() == pv.LINGER
+    r.run(2000)
+    assert r.state() == pv.OFF
+    # The values unknown: the fields and Save settings hidden, a save refused, no event
+    del r.events[:]
+    r.to_active()
+    r.prov._values_known = False
+    c = r.mod.connect(_pv_req(b"GET", b"/"))
+    r.run(300)
+    assert b'name="f0"' not in bytes(c.tx) and b"Save settings" not in bytes(c.tx)
+    c = r.mod.connect(_pv_post(b"save=1&f0=y.local"))
+    r.run(100)
+    assert b"Not saved: the list changed." in bytes(c.tx) and pv.EVENT_VALUES not in r.ids()
+    assert r.prov.value("mqtt") is None
+    # A blank store: the values known and empty, the fields shown; the setup's list isn't from
+    # the store, so no Save settings, and one sent anyway is refused with no event
+    r = _pv_rig_with(ws.Store(RamBackend()), fields=_PV_FIELDS)
+    r.run(200)
+    r.to_active()
+    assert r.prov._values_known
+    c = r.mod.connect(_pv_req(b"GET", b"/"))
+    r.run(300)
+    assert b'name="f0"' in bytes(c.tx) and b"Save settings" not in bytes(c.tx)
+    del r.events[:]
+    c = r.mod.connect(_pv_post(b"save=1&f0=y.local&f1=k"))
+    r.run(100)
+    assert b"Not saved: the list changed." in bytes(c.tx) and pv.EVENT_VALUES not in r.ids()
+    assert r.store.reload() is None
+
+    # The saved networks
+    store = _pv_store([("Home", "homepass"), ("Office", "officepass"), ("Cafe", "cafepass1")])
+    r = _pv_rig_with(store)
+    r.run(200)
+    r.to_active()
+    tok, seq = r.prov._site.tok, r.prov._live_seq
+
+    def net(action, i=None, s=None, t=None, confirm=False):
+        body = b"action=%s&tok=%d" % (action, tok if t is None else t)
+        if i is not None:
+            body += b"&i=%d&seq=%d" % (i, s)
+        if confirm:
+            body += b"&confirm=1"
+        return r.mod.connect(_pv_req(b"POST", b"/networks", body))
+    c = r.mod.connect(_pv_req(b"GET", b"/"))
+    r.run(300)
+    row = ('<li><form method="post" action="/networks"><span>Home</span><input type="hidden" '
+           'name="i" value="0"><input type="hidden" name="seq" value="%d"><input type="hidden" '
+           'name="tok" value="%d"><button name="action" value="down">Down</button><button '
+           'name="action" value="forget">Forget</button></form></li>' % (seq, tok)).encode()
+    assert row in bytes(c.tx)
+    c = net(b"down", 0, seq)
+    r.run(100)
+    assert b"303 See Other" in bytes(c.tx)
+    assert [n[0] for n in r.store.reload().networks] == ["Office", "Home", "Cafe"]
+    assert r.event(pv.EVENT_NETWORKS).result == pv.OK
+    r.run(200)
+    assert not r.prov._mgr_unconfirmed
+    # Stale, a bad token, malformed
+    del r.events[:]
+    c = net(b"up", 1, seq)
+    r.run(100)
+    assert b"Not saved: the list changed." in bytes(c.tx)
+    assert r.event(pv.EVENT_NETWORKS).result == pv.ERR_STALE
+    seq = r.prov._live_seq
+    del r.events[:]
+    c = net(b"up", 1, seq, t=tok + 1)
+    r.run(100)
+    assert b"the list changed" in bytes(c.tx) and pv.EVENT_NETWORKS not in r.ids()
+    for body in (b"action=up&i=1&seq=0&tok=%d" % tok, b"action=up&i=256&seq=%d&tok=%d" % (seq, tok),
+                 b"action=up&i=00000000001&seq=%d&tok=%d" % (seq, tok),
+                 b"action=up&i=1&seq=%d&tok=%d&confirm=2" % (seq, tok),
+                 b"action=sideways&i=1&seq=%d&tok=%d" % (seq, tok),
+                 b"action=up&i=+1&seq=%d&tok=%d" % (seq, tok)):
+        c = r.mod.connect(_pv_req(b"POST", b"/networks", body))
+        r.run(100)
+        assert b"the form was malformed" in bytes(c.tx), body
+    c = r.mod.connect(_pv_req(b"POST", b"/networks", b"action=up&i=1&seq=%d&tok=+%d" % (seq, tok)))
+    r.run(100)
+    assert b"the list changed" in bytes(c.tx) and pv.EVENT_NETWORKS not in r.ids()
+    # Busy: an action, another and a Connect in one poll
+    a = net(b"up", 1, seq)
+    b = net(b"down", 0, seq)
+    c = r.mod.connect(_pv_post(b"other=Cafe&password=cafepass1"))
+    r.prov._req_next = 0
+    r.step()
+    r.run(100)
+    assert b"303 See Other" in bytes(a.tx)
+    assert b"Not saved: busy, try again." in bytes(b.tx)
+    assert b"Not tried: busy, try again." in bytes(c.tx) and r.state() == pv.ACTIVE
+    r.run(200)
+    # Forget one, the last with a confirmation, the erase; nothing to give back
+    for i in (2, 1):
+        c = net(b"forget", i, r.prov._live_seq)
+        r.run(300)
+    assert len(r.prov._prev) == 1
+    seq = r.prov._live_seq
+    c = net(b"forget", 0, seq)
+    r.run(100)
+    assert b"This erases every saved network" in bytes(c.tx) and len(r.prov._prev) == 1
+    del r.events[:]
+    c = net(b"forget", 0, seq, confirm=True)
+    r.run(100)
+    assert b"303 See Other" in bytes(c.tx) and r.store.reload() is None and r.prov._prev == []
+    assert r.event(pv.EVENT_NETWORKS).result == pv.OK
+    c = r.mod.connect(_pv_req(b"GET", b"/"))
+    r.run(300)
+    assert b"Saved networks" not in bytes(c.tx)
+    # A failed erase: the store failed, the list kept
+    store = _pv_store([("Home", "homepass"), ("Office", "officepass")])
+    r = _pv_rig_with(store)
+    r.run(200)
+    r.to_active()
+    tok = r.prov._site.tok
+    r.backend.fail_erase_from = r.backend.erases + 1
+    c = net(b"clear", confirm=True)
+    r.run(100)
+    assert b"Not saved: the store failed." in bytes(c.tx) and len(r.prov._prev) == 2
+    # The application saves behind the page: a stale sequence reloads it, the fresh list
+    # shown; then erases it: the list kept, not from the store, no buttons, Forget all refused
+    store = _pv_store([("Home", "homepass"), ("Office", "officepass"), ("Cafe", "cafepass1")])
+    r = _pv_rig_with(store)
+    r.run(200)
+    r.to_active()
+    tok, seq = r.prov._site.tok, r.prov._live_seq
+    store.save([("Cafe", "cafepass1")])
+    c = net(b"down", 0, seq)
+    r.run(100)
+    assert b"the list changed" in bytes(c.tx)
+    assert [n[0] for n in r.prov._prev] == ["Cafe"] and r.prov._live_stored
+    r.run(300)
+    store.erase()
+    c = net(b"forget", 0, r.prov._live_seq, confirm=True)
+    r.run(100)
+    assert b"the list changed" in bytes(c.tx)
+    assert len(r.prov._prev) == 1 and not r.prov._live_stored
+    r.run(300)
+    c = r.mod.connect(_pv_req(b"GET", b"/"))
+    r.run(300)
+    assert b"<span>Cafe</span>" in bytes(c.tx) and b'value="forget"' not in bytes(c.tx)
+    del r.events[:]
+    c = net(b"clear", confirm=True)
+    r.run(100)
+    assert b"the list changed" in bytes(c.tx) and pv.EVENT_NETWORKS not in r.ids()
+    # The setup's list of 5: 4 names, "and 1 more", no buttons; POST refused, no event
+    r = PvRig(count=0)
+    r.prov = pv.Prov(r.link, wifi=w.OWLink(r.link, networks=[(n, None) for n in "ABCDE"],
+                                            now_ms=r.clock.now, ticks_diff=fake_ticks_diff,
+                                            rand32=lambda: 5),
+                     networks=[(n, None) for n in "ABCDE"], ap=r.ap, sta=r.sta,
+                     serial=r.serial, now_ms=r.clock.now, ticks_diff=fake_ticks_diff,
+                     socket_mod=r.mod, select_mod=r.sel, chip="TESTCHIP")
+    r.prov.set_event_cb(r.events.append)
+    r.run(200)
+    r.to_active()
+    c = r.mod.connect(_pv_req(b"GET", b"/"))
+    r.run(300)
+    assert b'<li class="m">and 1 more</li>' in bytes(c.tx) and b'value="forget"' not in bytes(c.tx)
+    tok = r.prov._site.tok
+    c = net(b"clear", confirm=True)
+    r.run(100)
+    assert b"the list changed" in bytes(c.tx) and pv.EVENT_NETWORKS not in r.ids()
+
+    # The looks and texts
+    r = PvRig(page_title="Lamp & co", accent="#e11d48", accent_dark="rgb(251, 113, 133)",
+              logo_svg='<svg viewBox="0 0 1 1"></svg>',
+              strings={"lang": "de", "connect": "Verbinden <jetzt>"})
+    r.run(200)
+    r.to_active()
+    c = r.mod.connect(_pv_req(b"GET", b"/"))
+    r.run(300)
+    page = bytes(c.tx)
+    for want in (b'<html lang="de">', b"<title>Lamp &amp; co</title>", b"--a:#e11d48;",
+                 b"--a:rgb(251, 113, 133);",
+                 b'<div class="logo"><svg viewBox="0 0 1 1"></svg></div><h1>Lamp &amp; co</h1>',
+                 b"<button>Verbinden &lt;jetzt&gt;</button>", b"Scan again"):
+        assert want in page, want
+
+    # One request buffer: two in one poll; an idle connection never holds it (400 at 10 s); a
+    # staller holds it 5 s, then the one behind it is served; a reset frees it
+    r = PvRig()
+    r.run(200)
+    r.to_active()
+    a = r.mod.connect(_pv_req(b"GET", b"/status"))
+    b = r.mod.connect(_pv_req(b"GET", b"/scan"))
+    r.step()
+    assert b"200 OK" in bytes(a.tx) and b"303 See Other" in bytes(b.tx)
+    a = r.mod.connect(b"")
+    r.step()
+    b = r.mod.connect(_pv_req(b"GET", b"/status"))
+    r.step()
+    assert b"200 OK" in bytes(b.tx)
+    r.run(9700)
+    assert not a.tx
+    r.run(300)
+    assert b"400 Bad Request" in bytes(a.tx)
+    a = r.mod.connect(b"")
+    r.run(8000)
+    b = r.mod.connect(b"GET /status HTTP/1.1\r\nHost: 192.168.4.1\r\n")
+    r.step()
+    a.rx += _pv_req(b"GET", b"/status")
+    r.run(4000)
+    assert not a.tx
+    r.run(1200)
+    assert b"400 Bad Request" in bytes(b.tx) and b"200 OK" in bytes(a.tx)
+    a = r.mod.connect(b"GET /sta")
+    r.step()
+    a.reset = True
+    c = r.mod.connect(_pv_req(b"GET", b"/status"))
+    r.step()
+    r.step()
+    assert b"200 OK" in bytes(c.tx)
+
+
+def _pv_store(networks):
+    b = RamBackend()
+    s = ws.Store(b)
+    s.save(networks)
+    return s
+
+
+def _pv_rig_with(store, **kw):
+    """PvRig over an existing store (its backend kept as r.backend)."""
+    r = PvRig(store=False, **kw)
+    r.backend = store._backend
+    r.store = store
+    r.prov = pv.Prov(r.link, wifi=r.wifi, networks=[("Home", "homepass")], store=store,
+                     ap=r.ap, sta=r.sta, serial=r.serial, now_ms=r.clock.now,
+                     ticks_diff=fake_ticks_diff, socket_mod=r.mod, select_mod=r.sel,
+                     chip="TESTCHIP", config={"rand32": lambda: 0x80000000}, **kw)
+    r.prov.set_event_cb(r.events.append)
+    return r
 
 
 def test_P23_trace():
@@ -7149,8 +7576,13 @@ def test_P23_helpers():
     assert r.method == pv.WEB_GET
     r = pv.WebRequest()
     assert r.feed(b"GET /" + b"b" * 300 + b" HTTP/1.1\r\n\r\n")[0] == pv.REQ_BAD
+    # A body of 600 bytes is kept (512 + 192 a field); one over the buffer is read to its end,
+    # not kept, and marked
     r = pv.WebRequest()
-    assert r.feed(_pv_post(b"a" * 600))[0] == pv.REQ_BAD
+    assert r.feed(_pv_post(b"a" * 600))[0] == pv.REQ_DONE and len(r.body) == 600
+    r = pv.WebRequest()
+    assert r.feed(_pv_post(b"a" * (pv.BODY_MAX + 1)))[0] == pv.REQ_DONE
+    assert r.body_long and not r.body
     # DNS: a response, a short packet
     q = bytearray(_PV_QUERY)
     q[2] = 0x81
@@ -7270,7 +7702,8 @@ def test_P23_tries():
     c = r.mod.connect(b"GET / HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n")
     r.step()
     r.step()  # about 3 KB, 2 KB a poll
-    assert bytes(c.tx) == pv.web_response(pv.PAGE_SETUP) and c.closed
+    # The setup's network, listed by name (nothing stored yet, so no buttons)
+    assert bytes(c.tx) == pv.web_response(pv.PAGE_SETUP, saved=["Home"]) and c.closed
     c = r.mod.connect(b"GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n\r\n")
     r.step()
     assert bytes(c.tx) == pv.web_response(pv.PAGE_PORTAL, _PV_AP)
@@ -7621,7 +8054,7 @@ def test_P23_more():
     c = r.mod.connect(b"GET / HTTP/1.0\r\n\r\n")
     r.step()
     r.step()
-    assert bytes(c.tx) == pv.web_response(pv.PAGE_SETUP)
+    assert bytes(c.tx) == pv.web_response(pv.PAGE_SETUP, saved=["Home"])
     c = r.mod.connect(b"GET /status?r=1 HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n")
     r.step()
     r.step()
@@ -7656,23 +8089,22 @@ def test_P23_more():
     assert [e.id for e in r.events[n:]] == [pv.EVENT_FAILED, pv.EVENT_STOPPED]
     assert r.events[n].fail == pv.FAIL_ABANDONED
     assert r.packets()[:2] == [(2, b"\x03"), (1, b"\x02")]
-    # The merge: the candidate's SSID once, first; 8 at most
+    # The merge: the candidate's SSID once, first; the limit (4) at most
     r = PvRig(store=True)
-    r.store.save([("N%d" % i, None) for i in range(5)] + [("Home", "homepass")] +
-                 [("N%d" % i, None) for i in range(5, 7)])
+    r.store.save([("N0", None), ("N1", None), ("Home", "homepass"), ("N2", None)])
     r.run(200)
     r.to_active()
     r.serial.inbox += pv_wifi("Home", "newpass12")
     r.run(600)
     names = [n[0] for n in r.store.reload().networks]
-    assert names == ["Home", "N0", "N1", "N2", "N3", "N4", "N5", "N6"]
+    assert names == ["Home", "N0", "N1", "N2"]
     assert r.store.reload().networks[0][1] == "newpass12"
     r.prov.start()
     r.run(300)
     r.serial.inbox += pv_wifi("Cafe", "cafepass1")
     r.run(600)
     names = [n[0] for n in r.store.reload().networks]
-    assert names == ["Cafe", "Home", "N0", "N1", "N2", "N3", "N4", "N5"]
+    assert names == ["Cafe", "Home", "N0", "N1"]
     # cant_connect_ms with the manager connected all along: no session
     r = PvRig(cant_connect_ms=10000, timeout_ms=30000, ap_password="setup-1234")
     r.run(15000)
@@ -7692,7 +8124,7 @@ def test_P23_more():
     c = r.mod.connect(b"GET / HTTP/1.1\r\nHost: 192.168.4.1:80\r\n\r\n")
     r.step()
     r.step()
-    assert bytes(c.tx) == pv.web_response(pv.PAGE_SETUP)
+    assert bytes(c.tx) == pv.web_response(pv.PAGE_SETUP, saved=["Home"])
     # A try for the network in use with a new password, read before the manager carried the
     # change out (network_change_pending): not taken as joined on the old connection
     r = PvRig(web=False)

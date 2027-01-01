@@ -342,6 +342,42 @@ def _urandom32():
     return int.from_bytes(os.urandom(4), "little")
 
 
+def _utf8_ok(data):
+    """True when the bytes are UTF-8 as RFC 3629 defines it (no overlong forms, no surrogates,
+    nothing above U+10FFFF), as the C owlink_store_utf8(); MicroPython's decoder is laxer."""
+    i = 0
+    n = len(data)
+    while i < n:
+        c = data[i]
+        lo, hi = 0x80, 0xBF
+        if c < 0x80:
+            more = 0
+        elif 0xC2 <= c <= 0xDF:
+            more = 1
+        elif c == 0xE0:
+            more, lo = 2, 0xA0
+        elif c == 0xED:
+            more, hi = 2, 0x9F
+        elif 0xE1 <= c <= 0xEF:
+            more = 2
+        elif c == 0xF0:
+            more, lo = 3, 0x90
+        elif 0xF1 <= c <= 0xF3:
+            more = 3
+        elif c == 0xF4:
+            more, hi = 3, 0x8F
+        else:
+            return False
+        if more >= n - i:
+            return False
+        for k in range(1, more + 1):
+            b = data[i + k]
+            if not ((lo if k == 1 else 0x80) <= b <= (hi if k == 1 else 0xBF)):
+                return False
+        i += more + 1
+    return True
+
+
 def _ip_info(wlan, connected):
     """The address, RSSI and channel while connected (None where unknown or refused)."""
     info = {"ip": None, "rssi": None, "channel": None, "bssid": None}

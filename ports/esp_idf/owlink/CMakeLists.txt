@@ -40,3 +40,11 @@ idf_component_register(SRCS "../../../src/owlink.c"
                        # esp_driver_uart / esp_driver_usb_serial_jtag: Improv's serial port
                        PRIV_REQUIRES esp_timer lwip nvs_flash esp_driver_uart
                                      esp_driver_usb_serial_jtag)
+# The build-wide switches (docs/provisioning.md#the-switches), given only when set: a project
+# passes them as cache variables (idf.py -DOWLINK_STORE_NETWORKS_MAX=2 ...); empty or unset
+# keeps the headers' defaults, the same in every file.
+foreach(sw OWLINK_PROV_FIELDS_MAX OWLINK_PROV_NETWORK_EDIT OWLINK_STORE_NETWORKS_MAX)
+  if(DEFINED ${sw} AND NOT "${${sw}}" STREQUAL "")
+    target_compile_definitions(${COMPONENT_LIB} PUBLIC ${sw}=${${sw}})
+  endif()
+endforeach()

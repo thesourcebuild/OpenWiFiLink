@@ -65,6 +65,9 @@ static const char *s_cur_test = NULL;
  *=======================================================================================*/
 
 #define SLOT_SIZE 2048U
+#define NMAX ((size_t)OWLINK_STORE_NETWORKS_MAX) /* this build's network limit */
+#define BODY_LEN 1800U /* the body */
+#define K06_CRC 0x47C6EF4AU /* K06's record CRC (the twin's P20 checks the same) */
 #define BODY 16U /* the body's offset in a slot */
 
 static struct
@@ -579,14 +582,14 @@ static void test_K01_round_trip(void)
   ASSERT_EQ(owlink_config_check(&cfg), OWLINK_OK);
   fk_reset();
   ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
-  ASSERT_EQ(owlink_store_save(&s_store, nets, pins, 8U, &cfg), OWLINK_OK);
+  ASSERT_EQ(owlink_store_save(&s_store, nets, pins, NMAX, &cfg), OWLINK_OK);
 
   /* A new store on the same backend loads it whole, every pointer into its own data. */
   ASSERT_EQ(owlink_store_open(&s_store2, &b, NULL, NULL, &s_data), OWLINK_OK);
-  ASSERT_EQ(s_data.count, 8);
+  ASSERT_EQ(s_data.count, NMAX);
   ASSERT_EQ(s_data.sequence, 1);
   ASSERT_TRUE(s_data.has_config);
-  for (i = 0U; i < 8U; i++)
+  for (i = 0U; i < NMAX; i++)
   {
     ASSERT_TRUE(s_data.networks[i].ssid == s_data.ssid[i]);
     ASSERT_TRUE(strcmp(s_data.networks[i].ssid, nets[i].ssid) == 0);
@@ -692,7 +695,7 @@ static void test_K02_slots_and_sequence(void)
   set_length(0, (uint16_t)(SLOT_SIZE - 15U));
   ASSERT_EQ(owlink_store_open(&s_store2, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
   set_length(0, (uint16_t)(SLOT_SIZE - 16U));
-  (void)memset(&fk.mem[0][BODY + 1316U], 0, SLOT_SIZE - 16U - 1316U);
+  (void)memset(&fk.mem[0][BODY + BODY_LEN], 0, SLOT_SIZE - 16U - BODY_LEN);
   fix_crc(0U);
   ASSERT_TRUE(loads(&b, "A"));
   ASSERT_FALSE(fk.bad);
@@ -833,21 +836,26 @@ static void test_K04_layout_and_checks(void)
 
   ASSERT_EQ(sizes[0], 16);
   ASSERT_EQ(sizes[1], 105);
-  ASSERT_EQ(sizes[2], 1316);
+  ASSERT_EQ(sizes[2], BODY_LEN);
   ASSERT_EQ(sizes[3], OWLINK_STORE_RECORD_SIZE);
   make_nets(nets, pins);
   cfg_full(&cfg);
 
   /* A longer record (a later version's tail, the CRC over it all): the tail is ignored. */
   b = setup(true);
-  set_length(1, 1316U + 20U);
-  (void)memset(&fk.mem[1][BODY + 1316U], 0x5A, 20U);
+  set_length(1, BODY_LEN + 20U);
+  (void)memset(&fk.mem[1][BODY + BODY_LEN], 0x5A, 20U);
   fix_crc(1U);
   ASSERT_TRUE(loads(&b, "B"));
 
-  /* A shorter one, even with its CRC right: invalid (version 1 is the oldest). */
+  /* A shorter one, even with its CRC right: invalid (the shortest accepted is 1800 bytes, so a
+   * 0.15.0 record of 1316 is too). */
   b = setup(true);
-  set_length(1, 1300U);
+  set_length(1, 1316U);
+  fix_crc(1U);
+  ASSERT_TRUE(loads(&b, "A"));
+  b = setup(true);
+  set_length(1, BODY_LEN - 1U);
   fix_crc(1U);
   ASSERT_TRUE(loads(&b, "A"));
 
@@ -893,17 +901,17 @@ static void test_K04_layout_and_checks(void)
   /* The configuration's checks, with flag bit 0: a boolean of 2, a value the check refuses, a
    * host without a NUL. */
   b = setup(false);
-  ASSERT_EQ(owlink_store_save(&s_store, nets, pins, 8U, &cfg), OWLINK_OK);
+  ASSERT_EQ(owlink_store_save(&s_store, nets, pins, NMAX, &cfg), OWLINK_OK);
   poke((uint32_t)offsetof(owlink_store_body_t, prefer_last), 2U);
   ASSERT_TRUE(loads(&b, "A"));
   b = setup(false);
-  ASSERT_EQ(owlink_store_save(&s_store, nets, pins, 8U, &cfg), OWLINK_OK);
+  ASSERT_EQ(owlink_store_save(&s_store, nets, pins, NMAX, &cfg), OWLINK_OK);
   put32(&fk.mem[1][BODY + offsetof(owlink_store_body_t, poll_period_ms)], 0U);
   fix_crc(1U);
   ASSERT_TRUE(loads(&b, "A"));
   b = setup(false);
   cfg.inet_period_ms = 0U; /* the host unchecked by the configuration: only its NUL counts */
-  ASSERT_EQ(owlink_store_save(&s_store, nets, pins, 8U, &cfg), OWLINK_OK);
+  ASSERT_EQ(owlink_store_save(&s_store, nets, pins, NMAX, &cfg), OWLINK_OK);
   cfg.inet_period_ms = 60000U;
   (void)memset(&fk.mem[1][BODY + offsetof(owlink_store_body_t, inet_host)], 'h',
                OWLINK_STORE_HOST_MAX + 1U);
@@ -1029,7 +1037,7 @@ static void test_K05_results(void)
   ASSERT_EQ(owlink_store_save(&s_store2, nets, NULL, 1U, NULL), OWLINK_ERR_NOT_INIT);
   ASSERT_EQ(owlink_store_save(&s_store, NULL, NULL, 1U, NULL), OWLINK_ERR_NULL);
   ASSERT_EQ(owlink_store_save(&s_store, nets, NULL, 0U, NULL), OWLINK_ERR_NETWORKS);
-  ASSERT_EQ(owlink_store_save(&s_store, nine, NULL, 9U, NULL), OWLINK_ERR_NETWORKS);
+  ASSERT_EQ(owlink_store_save(&s_store, nine, NULL, NMAX + 1U, NULL), OWLINK_ERR_NETWORKS);
   one[0].ssid = "";
   one[0].password = NULL;
   ASSERT_EQ(owlink_store_save(&s_store, one, NULL, 1U, NULL), OWLINK_ERR_SSID);
@@ -1058,7 +1066,7 @@ static void test_K05_results(void)
   s_path[OWLINK_STORE_PATH_MAX + 1U] = '\0';
   ASSERT_EQ(owlink_store_save(&s_store, nets, NULL, 1U, &cfg), OWLINK_ERR_CONFIG);
   ASSERT_EQ(fk.write_calls, 0);
-  ASSERT_EQ(owlink_store_save(&s_store, nets, pins, 8U, NULL), OWLINK_OK);
+  ASSERT_EQ(owlink_store_save(&s_store, nets, pins, NMAX, NULL), OWLINK_OK);
 
   /* erase: NULL, not opened, then both slots gone. */
   ASSERT_EQ(owlink_store_erase(NULL), OWLINK_ERR_NULL);
@@ -1093,8 +1101,8 @@ static void test_K06_golden_bytes(void)
   ASSERT_TRUE(memcmp(m, "OWLS", 4U) == 0);
   ASSERT_EQ(m[4], 1);
   ASSERT_EQ(m[5], 0);
-  ASSERT_EQ(m[6], 0x24);
-  ASSERT_EQ(m[7], 0x05);
+  ASSERT_EQ(m[6], 0x08); /* length 1800 */
+  ASSERT_EQ(m[7], 0x07);
   ASSERT_EQ(get32(&m[8]), 1);
   ASSERT_EQ(get32(&m[BODY + 0U]), 40);       /* poll_period_ms */
   ASSERT_EQ(get32(&m[BODY + 60U]), 4500);    /* inet_timeout_ms */
@@ -1116,8 +1124,12 @@ static void test_K06_golden_bytes(void)
   ASSERT_TRUE(strcmp((const char *)&m[net0 + 105U], "cafe") == 0);
   ASSERT_EQ(m[net0 + 105U + 104U], 0);
   ASSERT_EQ(m[BODY + 1315U], 0);
+  ASSERT_EQ(m[BODY + 1316U], 0); /* values_len 0: no values */
+  ASSERT_EQ(m[BODY + 1317U], 0);
+  ASSERT_EQ(m[BODY + 1320U], 0);
+  ASSERT_EQ(m[BODY + 1799U], 0);
   /* The same input gives the same record, CRC included (the twin checks the same constant). */
-  ASSERT_EQ(get32(&m[12]), 0x0C69A7A4U);
+  ASSERT_EQ(get32(&m[12]), K06_CRC);
 }
 
 static void test_K07_backend_contract(void)
@@ -1337,7 +1349,7 @@ static void test_K09_defaults(void)
   (void)memset(&s_data, 0x5A, sizeof(s_data));
   ASSERT_EQ(owlink_store_data_fill(&s_data, nets, NULL, 0U, NULL), OWLINK_ERR_NETWORKS);
   ASSERT_TRUE(data_empty(&s_data));
-  ASSERT_EQ(owlink_store_data_fill(&s_data, nine, NULL, 9U, NULL), OWLINK_ERR_NETWORKS);
+  ASSERT_EQ(owlink_store_data_fill(&s_data, nine, NULL, NMAX + 1U, NULL), OWLINK_ERR_NETWORKS);
   one[0].ssid = "";
   one[0].password = NULL;
   ASSERT_EQ(owlink_store_data_fill(&s_data, one, NULL, 1U, NULL), OWLINK_ERR_SSID);
@@ -1351,8 +1363,8 @@ static void test_K09_defaults(void)
   (void)memset(&s_data, 0x5A, sizeof(s_data));
   ASSERT_EQ(owlink_store_data_fill(&s_data, nets, NULL, 1U, &cfg), OWLINK_ERR_CONFIG);
   ASSERT_TRUE(data_empty(&s_data));
-  ASSERT_EQ(owlink_store_data_fill(&s_data, nets, pins, 8U, NULL), OWLINK_OK);
-  ASSERT_EQ(s_data.count, 8);
+  ASSERT_EQ(owlink_store_data_fill(&s_data, nets, pins, NMAX, NULL), OWLINK_OK);
+  ASSERT_EQ(s_data.count, NMAX);
   ASSERT_FALSE(s_data.has_config);
   ASSERT_FALSE(fk.bad);
 }
@@ -1369,6 +1381,7 @@ static void test_K10_reload(void)
   int init_calls;
   int8_t current;
   uint32_t highest;
+  size_t n3 = (NMAX < 3U) ? NMAX : 3U;
 
   make_nets(nets, pins);
   (void)owlink_config_defaults(&cfg);
@@ -1393,14 +1406,14 @@ static void test_K10_reload(void)
   ASSERT_EQ(s_store.current, -1);
 
   /* A save, then reload: what was saved, the current slot and the sequence as open gives. */
-  ASSERT_EQ(owlink_store_save(&s_store, nets, pins, 3U, &cfg), OWLINK_OK);
+  ASSERT_EQ(owlink_store_save(&s_store, nets, pins, n3, &cfg), OWLINK_OK);
   ASSERT_EQ(owlink_store_reload(&s_store, &s_data), OWLINK_OK);
-  ASSERT_EQ(s_data.count, 3);
+  ASSERT_EQ(s_data.count, n3);
   ASSERT_EQ(s_data.sequence, 1);
   ASSERT_TRUE(s_data.has_config);
   ASSERT_EQ(s_data.config.cooldown_ms, 45000);
-  ASSERT_TRUE(strcmp(s_data.networks[2].ssid, nets[2].ssid) == 0);
-  ASSERT_EQ(s_data.bssids[2].addr[5], 0x22);
+  ASSERT_TRUE(strcmp(s_data.networks[n3 - 1U].ssid, nets[n3 - 1U].ssid) == 0);
+  ASSERT_TRUE(memcmp(s_data.bssids[n3 - 1U].addr, pins[n3 - 1U].addr, 6U) == 0);
   ASSERT_EQ(s_store.current, 0);
   ASSERT_EQ(s_store.highest, 1);
 
@@ -1434,13 +1447,710 @@ static void test_K10_reload(void)
   ASSERT_EQ(s_store.highest, 3);
   fk_clear_faults();
 
-  /* An erase, then reload: ERR_NO_ENTRY, nothing current, the highest sequence kept by the
-   * erase dropped as open drops it (a fresh scan). */
+  /* An erase, then reload: ERR_NO_ENTRY, nothing current, the highest sequence kept (never
+   * lowered once open), so the next save writes a new one. */
   ASSERT_EQ(owlink_store_erase(&s_store), OWLINK_OK);
   ASSERT_EQ(owlink_store_reload(&s_store, &s_data), OWLINK_ERR_NO_ENTRY);
   ASSERT_EQ(s_store.current, -1);
-  ASSERT_EQ(s_store.highest, 0);
+  ASSERT_EQ(s_store.highest, 3);
+  ASSERT_EQ(owlink_store_save(&s_store, nets, NULL, 1U, NULL), OWLINK_OK);
+  ASSERT_EQ(s_store.highest, 4);
+  ASSERT_EQ(owlink_store_reload(&s_store, &s_data), OWLINK_OK);
+  ASSERT_EQ(s_data.sequence, 4);
   ASSERT_FALSE(fk.bad);
+}
+
+/*=======================================================================================
+ * K11: the application's values, edits, the network limit and the sequence rules
+ *=======================================================================================*/
+
+/* The values block of a slot: its length, and whether its bytes are @p want (@p n bytes). */
+static uint16_t slot_values_len(uint8_t slot)
+{
+  const uint8_t *m = fk.mem[slot];
+
+  return (uint16_t)(m[BODY + 1316U] | (m[BODY + 1317U] << 8));
+}
+
+static bool slot_values_are(uint8_t slot, const char *want, size_t n)
+{
+  return (slot_values_len(slot) == n) && (memcmp(&fk.mem[slot][BODY + 1320U], want, n) == 0) &&
+         (fk.mem[slot][BODY + 1320U + n] == 0U);
+}
+
+static void edit_init(owlink_store_edit_t *e)
+{
+  (void)memset(e, 0, sizeof(*e));
+}
+
+/* Values: read_values(), owlink_store_value(), their bytes, a plain save keeping them. */
+static void test_K11a_values(void)
+{
+  static const char want[] = "broker\0mqtt.local\0empty\0\0name\0kitchen\0";
+  owlink_store_backend_t b = fk_backend();
+  owlink_network_t a = {"A", "passA"};
+  owlink_network_t c = {"C", NULL};
+  owlink_store_values_t v;
+  owlink_store_value_t set[3] = {{"name", "kitchen"}, {"broker", "mqtt.local"}, {"empty", ""}};
+  owlink_store_edit_t e;
+  int8_t slot;
+
+  /* NULL, not open, nothing stored; out empty each time. */
+  (void)memset(&v, 0x5A, sizeof(v));
+  ASSERT_EQ(owlink_store_read_values(NULL, &v), OWLINK_ERR_NULL);
+  ASSERT_EQ(v.len, 0);
+  ASSERT_EQ(v.area[0], 0);
+  (void)memset(&s_store2, 0, sizeof(s_store2));
+  ASSERT_EQ(owlink_store_read_values(&s_store2, NULL), OWLINK_ERR_NOT_INIT);
+  fk_reset();
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
+  (void)memset(&v, 0x5A, sizeof(v));
+  ASSERT_EQ(owlink_store_read_values(&s_store, &v), OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(v.len, 0);
+  ASSERT_EQ(owlink_store_read_values(&s_store, NULL), OWLINK_ERR_NO_ENTRY);
+
+  /* A save has none. */
+  ASSERT_EQ(owlink_store_save(&s_store, &a, NULL, 1U, NULL), OWLINK_OK);
+  ASSERT_EQ(owlink_store_read_values(&s_store, &v), OWLINK_OK);
+  ASSERT_EQ(v.len, 0);
+  ASSERT_TRUE(owlink_store_value(&v, "name") == NULL);
+  ASSERT_EQ(slot_values_len(0U), 0);
+
+  /* An edit setting three, in any order: written sorted by key, the rest zero. */
+  edit_init(&e);
+  e.set = set;
+  e.set_count = 3U;
+  (void)memset(&s_data, 0x5A, sizeof(s_data));
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, &s_data, &v), OWLINK_OK);
+  ASSERT_EQ(v.len, sizeof(want) - 1U);
+  ASSERT_TRUE(memcmp(v.area, want, sizeof(want) - 1U) == 0);
+  ASSERT_EQ(v.area[sizeof(want) - 1U], 0);
+  ASSERT_TRUE(strcmp(owlink_store_value(&v, "name"), "kitchen") == 0);
+  ASSERT_TRUE(strcmp(owlink_store_value(&v, "broker"), "mqtt.local") == 0);
+  ASSERT_TRUE(strcmp(owlink_store_value(&v, "empty"), "") == 0);
+  ASSERT_TRUE(owlink_store_value(&v, "nope") == NULL);
+  ASSERT_TRUE(owlink_store_value(&v, "nam") == NULL);
+  ASSERT_TRUE(owlink_store_value(NULL, "name") == NULL);
+  ASSERT_TRUE(owlink_store_value(&v, NULL) == NULL);
+  ASSERT_EQ(s_data.count, 1);
+  ASSERT_TRUE(strcmp(s_data.networks[0].ssid, "A") == 0);
+  ASSERT_EQ(s_data.sequence, 2);
+  slot = s_store.current;
+  ASSERT_EQ(slot, 1);
+  ASSERT_TRUE(slot_values_are(1U, want, sizeof(want) - 1U));
+  ASSERT_EQ(fk.mem[1][BODY + 1318U], 0);
+  ASSERT_EQ(fk.mem[1][BODY + 1319U], 0);
+  /* 1816 bytes written, nothing past them. */
+  ASSERT_EQ(fk.mem[1][OWLINK_STORE_RECORD_SIZE], 0xFF);
+
+  /* A plain save keeps them, with a configuration too. */
+  ASSERT_EQ(owlink_store_save(&s_store, &c, NULL, 1U, NULL), OWLINK_OK);
+  ASSERT_TRUE(slot_values_are(0U, want, sizeof(want) - 1U));
+  ASSERT_EQ(owlink_store_read_values(&s_store, &v), OWLINK_OK);
+  ASSERT_TRUE(strcmp(owlink_store_value(&v, "broker"), "mqtt.local") == 0);
+
+  /* Another store on the same backend reads them. */
+  ASSERT_EQ(owlink_store_open(&s_store2, &b, NULL, NULL, &s_data), OWLINK_OK);
+  ASSERT_TRUE(strcmp(s_data.networks[0].ssid, "C") == 0);
+  ASSERT_EQ(owlink_store_read_values(&s_store2, &v), OWLINK_OK);
+  ASSERT_TRUE(strcmp(owlink_store_value(&v, "name"), "kitchen") == 0);
+
+  /* NULL removes a key; replacing changes its value in place. */
+  set[0].key = "empty";
+  set[0].value = NULL;
+  set[1].key = "name";
+  set[1].value = "hall";
+  e.set_count = 2U;
+  ASSERT_EQ(owlink_store_edit(&s_store2, &e, NULL, &v), OWLINK_OK);
+  ASSERT_TRUE(owlink_store_value(&v, "empty") == NULL);
+  ASSERT_TRUE(strcmp(owlink_store_value(&v, "name"), "hall") == 0);
+  ASSERT_TRUE(slot_values_are((uint8_t)s_store2.current, "broker\0mqtt.local\0name\0hall\0", 28U));
+
+  /* After an erase nothing is current. */
+  ASSERT_EQ(owlink_store_erase(&s_store2), OWLINK_OK);
+  ASSERT_EQ(owlink_store_read_values(&s_store2, &v), OWLINK_ERR_NO_ENTRY);
+  ASSERT_FALSE(fk.bad);
+}
+
+/* The edit's results in their order, and out and vout untouched on each failure. */
+static void test_K11b_edit_results(void)
+{
+  owlink_store_backend_t b = fk_backend();
+  owlink_network_t a = {"A", "passA"};
+  owlink_network_t bad_ssid = {"", NULL};
+  owlink_network_t n65 = {"X", NULL};
+  owlink_bssid_t group = {{0x01U, 0U, 0U, 0U, 0U, 0U}};
+  char long_pass[OWLINK_PASSWORD_MAX_LEN + 2U];
+  char long_value[OWLINK_STORE_VALUE_MAX + 2U];
+  const char *keep_bad[1] = {"Bad"};
+  owlink_store_value_t set[17];
+  owlink_store_edit_t e;
+  owlink_store_data_t before;
+  owlink_store_values_t v;
+  owlink_store_values_t vbefore;
+  size_t k;
+
+  for (k = 0U; k < 17U; k++)
+  {
+    set[k].key = "k";
+    set[k].value = "v";
+  }
+  (void)memset(long_pass, 'p', OWLINK_PASSWORD_MAX_LEN + 1U);
+  long_pass[OWLINK_PASSWORD_MAX_LEN + 1U] = '\0';
+  n65.password = long_pass;
+  (void)memset(long_value, 'v', OWLINK_STORE_VALUE_MAX + 1U);
+  long_value[OWLINK_STORE_VALUE_MAX + 1U] = '\0';
+  (void)memset(&before, 0x5A, sizeof(before));
+  (void)memset(&vbefore, 0x5A, sizeof(vbefore));
+
+  /* NULL first, whatever else is wrong. */
+  edit_init(&e);
+  ASSERT_EQ(owlink_store_edit(NULL, &e, NULL, NULL), OWLINK_ERR_NULL);
+  ASSERT_EQ(owlink_store_edit(&s_store, NULL, NULL, NULL), OWLINK_ERR_NULL);
+  (void)memset(&s_store2, 0, sizeof(s_store2));
+  e.op = OWLINK_STORE_EDIT_FIRST;
+  ASSERT_EQ(owlink_store_edit(&s_store2, &e, NULL, NULL), OWLINK_ERR_NULL);
+  edit_init(&e);
+  e.set_count = 1U;
+  ASSERT_EQ(owlink_store_edit(&s_store2, &e, NULL, NULL), OWLINK_ERR_NULL);
+  edit_init(&e);
+  e.keep_count = 1U;
+  ASSERT_EQ(owlink_store_edit(&s_store2, &e, NULL, NULL), OWLINK_ERR_NULL);
+  /* Then not open, before a bad value. */
+  edit_init(&e);
+  ASSERT_EQ(owlink_store_edit(&s_store2, &e, NULL, NULL), OWLINK_ERR_NOT_INIT);
+  e.op = 4U;
+  ASSERT_EQ(owlink_store_edit(&s_store2, &e, NULL, NULL), OWLINK_ERR_NOT_INIT);
+
+  /* CONFIG: an op, the counts, a key, a value; the network's own result. */
+  fk_reset();
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(owlink_store_save(&s_store, &a, NULL, 1U, NULL), OWLINK_OK);
+  edit_init(&e);
+  e.op = 4U;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, &before, &vbefore), OWLINK_ERR_CONFIG);
+  edit_init(&e);
+  e.set = set;
+  e.set_count = 17U;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_ERR_CONFIG);
+  edit_init(&e);
+  e.keep = keep_bad;
+  e.keep_count = 17U;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_ERR_CONFIG);
+  e.keep_count = 1U;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_ERR_CONFIG);
+  edit_init(&e);
+  e.set = set;
+  e.set_count = 1U;
+  set[0].key = "Name";
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_ERR_CONFIG);
+  set[0].key = "";
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_ERR_CONFIG);
+  set[0].key = "sixteen_chars_xx";
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_ERR_CONFIG);
+  set[0].key = "fifteen_chars_x";
+  set[0].value = long_value;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_ERR_CONFIG);
+  set[0].value = "\xC0\x80";
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_ERR_CONFIG);
+  set[0].value = long_value; /* 64 bytes, with a stale sequence: CONFIG comes first */
+  e.sequence = s_store.highest + 7U;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_ERR_CONFIG);
+  e.sequence = 0U;
+  long_value[OWLINK_STORE_VALUE_MAX] = '\0';
+  set[0].value = long_value; /* 63 bytes: fine */
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, &v), OWLINK_OK);
+  ASSERT_EQ(v.len, 15U + 1U + 63U + 1U);
+  edit_init(&e);
+  e.op = OWLINK_STORE_EDIT_FIRST;
+  e.net = &bad_ssid;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_ERR_SSID);
+  e.net = &n65;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_ERR_PASSWORD);
+  e.net = &a;
+  e.bssid = &group;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_ERR_BSSID);
+
+  /* STORAGE: the current slot unreadable and the rescan's first read failing; the store as it
+   * was. */
+  edit_init(&e);
+  fk.flip_read_slot = s_store.current;
+  fk.fail_read_call = fk.read_calls + 3;
+  {
+    int8_t current = s_store.current;
+    uint32_t highest = s_store.highest;
+
+    (void)memset(&s_data, 0x5A, sizeof(s_data));
+    (void)memset(&v, 0x5A, sizeof(v));
+    ASSERT_EQ(owlink_store_edit(&s_store, &e, &s_data, &v), OWLINK_ERR_STORAGE);
+    ASSERT_TRUE(memcmp(&s_data, &before, sizeof(before)) == 0);
+    ASSERT_TRUE(memcmp(&v, &vbefore, sizeof(v)) == 0);
+    ASSERT_EQ(s_store.current, current);
+    ASSERT_EQ(s_store.highest, highest);
+  }
+  fk_clear_faults();
+
+  /* STALE: another sequence; then nothing stored with a sequence. */
+  e.sequence = s_store.highest + 7U;
+  (void)memset(&s_data, 0x5A, sizeof(s_data));
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, &s_data, NULL), OWLINK_ERR_STALE);
+  ASSERT_TRUE(memcmp(&s_data, &before, sizeof(before)) == 0);
+  e.sequence = s_store.highest;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_OK);
+  ASSERT_EQ(owlink_store_erase(&s_store), OWLINK_OK);
+  e.sequence = 5U;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_ERR_STALE);
+
+  /* NO_ENTRY: nothing stored and not FIRST; FIRST then makes a record of that network alone. */
+  e.sequence = 0U;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_ERR_NO_ENTRY);
+  e.op = OWLINK_STORE_EDIT_MOVE;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_ERR_NO_ENTRY);
+  edit_init(&e);
+  e.op = OWLINK_STORE_EDIT_FIRST;
+  e.net = &a;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, &s_data, &v), OWLINK_OK);
+  ASSERT_EQ(s_data.count, 1);
+  ASSERT_FALSE(s_data.has_config);
+  ASSERT_EQ(v.len, 0);
+
+  /* After an erase, the erased record's sequence is stale too. */
+  {
+    uint32_t old = s_store.highest;
+
+    ASSERT_EQ(owlink_store_erase(&s_store), OWLINK_OK);
+    edit_init(&e);
+    e.op = OWLINK_STORE_EDIT_FIRST;
+    e.net = &a;
+    e.sequence = old;
+    ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_ERR_STALE);
+    e.sequence = 0U;
+    ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_OK);
+  }
+
+  /* An index out of range: CONFIG; forgetting the only network: NETWORKS; both untouched. */
+  edit_init(&e);
+  e.op = OWLINK_STORE_EDIT_MOVE;
+  e.i = 0U;
+  e.j = 1U;
+  (void)memset(&s_data, 0x5A, sizeof(s_data));
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, &s_data, NULL), OWLINK_ERR_CONFIG);
+  ASSERT_TRUE(memcmp(&s_data, &before, sizeof(before)) == 0);
+  e.op = OWLINK_STORE_EDIT_FORGET;
+  e.i = 1U;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_ERR_CONFIG);
+  e.i = 0U;
+  (void)memset(&v, 0x5A, sizeof(v));
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, &v), OWLINK_ERR_NETWORKS);
+  ASSERT_TRUE(memcmp(&v, &vbefore, sizeof(v)) == 0);
+
+  /* A write that fails: STORAGE, the slot erased, current and highest kept, out untouched. */
+  edit_init(&e);
+  fk.write_false = true;
+  {
+    int8_t current = s_store.current;
+    uint32_t highest = s_store.highest;
+
+    (void)memset(&s_data, 0x5A, sizeof(s_data));
+    ASSERT_EQ(owlink_store_edit(&s_store, &e, &s_data, NULL), OWLINK_ERR_STORAGE);
+    ASSERT_TRUE(memcmp(&s_data, &before, sizeof(before)) == 0);
+    ASSERT_EQ(s_store.current, current);
+    ASSERT_EQ(s_store.highest, highest);
+    ASSERT_EQ(fk.mem[(current == 0) ? 1 : 0][0], 0xFF);
+  }
+  fk_clear_faults();
+  ASSERT_FALSE(fk.bad);
+}
+
+/* The network steps, pins moving with their networks, the configuration and values kept. */
+static void test_K11c_edit_networks(void)
+{
+  owlink_store_backend_t b = fk_backend();
+  owlink_network_t nets[8];
+  owlink_bssid_t pins[8];
+  owlink_network_t fresh = {"fresh", "pw"};
+  owlink_bssid_t fresh_pin = {{0x02U, 1U, 2U, 3U, 4U, 5U}};
+  owlink_config_t cfg;
+  owlink_store_value_t set[1] = {{"name", "x"}};
+  owlink_store_edit_t e;
+  owlink_store_values_t v;
+  size_t i;
+
+  make_nets(nets, pins);
+  cfg_full(&cfg);
+  fk_reset();
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(owlink_store_save(&s_store, nets, pins, NMAX, &cfg), OWLINK_OK);
+  edit_init(&e);
+  e.set = set;
+  e.set_count = 1U;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_OK);
+
+  /* MOVE the last to the front, then back: the order, the pins, the configuration, the values. */
+  edit_init(&e);
+  e.op = OWLINK_STORE_EDIT_MOVE;
+  e.i = (uint8_t)(NMAX - 1U);
+  e.j = 0U;
+  e.sequence = s_store.highest;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, &s_data, &v), OWLINK_OK);
+  ASSERT_EQ(s_data.count, NMAX);
+  ASSERT_TRUE(strcmp(s_data.networks[0].ssid, nets[NMAX - 1U].ssid) == 0);
+  ASSERT_TRUE(memcmp(s_data.bssids[0].addr, pins[NMAX - 1U].addr, 6U) == 0);
+  for (i = 1U; i < NMAX; i++)
+  {
+    ASSERT_TRUE(strcmp(s_data.networks[i].ssid, nets[i - 1U].ssid) == 0);
+    ASSERT_TRUE(text_same(s_data.networks[i].password, nets[i - 1U].password));
+    ASSERT_TRUE(memcmp(s_data.bssids[i].addr, pins[i - 1U].addr, 6U) == 0);
+  }
+  ASSERT_TRUE(s_data.has_config);
+  ASSERT_TRUE(cfg_same(&s_data.config, &cfg));
+  ASSERT_TRUE(strcmp(owlink_store_value(&v, "name"), "x") == 0);
+  e.i = 0U;
+  e.j = (uint8_t)(NMAX - 1U);
+  e.sequence = s_store.highest;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, &s_data, NULL), OWLINK_OK);
+  for (i = 0U; i < NMAX; i++)
+  {
+    ASSERT_TRUE(strcmp(s_data.networks[i].ssid, nets[i].ssid) == 0);
+  }
+  /* Onto itself: a save all the same. */
+  e.i = 1U;
+  e.j = 1U;
+  e.sequence = 0U;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, &s_data, NULL), OWLINK_OK);
+
+  /* FORGET the first: the rest move up, the entries past the count zero. */
+  edit_init(&e);
+  e.op = OWLINK_STORE_EDIT_FORGET;
+  e.i = 0U;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, &s_data, NULL), OWLINK_OK);
+  ASSERT_EQ(s_data.count, NMAX - 1U);
+  ASSERT_TRUE(strcmp(s_data.networks[0].ssid, nets[1].ssid) == 0);
+  {
+    const uint8_t *m = fk.mem[s_store.current];
+    uint32_t past = BODY + 475U + (uint32_t)(105U * (NMAX - 1U));
+
+    ASSERT_EQ(m[BODY + 91U], NMAX - 1U);
+    ASSERT_EQ(m[past], 0);
+    ASSERT_EQ(m[past + 104U], 0);
+  }
+
+  /* FIRST: a new one goes first; then the same SSID moves to the front, not doubled. */
+  edit_init(&e);
+  e.op = OWLINK_STORE_EDIT_FIRST;
+  e.net = &fresh;
+  e.bssid = &fresh_pin;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, &s_data, NULL), OWLINK_OK);
+  ASSERT_EQ(s_data.count, NMAX);
+  ASSERT_TRUE(strcmp(s_data.networks[0].ssid, "fresh") == 0);
+  ASSERT_TRUE(strcmp(s_data.networks[0].password, "pw") == 0);
+  ASSERT_TRUE(memcmp(s_data.bssids[0].addr, fresh_pin.addr, 6U) == 0);
+  e.net = &nets[NMAX - 1U];
+  e.bssid = NULL;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, &s_data, NULL), OWLINK_OK);
+  ASSERT_EQ(s_data.count, NMAX);
+  ASSERT_TRUE(strcmp(s_data.networks[0].ssid, nets[NMAX - 1U].ssid) == 0);
+  ASSERT_TRUE(memcmp(s_data.bssids[0].addr, "\0\0\0\0\0\0", 6U) == 0);
+  ASSERT_TRUE(strcmp(s_data.networks[1].ssid, "fresh") == 0);
+  for (i = 2U; i < NMAX; i++)
+  {
+    ASSERT_TRUE(strcmp(s_data.networks[i].ssid, nets[i - 1U].ssid) == 0);
+  }
+  /* Full, a new one: the last is dropped. */
+  e.net = &nets[0];
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, &s_data, &v), OWLINK_OK);
+  ASSERT_EQ(s_data.count, NMAX);
+  ASSERT_TRUE(strcmp(s_data.networks[0].ssid, nets[0].ssid) == 0);
+  ASSERT_TRUE(strcmp(s_data.networks[NMAX - 1U].ssid,
+                     (NMAX >= 4U) ? nets[NMAX - 3U].ssid
+                                  : ((NMAX == 3U) ? "fresh" : nets[NMAX - 1U].ssid)) == 0);
+  ASSERT_TRUE(strcmp(owlink_store_value(&v, "name"), "x") == 0);
+  ASSERT_TRUE(cfg_same(&s_data.config, &cfg));
+  ASSERT_EQ(s_store.record.body.count, NMAX); /* dropped from the record, not only the copy */
+  ASSERT_FALSE(fk.bad);
+}
+
+/* make_room and keep; values filling the area exactly. */
+static void test_K11d_make_room(void)
+{
+  owlink_store_backend_t b = fk_backend();
+  owlink_network_t a = {"A", NULL};
+  char v63[OWLINK_STORE_VALUE_MAX + 1U];
+  static const char *const fill_keys[6] = {"a1", "a2", "a3", "b1", "field", "z9"};
+  const char *keep[1] = {"a1"};
+  owlink_store_value_t set[6];
+  owlink_store_value_t one[1];
+  owlink_store_edit_t e;
+  owlink_store_values_t v;
+  size_t k;
+
+  (void)memset(v63, 'v', OWLINK_STORE_VALUE_MAX);
+  v63[OWLINK_STORE_VALUE_MAX] = '\0';
+  fk_reset();
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(owlink_store_save(&s_store, &a, NULL, 1U, NULL), OWLINK_OK);
+
+  /* Six pairs of 2 to 5 byte keys (15 in all) and 63-byte values: 15 + 6 * 65 = 405 bytes. */
+  for (k = 0U; k < 6U; k++)
+  {
+    set[k].key = fill_keys[k];
+    set[k].value = v63;
+  }
+  edit_init(&e);
+  e.set = set;
+  e.set_count = 6U;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, &v), OWLINK_OK);
+  ASSERT_EQ(v.len, 405U);
+
+  /* A 15-byte key with a 63-byte value (80 bytes) doesn't fit in what is left. */
+  one[0].key = "fifteen_chars_x";
+  one[0].value = v63;
+  edit_init(&e);
+  e.set = one;
+  e.set_count = 1U;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_ERR_CONFIG);
+  /* make_room removes the last key in neither set nor keep: z9 ("field" kept). */
+  {
+    const char *keep2[2] = {"field", "a1"};
+
+    e.make_room = true;
+    e.keep = keep2;
+    e.keep_count = 2U;
+    ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, &v), OWLINK_OK);
+    ASSERT_TRUE(owlink_store_value(&v, "z9") == NULL);
+    ASSERT_TRUE(owlink_store_value(&v, "field") != NULL);
+    ASSERT_TRUE(owlink_store_value(&v, "a1") != NULL);
+    ASSERT_TRUE(owlink_store_value(&v, "b1") != NULL);
+    ASSERT_TRUE(owlink_store_value(&v, "fifteen_chars_x") != NULL);
+  }
+  /* Nothing removable left beyond what keep holds: no room is CONFIG. */
+  {
+    const char *keep_all[6] = {"a1", "a2", "a3", "b1", "field", "fifteen_chars_x"};
+
+    one[0].key = "zz_second_long";
+    e.keep = keep_all;
+    e.keep_count = 6U;
+    ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_ERR_CONFIG);
+    e.keep = keep;
+    e.keep_count = 1U;
+    ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, &v), OWLINK_OK);
+    ASSERT_TRUE(owlink_store_value(&v, "a1") != NULL); /* kept */
+    ASSERT_TRUE(owlink_store_value(&v, "fifteen_chars_x") == NULL); /* the last unnamed */
+    ASSERT_TRUE(owlink_store_value(&v, "zz_second_long") != NULL);
+    ASSERT_TRUE(v.len <= OWLINK_STORE_VALUES_MAX);
+  }
+  /* Six fields of the longest key and value fill the area exactly, whatever was there. */
+  {
+    static const char *const keys[6] = {"k00000000000001", "k00000000000002", "k00000000000003",
+                                        "k00000000000004", "k00000000000005", "k00000000000006"};
+
+    for (k = 0U; k < 6U; k++)
+    {
+      set[k].key = keys[k];
+      set[k].value = v63;
+    }
+    edit_init(&e);
+    e.set = set;
+    e.set_count = 6U;
+    e.keep = keys;
+    e.keep_count = 6U;
+    e.make_room = true;
+    ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, &v), OWLINK_OK);
+    ASSERT_EQ(v.len, OWLINK_STORE_VALUES_MAX);
+    ASSERT_EQ(slot_values_len((uint8_t)s_store.current), OWLINK_STORE_VALUES_MAX);
+    /* From an empty area, without make_room: they fit exactly too. */
+    ASSERT_EQ(owlink_store_erase(&s_store), OWLINK_OK);
+    ASSERT_EQ(owlink_store_save(&s_store, &a, NULL, 1U, NULL), OWLINK_OK);
+    e.keep = NULL;
+    e.keep_count = 0U;
+    e.make_room = false;
+    ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, &v), OWLINK_OK);
+    ASSERT_EQ(v.len, OWLINK_STORE_VALUES_MAX);
+  }
+  ASSERT_FALSE(fk.bad);
+}
+
+/* The sequence: never 0, never lowered by a rescan; a bad current slot rescanned. */
+static void test_K11e_sequence_and_rescan(void)
+{
+  owlink_store_backend_t b;
+  owlink_network_t c = {"C", NULL};
+  owlink_store_value_t set[1] = {{"name", "old"}};
+  owlink_store_edit_t e;
+  owlink_store_values_t v;
+
+  /* After 0xFFFFFFFF comes 1, and it loads as the later record. */
+  b = setup(false);
+  set_seq(0U, 0xFFFFFFFFU);
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_OK);
+  ASSERT_EQ(s_store.highest, 0xFFFFFFFFU);
+  ASSERT_EQ(owlink_store_save(&s_store, &c, NULL, 1U, NULL), OWLINK_OK);
+  ASSERT_EQ(get32(&fk.mem[1][8]), 1);
+  ASSERT_TRUE(loads(&b, "C"));
+
+  /* A current slot gone bad: save rescans, keeps the older slot's values, and writes a
+   * sequence past the highest seen (never a repeat). */
+  b = setup(false); /* A in slot 0, sequence 1 */
+  edit_init(&e);
+  e.set = set;
+  e.set_count = 1U;
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_OK); /* slot 1, sequence 2 */
+  set[0].value = "new";
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_OK); /* slot 0, sequence 3 */
+  ASSERT_EQ(s_store.current, 0);
+  fk.mem[0][BODY + 40U] ^= 0x01U; /* its CRC no longer passes */
+  ASSERT_EQ(owlink_store_save(&s_store, &c, NULL, 1U, NULL), OWLINK_OK);
+  ASSERT_EQ(s_store.highest, 4);
+  ASSERT_EQ(get32(&fk.mem[0][8]), 4); /* slot 1 was current after the rescan */
+  ASSERT_EQ(owlink_store_read_values(&s_store, &v), OWLINK_OK);
+  ASSERT_TRUE(strcmp(owlink_store_value(&v, "name"), "old") == 0);
+
+  /* A bad values block in the current slot: the same through an edit. */
+  b = setup(false);
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, NULL, NULL), OWLINK_OK); /* slot 1 "new" */
+  fk.mem[1][BODY + 1316U] = 0xFFU; /* values_len 255: the zeros past the pair are an empty key */
+  fix_crc(1U);
+  edit_init(&e);
+  ASSERT_EQ(owlink_store_edit(&s_store, &e, &s_data, &v), OWLINK_OK);
+  ASSERT_EQ(v.len, 0); /* slot 0's record had none */
+  ASSERT_EQ(s_store.highest, 3);
+  ASSERT_FALSE(fk.bad);
+}
+
+/* A values block breaking a rule makes the record invalid; slot 0 loads instead. */
+static void test_K11f_bad_blocks(void)
+{
+  static const char *const blocks[8] = {
+      "Name\0x\0",          /* a capital */
+      "b\0x\0a\0y\0",       /* keys not increasing */
+      "a\0x\0a\0y\0",       /* a key twice */
+      "\0x\0",              /* an empty key */
+      "a\0\xC0\x80\0",      /* an overlong form */
+      "a\0x",               /* no NUL at the end */
+      "sixteen_chars_xx\0x\0",
+      "a\0x\0b"};           /* a pair cut short */
+  static const uint8_t lens[8] = {7U, 8U, 8U, 3U, 5U, 3U, 19U, 6U};
+  owlink_store_backend_t b;
+  size_t k;
+
+  for (k = 0U; k < 8U; k++)
+  {
+    b = setup(true);
+    fk.mem[1][BODY + 1316U] = lens[k];
+    fk.mem[1][BODY + 1317U] = 0U;
+    (void)memcpy(&fk.mem[1][BODY + 1320U], blocks[k], lens[k]);
+    fix_crc(1U);
+    ASSERT_TRUE(loads(&b, "A"));
+  }
+  /* 480 bytes exactly, valid: loads. A length of 481: invalid. */
+  b = setup(true);
+  {
+    uint8_t *area = &fk.mem[1][BODY + 1320U];
+    size_t at = 0U;
+    int n = 0;
+
+    while (at + 80U <= OWLINK_STORE_VALUES_MAX)
+    {
+      (void)snprintf((char *)&area[at], 16U, "k%014d", n);
+      (void)memset(&area[at + 16U], 'v', 63U);
+      area[at + 79U] = 0U;
+      at += 80U;
+      n++;
+    }
+    fk.mem[1][BODY + 1316U] = (uint8_t)(OWLINK_STORE_VALUES_MAX & 0xFFU);
+    fk.mem[1][BODY + 1317U] = (uint8_t)(OWLINK_STORE_VALUES_MAX >> 8);
+    fix_crc(1U);
+    ASSERT_TRUE(loads(&b, "B"));
+    fk.mem[1][BODY + 1316U] = (uint8_t)((OWLINK_STORE_VALUES_MAX + 1U) & 0xFFU);
+    fix_crc(1U);
+    ASSERT_TRUE(loads(&b, "A"));
+  }
+  /* Both records gone bad after open: a read finds nothing after its rescan. */
+  b = setup(true);
+  fk.mem[0][BODY] ^= 0x01U;
+  fk.mem[1][BODY] ^= 0x01U;
+  {
+    owlink_store_values_t v;
+
+    ASSERT_EQ(owlink_store_read_values(&s_store, &v), OWLINK_ERR_NO_ENTRY);
+    ASSERT_EQ(v.len, 0U);
+    ASSERT_EQ(s_store.current, -1);
+  }
+  ASSERT_FALSE(fk.bad);
+}
+
+/* The network limit: a record of 8 loads its first ones; a save and an edit write at most the
+ * limit; one more is refused. */
+static void test_K11g_limit(void)
+{
+  owlink_store_backend_t b = fk_backend();
+  owlink_network_t nets[8];
+  owlink_bssid_t pins[8];
+  owlink_store_edit_t e;
+  uint32_t net0 = BODY + 475U;
+  size_t i;
+
+  make_nets(nets, pins);
+  fk_reset();
+  ASSERT_EQ(owlink_store_open(&s_store, &b, NULL, NULL, &s_data), OWLINK_ERR_NO_ENTRY);
+  ASSERT_EQ(owlink_store_save(&s_store, nets, pins, NMAX, NULL), OWLINK_OK);
+  /* Make it a record of 8, as a build with a larger limit writes. */
+  for (i = NMAX; i < 8U; i++)
+  {
+    uint8_t *n = &fk.mem[0][net0 + (uint32_t)(105U * i)];
+
+    (void)memset(n, 0, 105U);
+    (void)snprintf((char *)n, 33U, "extra%u", (unsigned int)i);
+  }
+  fk.mem[0][BODY + 91U] = 8U;
+  fix_crc(0U);
+  ASSERT_EQ(owlink_store_open(&s_store2, &b, NULL, NULL, &s_data), OWLINK_OK);
+  ASSERT_EQ(s_data.count, NMAX);
+  for (i = 0U; i < NMAX; i++)
+  {
+    ASSERT_TRUE(strcmp(s_data.networks[i].ssid, nets[i].ssid) == 0);
+  }
+  /* An edit writes at most the limit. */
+  edit_init(&e);
+  ASSERT_EQ(owlink_store_edit(&s_store2, &e, &s_data, NULL), OWLINK_OK);
+  ASSERT_EQ(fk.mem[1][BODY + 91U], NMAX);
+  ASSERT_EQ(fk.mem[1][net0 + (uint32_t)(105U * (8U - 1U))], (NMAX == 8U) ? 'n' : 0);
+  ASSERT_FALSE(fk.bad);
+}
+
+/* The UTF-8 and key checks the handler shares. */
+static void test_K11h_utf8_and_keys(void)
+{
+  static const char *const good[9] = {"", "abc", "\xC3\xA9", "\xE2\x82\xAC", "\xF0\x9F\x98\x80",
+                                      "\xF4\x8F\xBF\xBF", "\xED\x9F\xBF", "\xEE\x80\x80",
+                                      "\xC2\x80"};
+  static const char *const bad[14] = {"\xC0\x80",         "\xC1\xBF",     "\xE0\x80\x80",
+                                      "\xE0\x9F\xBF",     "\xED\xA0\x80", "\xF0\x80\x80\x80",
+                                      "\xF4\x90\x80\x80", "\xF5\x80\x80\x80", "\xFF",
+                                      "\x80",             "\xC3",         "\xE2\x82",
+                                      "\xF0\x9F\x98",     "\xC3\x28"};
+  size_t k;
+
+  for (k = 0U; k < 9U; k++)
+  {
+    ASSERT_TRUE(owlink_store_utf8(good[k], strlen(good[k])));
+  }
+  for (k = 0U; k < 14U; k++)
+  {
+    ASSERT_FALSE(owlink_store_utf8(bad[k], strlen(bad[k])));
+  }
+  /* A sequence cut by the length, even with its bytes after it. */
+  ASSERT_FALSE(owlink_store_utf8("\xC3\xA9", 1U));
+  ASSERT_FALSE(owlink_store_utf8("\xE2\x82\xAC", 2U));
+  ASSERT_TRUE(owlink_store_key_ok("a"));
+  ASSERT_TRUE(owlink_store_key_ok("abc_123"));
+  ASSERT_TRUE(owlink_store_key_ok("fifteen_chars_x"));
+  ASSERT_FALSE(owlink_store_key_ok(""));
+  ASSERT_FALSE(owlink_store_key_ok("sixteen_chars_xx"));
+  ASSERT_FALSE(owlink_store_key_ok("A"));
+  ASSERT_FALSE(owlink_store_key_ok("a-b"));
+  ASSERT_FALSE(owlink_store_key_ok(" a"));
+  ASSERT_FALSE(owlink_store_key_ok(NULL));
 }
 
 int main(void)
@@ -1456,6 +2166,14 @@ int main(void)
   RUN(test_K08_core_checks);
   RUN(test_K09_defaults);
   RUN(test_K10_reload);
+  RUN(test_K11a_values);
+  RUN(test_K11b_edit_results);
+  RUN(test_K11c_edit_networks);
+  RUN(test_K11d_make_room);
+  RUN(test_K11e_sequence_and_rescan);
+  RUN(test_K11f_bad_blocks);
+  RUN(test_K11g_limit);
+  RUN(test_K11h_utf8_and_keys);
   printf("%d tests, %d asserts, %d failures\n", s_tests_run, s_asserts, s_tests_fail);
   return (s_tests_fail == 0) ? 0 : 1;
 }
