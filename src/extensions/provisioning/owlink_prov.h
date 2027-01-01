@@ -290,6 +290,7 @@ typedef struct
   uint32_t try_t0;
   uint32_t try_limit;
   uint32_t try_base;
+  uint8_t try_retries; /* the network given again after a passing failure */
   owlink_result_t try_refused;
   int8_t final_slot;
   uint32_t final_t0;

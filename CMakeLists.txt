@@ -38,7 +38,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     cmake_minimum_required(VERSION 3.22)
     # No default: a build of another kind (desktop, Pico) that ESP-IDF's tools run stops here
     # instead of turning into an ESP-IDF build of some example.
-    set(OWLINK_ESP_IDF_EXAMPLES basic)
+    set(OWLINK_ESP_IDF_EXAMPLES basic provisioning)
     set(OWLINK_EXAMPLE "" CACHE STRING "The ESP-IDF example to build")
     set_property(CACHE OWLINK_EXAMPLE PROPERTY STRINGS ${OWLINK_ESP_IDF_EXAMPLES})
     if(NOT OWLINK_EXAMPLE IN_LIST OWLINK_ESP_IDF_EXAMPLES)
@@ -72,8 +72,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     # basic: bare metal, lwIP in the background. freertos: under FreeRTOS (the presets
     # pico-w-freertos and pico2-w-freertos; the kernel is the submodule lib/FreeRTOS-Kernel).
     # storage: the store on the board's flash, bare metal and under FreeRTOS (pico-w-storage,
-    # pico2-w-storage).
-    set(OWLINK_PICO_EXAMPLES basic freertos storage)
+    # pico2-w-storage). provisioning: the setup page and Improv (pico-w-provisioning,
+    # pico2-w-provisioning).
+    set(OWLINK_PICO_EXAMPLES basic freertos storage provisioning)
     set(OWLINK_PICO_EXAMPLE basic CACHE STRING "The Pico example to build")
     set_property(CACHE OWLINK_PICO_EXAMPLE PROPERTY STRINGS ${OWLINK_PICO_EXAMPLES})
     if(NOT OWLINK_PICO_EXAMPLE IN_LIST OWLINK_PICO_EXAMPLES)
@@ -219,13 +220,18 @@ if(OWLINK_BUILD_TESTS)
   # Win32 threads on Windows, else pthreads.
   add_executable(test_owlink_prov tests/test_owlink_prov.c)
   target_link_libraries(test_owlink_prov PRIVATE owlink)
+  # The same suite with OWLINK_DEBUG_PROV_TRACE on: it builds, passes, and traces.
+  add_executable(test_owlink_prov_trace tests/test_owlink_prov.c
+                 src/extensions/provisioning/owlink_prov.c)
+  target_compile_definitions(test_owlink_prov_trace PRIVATE OWLINK_DEBUG_PROV_TRACE=1)
+  target_link_libraries(test_owlink_prov_trace PRIVATE owlink)
   add_executable(test_owlink_ring tests/test_owlink_ring.c)
   target_link_libraries(test_owlink_ring PRIVATE owlink)
   if(NOT WIN32)
     find_package(Threads REQUIRED)
     target_link_libraries(test_owlink_ring PRIVATE Threads::Threads)
   endif()
-  foreach(t test_owlink_prov test_owlink_ring)
+  foreach(t test_owlink_prov test_owlink_prov_trace test_owlink_ring)
     set_target_properties(${t} PROPERTIES
       C_STANDARD 99
       C_STANDARD_REQUIRED ON
@@ -238,6 +244,9 @@ if(OWLINK_BUILD_TESTS)
     add_test(NAME ${t} COMMAND ${t})
   endforeach()
   set_tests_properties(test_owlink_ring PROPERTIES TIMEOUT 120)
+  set_tests_properties(test_owlink_prov_trace PROPERTIES
+    PASS_REGULAR_EXPRESSION "PROV web 0: GET / host=192\\.168\\.4\\.1 -> setup"
+    FAIL_REGULAR_EXPRESSION "FAIL")
 
   # The core under real threads, through the host's OpenRTOSAL adapter: Win32 on Windows
   # (MinGW included, whose posix thread model has pthreads too), else pthreads. The choice
@@ -296,7 +305,23 @@ if(OWLINK_BUILD_TESTS)
       target_compile_options(test_owlink_lwip PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_test(NAME test_owlink_lwip COMMAND test_owlink_lwip)
-    message(STATUS "OpenWiFiLink: L01 runs against lwIP in ${OWLINK_LWIP_DIR}")
+    # L02: the setup page's lwIP interface on the same footing.
+    add_executable(test_owlink_prov_lwip tests/test_owlink_prov_lwip.c
+                                         src/extensions/provisioning/lwip/owlink_prov_lwip.c)
+    target_include_directories(test_owlink_prov_lwip PRIVATE src tests/lwip_host
+                                                             "${OWLINK_LWIP_DIR}/src/include")
+    target_compile_definitions(test_owlink_prov_lwip PRIVATE OWLINK_PROV_LWIP=1)
+    set_target_properties(test_owlink_prov_lwip PROPERTIES
+      C_STANDARD 99
+      C_STANDARD_REQUIRED ON
+      C_EXTENSIONS OFF)
+    if(MSVC)
+      target_compile_options(test_owlink_prov_lwip PRIVATE /W4 /WX)
+    else()
+      target_compile_options(test_owlink_prov_lwip PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME test_owlink_prov_lwip COMMAND test_owlink_prov_lwip)
+    message(STATUS "OpenWiFiLink: L01 and L02 run against lwIP in ${OWLINK_LWIP_DIR}")
   elseif(OWLINK_REQUIRE_L01)
     message(FATAL_ERROR "OpenWiFiLink: no lwIP in ${OWLINK_LWIP_DIR} for L01: give it in "
                         "OWLINK_LWIP_DIR")
@@ -304,9 +329,9 @@ if(OWLINK_BUILD_TESTS)
     message(STATUS "OpenWiFiLink: no lwIP in ${OWLINK_LWIP_DIR}, so no L01 test")
   endif()
 
-  # The ESP32 ports' socket probe modules on this host's sockets (N01, N02): POSIX only (MinGW
-  # and MSVC have no fcntl()). The HTTP module is built with send renamed, for the test's
-  # wrapper.
+  # The ESP32 ports' socket probe modules on this host's sockets (N01, N02) and the setup
+  # page's sockets interface (N03): POSIX only (MinGW and MSVC have no fcntl()). The HTTP
+  # module is built with send renamed, for the test's wrapper.
   if(UNIX)
     add_library(owlink_sockets_http OBJECT src/probes/esp_idf/owlink_esp_idf_http.c)
     target_include_directories(owlink_sockets_http PRIVATE src)
@@ -325,6 +350,17 @@ if(OWLINK_BUILD_TESTS)
       target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endforeach()
     add_test(NAME test_owlink_sockets COMMAND test_owlink_sockets)
+    # N03: the setup page's sockets interface, real sockets on high ports.
+    add_executable(test_owlink_prov_sockets tests/test_owlink_prov_sockets.c
+                   src/extensions/provisioning/esp_idf/owlink_prov_sockets.c)
+    target_include_directories(test_owlink_prov_sockets PRIVATE src)
+    target_compile_definitions(test_owlink_prov_sockets PRIVATE OWLINK_SOCKET_HOST_TEST)
+    set_target_properties(test_owlink_prov_sockets PROPERTIES
+      C_STANDARD 99
+      C_STANDARD_REQUIRED ON
+      C_EXTENSIONS OFF)
+    target_compile_options(test_owlink_prov_sockets PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME test_owlink_prov_sockets COMMAND test_owlink_prov_sockets)
   endif()
 
   find_package(Python3 COMPONENTS Interpreter)

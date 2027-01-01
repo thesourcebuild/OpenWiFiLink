@@ -21,6 +21,25 @@
       }
     },
     {
+      "name": "esp-idf-provisioning",
+      "displayName": "ESP-IDF: provisioning",
+      "description": "examples/esp-idf/provisioning, in ESP-IDF's environment: idf.py --preset esp-idf-provisioning, or the ESP-IDF extension's project configuration",
+      "generator": "Ninja",
+      "binaryDir": "build/esp-idf-provisioning",
+      "cacheVariables": {
+        "ESP_PLATFORM": "1",
+        "OWLINK_EXAMPLE": "provisioning",
+        "SDKCONFIG": "./build/esp-idf-provisioning/sdkconfig"
+      },
+      "vendor": {
+        "espressif/vscode-esp-idf": {
+          "settings": [
+            { "type": "compileArgs", "value": ["-DPYTHON_DEPS_CHECKED=1", "--preset", "${presetName}"] }
+          ]
+        }
+      }
+    },
+    {
       "name": "pico-w",
       "displayName": "Pico W",
       "description": "examples/pico/basic for the Pico W (bare metal, lwIP in the background), with the Pico SDK of PICO_SDK_PATH (its toolchain: PICO_TOOLCHAIN_PATH or the PATH), or else the SDK and toolchain the Raspberry Pi Pico VS Code extension installs",
@@ -97,6 +116,32 @@
       }
     },
     {
+      "name": "pico-w-provisioning",
+      "displayName": "Pico W, provisioning",
+      "description": "examples/pico/provisioning for the Pico W: the setup page and Improv, bare metal (two targets: Improv over USB stdio, and on uart1)",
+      "generator": "Ninja",
+      "binaryDir": "build/pico-w-provisioning",
+      "cacheVariables": {
+        "PICO_BOARD": "pico_w",
+        "OWLINK_PICO_EXAMPLE": "provisioning",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "pico2-w-provisioning",
+      "displayName": "Pico 2 W, provisioning",
+      "description": "examples/pico/provisioning for the Pico 2 W: the setup page and Improv, bare metal (two targets: Improv over USB stdio, and on uart1)",
+      "generator": "Ninja",
+      "binaryDir": "build/pico2-w-provisioning",
+      "cacheVariables": {
+        "PICO_BOARD": "pico2_w",
+        "OWLINK_PICO_EXAMPLE": "provisioning",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
       "name": "desktop",
       "displayName": "Desktop",
       "description": "The owlink library and the tests (C, and the MicroPython twin under Python), with the host's compiler",
@@ -119,12 +164,15 @@
   ],
   "buildPresets": [
     { "name": "esp-idf", "configurePreset": "esp-idf" },
+    { "name": "esp-idf-provisioning", "configurePreset": "esp-idf-provisioning" },
     { "name": "pico-w", "configurePreset": "pico-w" },
     { "name": "pico2-w", "configurePreset": "pico2-w" },
     { "name": "pico-w-freertos", "configurePreset": "pico-w-freertos" },
     { "name": "pico2-w-freertos", "configurePreset": "pico2-w-freertos" },
     { "name": "pico-w-storage", "configurePreset": "pico-w-storage" },
     { "name": "pico2-w-storage", "configurePreset": "pico2-w-storage" },
+    { "name": "pico-w-provisioning", "configurePreset": "pico-w-provisioning" },
+    { "name": "pico2-w-provisioning", "configurePreset": "pico2-w-provisioning" },
     { "name": "desktop", "configurePreset": "desktop", "configuration": "Debug" },
     { "name": "sanitize", "configurePreset": "sanitize" }
   ],

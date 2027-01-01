@@ -89,9 +89,11 @@ static const char *s_slow[MAX_BAD];     /* a join to one of these stays JOINING 
 static const char *s_bad_pass;          /* a join with this password fails too */
 static bool s_no_open;
 static bool s_drop;                     /* the link reads DOWN (a connection dropped) */
+static int s_fail_next;                 /* the next joins that fail with s_bad_why */
+static bool s_join_failing;             /* the latest join is one of them */
 
 /* The fake scan. */
-#define MAX_SCAN 24
+#define MAX_SCAN 32
 static owlink_scan_entry_t s_scan[MAX_SCAN];
 static int s_scan_n;
 static bool s_scan_ok;
@@ -129,6 +131,11 @@ static bool mp_join(void *ctx, const char *ssid, const char *password)
   s_join_open = (password == NULL);
   s_joins++;
   s_drop = false;
+  s_join_failing = (s_fail_next > 0);
+  if (s_fail_next > 0)
+  {
+    s_fail_next--;
+  }
   return true;
 }
 
@@ -148,7 +155,7 @@ static void mp_link(void *ctx, owlink_link_status_t *out)
   {
     out->link = OWLINK_LINK_DOWN;
   }
-  else if (in_list(s_bad, s_joined) ||
+  else if (in_list(s_bad, s_joined) || s_join_failing ||
            ((s_bad_pass != NULL) && (strcmp(s_join_pass, s_bad_pass) == 0)))
   {
     out->link = OWLINK_LINK_FAILED;
@@ -945,6 +952,8 @@ static void reset_all(void)
   s_bad_why = OWLINK_REASON_AUTH_FAILED;
   s_no_open = false;
   s_drop = false;
+  s_fail_next = 0;
+  s_join_failing = false;
   s_scan_n = 0;
   s_scan_ok = true;
   s_scan_result = OWLINK_SCAN_DONE;
@@ -1271,6 +1280,9 @@ static void test_V01_sessions(void)
   ASSERT_EQ(prov_state(), OWLINK_PROV_OFF);
   ASSERT_TRUE(ev_find(0, OWLINK_PROV_EVENT_SAVED) >= 0);
   ASSERT_EQ(s_ev[s_ev_n - 1].id, OWLINK_PROV_EVENT_STOPPED);
+  ASSERT_EQ(ev_find(0, OWLINK_PROV_EVENT_FAILED), -1); /* its own end: not abandoned */
+  parse_out();
+  ASSERT_EQ(pk_find(0, OWLINK_IMPROV_TYPE_ERROR, OWLINK_IMPROV_ERROR_UNABLE), -1);
   ASSERT_EQ(mgr_state(), OWLINK_STATE_CONNECTED);
   ASSERT_STR(s_joined, "Cafe");
 
@@ -1649,6 +1661,231 @@ static void test_V03_fails(void)
  * V04 the access point and the station
  *=======================================================================================*/
 
+/*=======================================================================================
+ * V03 a try that fails: the retries within it
+ *=======================================================================================*/
+
+/* The number of FAILED events. */
+static int failed_events(void)
+{
+  int k;
+  int n = 0;
+
+  for (k = 0; k < s_ev_n; k++)
+  {
+    n += (s_ev[k].id == OWLINK_PROV_EVENT_FAILED) ? 1 : 0;
+  }
+  return n;
+}
+
+static void test_V03c_retries(void)
+{
+  int joins;
+  int k;
+  uint32_t t0;
+
+  /* The first join fails once with ASSOC_FAILED (cyw43's first join after boot): the manager
+   * joins again after its own backoff (810 ms here), and it's saved; no FAILED, Improv stays
+   * Provisioning, no error 0x03. In a session and outside one. */
+  reset_all();
+  s_bad_why = OWLINK_REASON_ASSOC_FAILED;
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  joins = s_joins;
+  s_fail_next = 1;
+  s_ser_out_len = 0U;
+  improv_wifi("Cafe", "cafepass1");
+  run(500U);
+  ASSERT_EQ(s_joins - joins, 1); /* the retry waits for the backoff */
+  run(1500U);
+  ASSERT_EQ(s_joins - joins, 2);
+  ASSERT_TRUE(ev_find(0, OWLINK_PROV_EVENT_SAVED) >= 0);
+  ASSERT_EQ(failed_events(), 0);
+  ASSERT_STR(s_joined, "Cafe");
+  parse_out();
+  ASSERT_EQ(pk_find(0, OWLINK_IMPROV_TYPE_ERROR, OWLINK_IMPROV_ERROR_UNABLE), -1);
+  ASSERT_TRUE(pk_find(0, OWLINK_IMPROV_TYPE_STATE, OWLINK_IMPROV_STATE_PROVISIONED) >= 0);
+  ASSERT_EQ(pk_find(0, OWLINK_IMPROV_TYPE_STATE, OWLINK_IMPROV_STATE_READY), -1);
+  reset_all();
+  s_bad_why = OWLINK_REASON_DHCP_TIMEOUT;
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  s_fail_next = 3; /* the third retry joins, after backoffs of 0.8, 1.4 and 4.9 s */
+  improv_wifi("Cafe", "cafepass1");
+  run(12000U);
+  ASSERT_TRUE(ev_find(0, OWLINK_PROV_EVENT_SAVED) >= 0);
+  ASSERT_EQ(failed_events(), 0);
+
+  /* ASSOC_FAILED every time: FAILED after 4 joins (3 retries), each after the manager's backoff,
+   * its reason the last one's; never a radio restart (restart_after_failures 5). */
+  reset_all();
+  s_bad[0] = "Cafe";
+  s_bad_why = OWLINK_REASON_ASSOC_FAILED;
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  joins = s_joins;
+  s_ser_out_len = 0U;
+  improv_wifi("Cafe", "cafepass1");
+  {
+    uint32_t at[8];
+    int n = 0;
+    int i;
+
+    t0 = s_clock;
+    while ((s_clock - t0) < 20000U)
+    {
+      int before = s_joins;
+
+      step(50U);
+      if ((s_joins > before) && (n < 8))
+      {
+        at[n++] = s_clock;
+      }
+    }
+    ASSERT_EQ(n, 4);
+    for (i = 1; i < n; i++)
+    {
+      ASSERT_TRUE((at[i] - at[i - 1]) >= 800U); /* spaced by the backoff, not at once */
+    }
+  }
+  ASSERT_EQ(s_joins - joins, 4);
+  ASSERT_EQ(failed_events(), 1);
+  k = ev_find(0, OWLINK_PROV_EVENT_FAILED);
+  if (k >= 0)
+  {
+    ASSERT_EQ(s_ev[k].fail, OWLINK_PROV_FAIL_JOIN);
+    ASSERT_EQ(s_ev[k].join_reason, OWLINK_REASON_ASSOC_FAILED);
+  }
+  ASSERT_EQ(s_restarts, 0);
+  ASSERT_EQ(prov_state(), OWLINK_PROV_ACTIVE);
+  parse_out();
+  k = pk_find(0, OWLINK_IMPROV_TYPE_ERROR, OWLINK_IMPROV_ERROR_UNABLE);
+  ASSERT_TRUE(k >= 0);
+  ASSERT_EQ(pk_find(k + 1, OWLINK_IMPROV_TYPE_ERROR, OWLINK_IMPROV_ERROR_UNABLE), -1);
+  /* The next try has its own retries: its first join fails once, then it joins. */
+  s_bad[0] = NULL;
+  s_fail_next = 1;
+  improv_wifi("Cafe", "cafepass1");
+  run(3000U);
+  ASSERT_TRUE(ev_find(0, OWLINK_PROV_EVENT_SAVED) >= 0);
+  ASSERT_EQ(failed_events(), 1);
+
+  /* Fewer failures than restart_after_failures: 3 allows 2 retries (3 joins), 1 none; with the
+   * backoff at 0 ms, never a radio restart. */
+  {
+    static const uint8_t restart[2] = {3U, 1U};
+    static const int expect[2] = {3, 1};
+    int r;
+
+    for (r = 0; r < 2; r++)
+    {
+      reset_all();
+      s_bad[0] = "Cafe";
+      s_bad_why = OWLINK_REASON_ASSOC_FAILED;
+      s_cfg.restart_after_failures = restart[r];
+      s_cfg.jitter_pct = 100U;
+      s_rand = 0U;
+      ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+      run(200U);
+      to_active();
+      joins = s_joins;
+      improv_wifi("Cafe", "cafepass1");
+      run(5000U);
+      ASSERT_EQ(s_joins - joins, expect[r]);
+      ASSERT_EQ(failed_events(), 1);
+      ASSERT_EQ(s_restarts, 0);
+    }
+  }
+
+  /* A wrong password, no such network, the whole join timeout: one join, then FAILED. */
+  reset_all();
+  s_bad[0] = "Cafe";
+  s_bad_why = OWLINK_REASON_AUTH_FAILED;
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  joins = s_joins;
+  improv_wifi("Cafe", "wrongpass");
+  run(2000U);
+  ASSERT_EQ(s_joins - joins, 1);
+  ASSERT_EQ(failed_events(), 1);
+  reset_all();
+  s_bad[0] = "Cafe";
+  s_bad_why = OWLINK_REASON_AP_NOT_FOUND;
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  joins = s_joins;
+  improv_wifi("Cafe", "cafepass1");
+  run(2000U);
+  ASSERT_EQ(s_joins - joins, 1);
+  ASSERT_EQ(failed_events(), 1);
+  reset_all();
+  s_slow[0] = "Cafe"; /* the manager's own join timeout: JOIN_TIMEOUT at 20 s */
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  joins = s_joins;
+  improv_wifi("Cafe", "cafepass1");
+  run(23000U);
+  ASSERT_EQ(failed_events(), 1);
+  k = ev_find(0, OWLINK_PROV_EVENT_FAILED);
+  if (k >= 0)
+  {
+    ASSERT_EQ(s_ev[k].join_reason, OWLINK_REASON_JOIN_TIMEOUT);
+  }
+  ASSERT_EQ(s_joins - joins, 1);
+
+  /* A retry never outlives the try: the first join fails, the second hangs; FAILED (TIMEOUT)
+   * 28 s after the try began, not after the retry. */
+  reset_all();
+  s_bad_why = OWLINK_REASON_ASSOC_FAILED;
+  s_slow[0] = "Cafe";
+  s_cfg.join_timeout_ms = 60000U;
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  s_fail_next = 1;
+  improv_wifi("Cafe", "cafepass1");
+  step(50U);
+  ASSERT_EQ(prov_state(), OWLINK_PROV_TRYING);
+  t0 = s_clock;
+  while ((prov_state() == OWLINK_PROV_TRYING) && ((s_clock - t0) < 40000U))
+  {
+    step(50U);
+  }
+  ASSERT_TRUE((s_clock - t0) >= 27900U);
+  ASSERT_TRUE((s_clock - t0) <= 28100U);
+  k = ev_find(0, OWLINK_PROV_EVENT_FAILED);
+  ASSERT_TRUE((k >= 0) && (s_ev[k].fail == OWLINK_PROV_FAIL_TIMEOUT));
+
+  /* A retry sends the manager nothing: no requests owed, the same intent; it joins again on its
+   * own after the backoff. */
+  reset_all();
+  s_bad_why = OWLINK_REASON_ASSOC_FAILED;
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  s_fail_next = 1;
+  improv_wifi("Cafe", "cafepass1");
+  for (k = 0; (k < 40) && (s_prov.try_retries == 0U); k++)
+  {
+    step(50U);
+  }
+  ASSERT_EQ(s_prov.try_retries, 1);
+  {
+    owlink_prov_status_t st;
+
+    ASSERT_EQ(owlink_prov_get_status(&s_prov, &st), OWLINK_OK);
+    ASSERT_EQ(st.requests_owed, 0);
+  }
+  run(2000U);
+  ASSERT_TRUE(ev_find(0, OWLINK_PROV_EVENT_SAVED) >= 0);
+  ASSERT_EQ(failed_events(), 0);
+}
+
 static void test_V04_access_point(void)
 {
   int k;
@@ -1663,6 +1900,7 @@ static void test_V04_access_point(void)
   to_active();
   k = http_save("ssid=Cafe&password=cafepass1");
   step(50U);
+  step(50U); /* the final page: 2 KB a poll */
   ASSERT_TRUE(strstr(http_reply(k), "This setup network goes away") != NULL);
   ASSERT_EQ(s_ap_stops, 0);
   ASSERT_EQ(s_joins, 1); /* only Home so far */
@@ -1671,8 +1909,11 @@ static void test_V04_access_point(void)
   ASSERT_EQ(s_closes, 1);
   run(500U);
   ASSERT_STR(s_joined, "Cafe");
-  /* It joined with no access point: the session ends at once. */
+  /* It joined with no access point: the session ends at once, SAVED then STOPPED. */
   ASSERT_EQ(prov_state(), OWLINK_PROV_OFF);
+  ASSERT_EQ(ev_find(0, OWLINK_PROV_EVENT_FAILED), -1);
+  ASSERT_EQ(s_ev[s_ev_n - 1].id, OWLINK_PROV_EVENT_STOPPED);
+  ASSERT_EQ(s_ev[s_ev_n - 2].id, OWLINK_PROV_EVENT_SAVED);
 
   /* Without ended(): 1500 ms after end(). */
   reset_all();
@@ -1794,6 +2035,8 @@ static void test_V04_access_point(void)
  * V05 the scan list
  *=======================================================================================*/
 
+static bool length_agrees(const char *reply);
+
 static void test_V05_scan(void)
 {
   int k;
@@ -1812,6 +2055,8 @@ static void test_V05_scan(void)
     (void)snprintf(name, sizeof(name), "W%02d", i);
     add_scan(name, (int16_t)(-80 - i), false);
   }
+  add_scan("Mid", -70, false);
+  add_scan("Late", -45, false); /* the list full: in place of the weakest */
   ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
   run(200U);
   to_active();
@@ -1821,19 +2066,43 @@ static void test_V05_scan(void)
     ASSERT_EQ(owlink_prov_get_status(&s_prov, &st), OWLINK_OK);
     ASSERT_EQ(st.scan_count, 16);
   }
-  ASSERT_STR(s_prov.nets[0].ssid, "Alpha");
-  ASSERT_EQ(s_prov.nets[0].rssi_dbm, -50);
+  /* The 16 strongest, strongest first. */
+  ASSERT_STR(s_prov.nets[0].ssid, "Late");
+  ASSERT_STR(s_prov.nets[1].ssid, "Alpha");
+  ASSERT_EQ(s_prov.nets[1].rssi_dbm, -50);
+  ASSERT_STR(s_prov.nets[2].ssid, "<b>&\"'");
+  ASSERT_STR(s_prov.nets[3].ssid, "Mid");
+  ASSERT_STR(s_prov.nets[4].ssid, "W00");
+  ASSERT_STR(s_prov.nets[15].ssid, "W11");
   for (i = 0; i < (int)s_prov.net_count; i++)
   {
     ASSERT_TRUE(s_prov.nets[i].ssid[0] != '\0'); /* no hidden one */
+    ASSERT_TRUE((i == 0) || (s_prov.nets[i - 1].rssi_dbm >= s_prov.nets[i].rssi_dbm));
   }
-  ASSERT_TRUE(s_prov.nets[0].open);
+  ASSERT_TRUE(s_prov.nets[1].open);
 
-  /* The page lists them, escaped. */
+  /* The dropdown lists them, escaped: a lock or "open", the signal's bars as text. */
   k = http_connect("GET / HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n");
-  run(100U);
+  run(300U); /* about 4 KB, 2 KB a poll */
+  ASSERT_TRUE(s_ns[k].ended);
+  ASSERT_TRUE(length_agrees(http_reply(k)));
   ASSERT_TRUE(strstr(http_reply(k), "&lt;b&gt;&amp;&quot;&#39;") != NULL);
   ASSERT_TRUE(strstr(http_reply(k), "<b>&") == NULL);
+  ASSERT_TRUE(strstr(http_reply(k), "<select name=\"ssid\" onchange=\"this.form.other.hidden="
+                                    "this.value!=''\"><option value=\"Late\">Late &middot; "
+                                    "&#128274; &middot; &#9602;&#9604;&#9606;&#9608;</option>"
+                                    "<option value=\"Alpha\">Alpha &middot; open &middot; "
+                                    "&#9602;&#9604;&#9606;&#9608;</option>") != NULL);
+  ASSERT_TRUE(strstr(http_reply(k), "<option value=\"&lt;b&gt;&amp;&quot;&#39;\">&lt;b&gt;&amp;"
+                                    "&quot;&#39; &middot; &#128274; &middot; &#9602;&#9604;"
+                                    "&#9606;</option><option value=\"Mid\">Mid &middot; &#128274;"
+                                    " &middot; &#9602;&#9604;</option><option value=\"W00\">W00 "
+                                    "&middot; &#128274; &middot; &#9602;</option>") != NULL);
+  ASSERT_TRUE(strstr(http_reply(k), "W12") == NULL);
+  ASSERT_TRUE(strstr(http_reply(k), "<option value=\"\">Other network&hellip;</option></select>"
+                                    "</label><input name=\"other\" placeholder=\"Network name\""
+                                    " maxlength=\"32\" autocapitalize=\"none\" "
+                                    "autocomplete=\"off\" hidden>") != NULL);
 
   /* A refused scan_start() tried again for 5 s, then the list stays. */
   reset_all();
@@ -1938,8 +2207,36 @@ static void test_V06_http(void)
   run(100U);
   ASSERT_TRUE(strstr(http_reply(k), "No network tried yet") != NULL);
 
+  /* The icons browsers ask for: an empty 404 on the access point's host, not the redirect. */
+  {
+    static const char *const icons[] = {
+        "GET /favicon.ico HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n",
+        "GET /favicon.ico?v=2 HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n",
+        "GET /apple-touch-icon.png HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n",
+        "GET /apple-touch-icon-precomposed.png HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n",
+    };
+    size_t j;
+
+    for (j = 0U; j < (sizeof(icons) / sizeof(icons[0])); j++)
+    {
+      k = http_connect(icons[j]);
+      run(100U);
+      ASSERT_STR(http_reply(k), "HTTP/1.0 404 Not Found\r\nConnection: close\r\n"
+                                "Content-Length: 0\r\n\r\n");
+    }
+  }
+  k = http_connect("GET /favicon.ico HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n\r\n");
+  run(100U);
+  ASSERT_TRUE(strstr(http_reply(k), "302 Found") != NULL);
+  k = http_connect("POST /favicon.ico HTTP/1.1\r\nHost: 192.168.4.1\r\nContent-Length: 0\r\n\r\n");
+  run(100U);
+  ASSERT_TRUE(strstr(http_reply(k), "302 Found") != NULL);
+  k = http_connect("GET /favicon.icon HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n");
+  run(100U);
+  ASSERT_TRUE(strstr(http_reply(k), "302 Found") != NULL);
+
   /* A request split over reads, 3 connections at once, a response in pieces. */
-  s_send_limit = 37U;
+  s_send_limit = 137U;
   a = http_connect("GET / HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n");
   b = http_connect("GET /status HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n");
   c = http_connect("GET /x HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n");
@@ -1997,6 +2294,56 @@ static void test_V06_http(void)
     ASSERT_STR(pass, "p&w");
   }
 
+  /* "other": the typed network, used only when no listed one is chosen. */
+  {
+    static const struct
+    {
+      const char *body;
+      uint8_t outcome;
+      const char *ssid;
+    } cases[] = {
+        {"ssid=&other=Hidden+Net&password=pw", OWLINK_WEB_FORM_OK, "Hidden Net"},
+        {"other=Typed&password=pw", OWLINK_WEB_FORM_OK, "Typed"},
+        {"ssid=Alpha&other=Typed", OWLINK_WEB_FORM_OK, "Alpha"},
+        {"ssid=Alpha&other=%zz", OWLINK_WEB_FORM_OK, "Alpha"},
+        {"ssid=Alpha&other=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", OWLINK_WEB_FORM_OK, "Alpha"},
+        {"ssid=&other=%zz", OWLINK_WEB_FORM_BAD, NULL},
+        {"ssid=&other=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", OWLINK_WEB_FORM_LONG, NULL},
+        {"ssid=&other=&password=pw", OWLINK_WEB_FORM_NO_SSID, NULL},
+    };
+    size_t j;
+
+    for (j = 0U; j < (sizeof(cases) / sizeof(cases[0])); j++)
+    {
+      ASSERT_EQ(owlink_web_form((const uint8_t *)cases[j].body, strlen(cases[j].body), ssid,
+                                pass),
+                cases[j].outcome);
+      if (cases[j].ssid != NULL)
+      {
+        ASSERT_STR(ssid, cases[j].ssid);
+      }
+    }
+  }
+
+  /* With no list, the typed network is the one choice: no dropdown, the name required. */
+  {
+    owlink_web_page_t pg;
+    static uint8_t out[8192];
+    size_t total = 0U;
+    size_t n;
+
+    (void)memset(&pg, 0, sizeof(pg));
+    pg.port = 80U;
+    pg.kind = OWLINK_WEB_PAGE_SETUP;
+    n = owlink_web_response(&pg, out, sizeof(out) - 1U, 0U, &total);
+    out[n] = 0U;
+    ASSERT_TRUE(strstr((const char *)out, "<label>Network<input name=\"other\" "
+                                          "placeholder=\"Network name\" maxlength=\"32\" "
+                                          "autocapitalize=\"none\" autocomplete=\"off\" "
+                                          "required></label>") != NULL);
+    ASSERT_TRUE(strstr((const char *)out, "<select") == NULL);
+  }
+
   /* The parser on its own: streamed headers, a long header that isn't kept passes, Host with a
    * port. */
   {
@@ -2049,12 +2396,34 @@ static void test_V06_http(void)
   run(200U);
   k = http_connect("GET /status HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n");
   run(100U);
-  ASSERT_TRUE(strstr(http_reply(k), "Joining Cafe") != NULL);
+  ASSERT_TRUE(strstr(http_reply(k), "Joining <b>Cafe</b>") != NULL);
+  /* While trying: fetched again in the background, a plain reload without JavaScript. */
+  ASSERT_TRUE(strstr(http_reply(k), "fetch('/status'") != NULL);
+  ASSERT_TRUE(strstr(http_reply(k), "<noscript><meta http-equiv=\"refresh\" content=\"2\">"
+                                    "</noscript>") != NULL);
   s_slow[0] = NULL;
   run(500U);
   k = http_connect("GET /status HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n");
   run(100U);
-  ASSERT_TRUE(strstr(http_reply(k), "Connected to Cafe as 192.168.1.50, and saved") != NULL);
+  ASSERT_TRUE(strstr(http_reply(k), "Connected to <b>Cafe</b> as 192.168.1.50, and saved") !=
+              NULL);
+  ASSERT_TRUE(strstr(http_reply(k), "<script>") == NULL);
+  ASSERT_TRUE(strstr(http_reply(k), "refresh") == NULL);
+
+  /* A typed network (no listed one chosen) tried like a listed one. */
+  reset_all();
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  (void)http_save("ssid=&other=Cafe&password=cafepass1");
+  step(50U);
+  {
+    owlink_prov_status_t st;
+
+    ASSERT_EQ(owlink_prov_get_status(&s_prov, &st), OWLINK_OK);
+    ASSERT_EQ(st.state, OWLINK_PROV_TRYING);
+    ASSERT_STR(st.ssid, "Cafe");
+  }
 }
 
 /*=======================================================================================
@@ -2910,6 +3279,7 @@ static void test_V01b_sessions(void)
   ASSERT_TRUE(ev_find(0, OWLINK_PROV_EVENT_SAVED) >= 0);
   ASSERT_EQ(s_ev[s_ev_n - 1].id, OWLINK_PROV_EVENT_STOPPED);
   ASSERT_EQ(s_ev[s_ev_n - 1].result, OWLINK_OK);
+  ASSERT_EQ(ev_find(0, OWLINK_PROV_EVENT_FAILED), -1);
   ASSERT_EQ(mgr_state(), OWLINK_STATE_CONNECTED);
   ASSERT_STR(s_joined, "Cafe");
 }
@@ -3092,7 +3462,7 @@ static void test_V05b_scan(void)
   run(200U);
   to_active();
   ASSERT_EQ(s_prov.net_count, 0);
-  s_send_limit = 20U;
+  s_send_limit = 100U;
   k = http_connect("GET / HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n");
   step(50U);
   ASSERT_FALSE(s_ns[k].ended);
@@ -3138,7 +3508,7 @@ static void test_V05b_scan(void)
   ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
   run(200U);
   to_active();
-  s_send_limit = 20U;
+  s_send_limit = 100U;
   k = http_connect("GET / HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n");
   step(50U);
   s_scan_result = OWLINK_SCAN_DONE;
@@ -3238,13 +3608,13 @@ static void test_V06b_http(void)
   to_active();
   (void)http_save("ssid=Cafe&password=cafepass1");
   run(200U);
-  s_send_limit = 10U;
+  s_send_limit = 60U;
   k = http_connect("GET /status HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n");
   step(50U);
   s_slow[0] = NULL;
-  run(4000U); /* one 10-byte piece a poll */
+  run(4000U); /* one 60-byte piece a poll */
   ASSERT_TRUE(length_agrees(http_reply(k)));
-  ASSERT_TRUE(strstr(http_reply(k), "Joining Cafe") != NULL);
+  ASSERT_TRUE(strstr(http_reply(k), "Joining <b>Cafe</b>") != NULL);
   s_send_limit = 0U;
 }
 
@@ -3968,34 +4338,34 @@ static void test_V06c_bytes(void)
   (void)memcpy(p.ip, ip, 4U);
   p.port = 80U;
   p.kind = OWLINK_WEB_PAGE_SETUP;
-  ASSERT_TRUE(page_pinned(&p, 748U, 0xBBCC6B62UL));
+  ASSERT_TRUE(page_pinned(&p, 2347U, 0xE70867B8UL));
   p.nets = nets;
   p.count = 2U;
-  ASSERT_TRUE(page_pinned(&p, 895U, 0x58E0F743UL));
+  ASSERT_TRUE(page_pinned(&p, 2633U, 0x16EDDB05UL));
   p.kind = OWLINK_WEB_PAGE_STATUS;
   p.outcome = OWLINK_WEB_OUT_NONE;
-  ASSERT_TRUE(page_pinned(&p, 502U, 0x3F489478UL));
+  ASSERT_TRUE(page_pinned(&p, 1787U, 0xC159C278UL));
   (void)snprintf(p.ssid, sizeof(p.ssid), "Caf\xc3\xa9 & Co");
   p.outcome = OWLINK_WEB_OUT_TRYING;
-  ASSERT_TRUE(page_pinned(&p, 545U, 0xD912A993UL));
+  ASSERT_TRUE(page_pinned(&p, 2379U, 0x5FEAABA4UL));
   p.outcome = OWLINK_WEB_OUT_SAVED;
   p.has_ip = true;
   p.sta_ip[0] = 192U;
   p.sta_ip[1] = 168U;
   p.sta_ip[2] = 1U;
   p.sta_ip[3] = 50U;
-  ASSERT_TRUE(page_pinned(&p, 536U, 0xCFEBA29EUL));
+  ASSERT_TRUE(page_pinned(&p, 1902U, 0xAFAF0736UL));
   p.outcome = OWLINK_WEB_OUT_UNSAVED;
   p.has_ip = false;
-  ASSERT_TRUE(page_pinned(&p, 524U, 0x8D29B5C7UL));
+  ASSERT_TRUE(page_pinned(&p, 1890U, 0x3B3CC100UL));
   p.outcome = OWLINK_WEB_OUT_FAILED;
   p.why = "AUTH_FAILED";
-  ASSERT_TRUE(page_pinned(&p, 523U, 0xC7670822UL));
+  ASSERT_TRUE(page_pinned(&p, 1848U, 0xA6C60217UL));
   p.kind = OWLINK_WEB_PAGE_FINAL;
-  ASSERT_TRUE(page_pinned(&p, 569U, 0x5BA29817UL));
+  ASSERT_TRUE(page_pinned(&p, 1895U, 0x712650FBUL));
   p.kind = OWLINK_WEB_PAGE_REFUSED;
   p.why = "no network name";
-  ASSERT_TRUE(page_pinned(&p, 508U, 0x473BA54AUL));
+  ASSERT_TRUE(page_pinned(&p, 1821U, 0x307970C0UL));
   p.kind = OWLINK_WEB_PAGE_TO_STATUS;
   ASSERT_TRUE(page_pinned(&p, 83U, 0x9745A062UL));
   p.kind = OWLINK_WEB_PAGE_TO_ROOT;
@@ -4006,6 +4376,8 @@ static void test_V06c_bytes(void)
   ASSERT_TRUE(page_pinned(&p, 96U, 0x0D92AB6BUL));
   p.kind = OWLINK_WEB_PAGE_BAD;
   ASSERT_TRUE(page_pinned(&p, 104U, 0xE73A5322UL));
+  p.kind = OWLINK_WEB_PAGE_NOT_FOUND;
+  ASSERT_TRUE(page_pinned(&p, 64U, 0x66EBEB89UL));
 
   n = owlink_improv_frame(f, sizeof(f), OWLINK_IMPROV_TYPE_STATE, &four, 1U);
   ASSERT_TRUE(pinned(f, n, 13U, 0x437BF003UL));
@@ -4041,6 +4413,7 @@ int main(void)
   RUN(test_V01b_sessions);
   RUN(test_V02b_joins);
   RUN(test_V03b_fails);
+  RUN(test_V03c_retries);
   RUN(test_V04b_access_point);
   RUN(test_V05b_scan);
   RUN(test_V06b_http);

@@ -355,10 +355,13 @@ static uint8_t owlink_web_decode(const uint8_t *v, size_t len, char *out, size_t
 uint8_t owlink_web_form(const uint8_t *body, size_t len, char ssid[33], char password[65])
 {
   uint8_t outcome = OWLINK_WEB_FORM_OK;
+  uint8_t other_outcome = OWLINK_WEB_FORM_OK;
+  char other[33];
   size_t at = 0U;
 
   ssid[0] = '\0';
   password[0] = '\0';
+  other[0] = '\0';
   while ((outcome == OWLINK_WEB_FORM_OK) && (at < len))
   {
     size_t end = at;
@@ -385,12 +388,25 @@ uint8_t owlink_web_form(const uint8_t *body, size_t len, char ssid[33], char pas
       {
         outcome = owlink_web_decode(&body[eq + 1U], end - eq - 1U, password, 64U);
       }
+      else if ((name_len == 5U) && (memcmp(&body[at], "other", 5U) == 0))
+      {
+        other_outcome = owlink_web_decode(&body[eq + 1U], end - eq - 1U, other, 32U);
+      }
       else
       {
         /* Another field: ignored. */
       }
     }
     at = end + 1U;
+  }
+  if ((outcome == OWLINK_WEB_FORM_OK) && (ssid[0] == '\0'))
+  {
+    /* No listed network chosen: the typed one, whose field only counts now. */
+    outcome = other_outcome;
+    if (outcome == OWLINK_WEB_FORM_OK)
+    {
+      (void)memcpy(ssid, other, sizeof(other));
+    }
   }
   if ((outcome == OWLINK_WEB_FORM_OK) && (ssid[0] == '\0'))
   {
@@ -497,113 +513,167 @@ static void put_html(owlink_web_emit_t *e, const char *s)
   }
 }
 
-static void put_head(owlink_web_emit_t *e, const char *title, bool refresh)
+static void put_head(owlink_web_emit_t *e, bool refresh)
 {
-  put(e, "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+  put(e, "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
          "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
   if (refresh)
   {
-    put(e, "<meta http-equiv=\"refresh\" content=\"2\">");
+    put(e, "<noscript><meta http-equiv=\"refresh\" content=\"2\"></noscript>");
   }
-  put(e, "<title>");
-  put(e, title);
-  put(e, "</title><style>body{font-family:sans-serif;margin:1em;max-width:30em}"
-         "input,button{font-size:1em;width:100%;margin:.3em 0;padding:.4em}</style>"
-         "</head><body><h1>");
-  put(e, title);
-  put(e, "</h1>");
+  put(e, "<title>Wi-Fi setup</title><style>"
+         ":root{color-scheme:light dark;--a:#2563eb;--l:#d1d5db;--c:#fff;--g:#f3f4f6;"
+         "--t:#6b7280}@media(prefers-color-scheme:dark){:root{--a:#60a5fa;--l:#4b5563;"
+         "--c:#1f2937;--g:#111827;--t:#9ca3af}}*{box-sizing:border-box}"
+         "body{margin:0;padding:1rem;background:var(--g);"
+         "font:16px/1.4 system-ui,-apple-system,\"Segoe UI\",Roboto,sans-serif}"
+         "main{max-width:26rem;margin:0 auto;padding:1.25rem;border-radius:1rem;"
+         "background:var(--c);box-shadow:0 4px 16px #0002}h1{margin:0 0 .5rem;font-size:1.4rem}"
+         ".m{color:var(--t);font-size:.9rem}"
+         "label{display:block;margin-top:.9rem;font-size:.9rem;font-weight:600}"
+         "label.m{font-weight:400}"
+         "select,input[name=other],input[name=password]{display:block;width:100%;"
+         "margin-top:.35rem;padding:.7rem;border:1px solid var(--l);border-radius:.7rem;"
+         "background:none;color:inherit;font:inherit;font-weight:400}input[hidden]{display:none}"
+         "button,.k{display:block;width:100%;margin-top:1rem;padding:.8rem;border:0;"
+         "border-radius:.7rem;background:var(--a);color:#fff;font:inherit;font-weight:600;"
+         "text-align:center;text-decoration:none}"
+         ".k2{border:1px solid var(--l);background:none;color:var(--a)}"
+         ".s{width:2.5rem;height:2.5rem;margin:1rem auto;border:.3rem solid var(--l);"
+         "border-top-color:var(--a);border-radius:50%;animation:r 1s linear infinite}"
+         "@keyframes r{to{transform:rotate(1turn)}}"
+         ".i{margin:.5rem 0;font-size:2.5rem;text-align:center}.ok{color:#16a34a}"
+         ".no{color:#dc2626}</style></head><body><main><h1>Wi-Fi setup</h1>");
+}
+
+static void put_tail(owlink_web_emit_t *e)
+{
+  put(e, "</main></body></html>");
+}
+
+/* A network's choice: its name, a lock or "open", and the signal's bars (4 at -55 dBm or better,
+ * then 3, 2, 1) as text, since an option holds no markup. */
+static void put_option(owlink_web_emit_t *e, const owlink_web_net_t *n)
+{
+  static const char *const bars[4] = {"&#9602;", "&#9602;&#9604;", "&#9602;&#9604;&#9606;",
+                                      "&#9602;&#9604;&#9606;&#9608;"};
+  uint8_t level = (n->rssi_dbm >= -55) ? 3U : (n->rssi_dbm >= -65) ? 2U
+                : (n->rssi_dbm >= -75) ? 1U : 0U;
+
+  put(e, "<option value=\"");
+  put_html(e, n->ssid);
+  put(e, "\">");
+  put_html(e, n->ssid);
+  put(e, n->open ? " &middot; open &middot; " : " &middot; &#128274; &middot; ");
+  put(e, bars[level]);
+  put(e, "</option>");
 }
 
 static void put_setup(owlink_web_emit_t *e, const owlink_web_page_t *p)
 {
   uint8_t i;
 
-  put_head(e, "Wi-Fi setup", false);
-  put(e, "<form method=\"post\" action=\"/save\"><label>Network<input name=\"ssid\" "
-         "list=\"n\" maxlength=\"32\" autocapitalize=\"none\" required></label>"
-         "<datalist id=\"n\">");
-  for (i = 0U; i < p->count; i++)
-  {
-    put(e, "<option value=\"");
-    put_html(e, p->nets[i].ssid);
-    put(e, "\">");
-  }
-  put(e, "</datalist><label>Password<input name=\"password\" type=\"password\" "
-         "maxlength=\"64\"></label><button>Save</button></form>");
+  put_head(e, false);
   if (p->count > 0U)
   {
-    put(e, "<ul>");
+    put(e, "<p class=\"m\">Choose the network this device should join.</p>"
+           "<form method=\"post\" action=\"/save\"><label>Network<select name=\"ssid\" "
+           "onchange=\"this.form.other.hidden=this.value!=''\">");
     for (i = 0U; i < p->count; i++)
     {
-      put(e, "<li>");
-      put_html(e, p->nets[i].ssid);
-      put(e, p->nets[i].open ? " (open, " : " (");
-      if (p->nets[i].rssi_dbm < 0)
-      {
-        put(e, "-");
-      }
-      put_u32(e, (uint32_t)((p->nets[i].rssi_dbm < 0) ? -(int32_t)p->nets[i].rssi_dbm
-                                                       : (int32_t)p->nets[i].rssi_dbm));
-      put(e, " dBm)</li>");
+      put_option(e, &p->nets[i]);
     }
-    put(e, "</ul>");
+    put(e, "<option value=\"\">Other network&hellip;</option></select></label>"
+           "<input name=\"other\" placeholder=\"Network name\" maxlength=\"32\" "
+           "autocapitalize=\"none\" autocomplete=\"off\" hidden>");
   }
-  put(e, "<p><a href=\"/scan\">Scan again</a></p></body></html>");
+  else
+  {
+    put(e, "<p class=\"m\">No networks found nearby: type the name of the network this "
+           "device should join, or scan again.</p><form method=\"post\" action=\"/save\">"
+           "<label>Network<input name=\"other\" placeholder=\"Network name\" "
+           "maxlength=\"32\" autocapitalize=\"none\" autocomplete=\"off\" required></label>");
+  }
+  put(e, "<label>Password<input name=\"password\" type=\"password\" maxlength=\"64\" "
+         "autocomplete=\"off\" placeholder=\"Empty for an open network\"></label>"
+         "<label class=\"m\"><input type=\"checkbox\" onchange=\"this.form.password.type="
+         "this.checked?'text':'password'\"> Show password</label>"
+         "<button>Connect</button></form><a class=\"k k2\" href=\"/scan\">Scan again</a>");
+  put_tail(e);
+}
+
+/* While trying: /status fetched every 2 s (4 s at most each), the card replaced until the outcome
+ * comes, so a fetch a join held up is tried again instead of leaving the page frozen. */
+static void put_poll(owlink_web_emit_t *e)
+{
+  put(e, "</main><script>function p(){var c=new AbortController(),t=setTimeout(function(){"
+         "c.abort()},4000);fetch('/status',{cache:'no-store',signal:c.signal}).then("
+         "function(r){return r.text()}).then(function(h){var m=new DOMParser()."
+         "parseFromString(h,'text/html').querySelector('main');clearTimeout(t);if(m){"
+         "document.querySelector('main').innerHTML=m.innerHTML}if(!m||m.querySelector('.s')){"
+         "setTimeout(p,2000)}}).catch(function(){clearTimeout(t);setTimeout(p,2000)})}"
+         "setTimeout(p,2000)</script></body></html>");
 }
 
 static void put_status(owlink_web_emit_t *e, const owlink_web_page_t *p)
 {
-  bool refresh = (p->outcome == OWLINK_WEB_OUT_TRYING);
-
-  put_head(e, "Wi-Fi setup", refresh);
-  put(e, "<p>");
+  put_head(e, p->outcome == OWLINK_WEB_OUT_TRYING);
   if (p->outcome == OWLINK_WEB_OUT_TRYING)
   {
-    put(e, "Joining ");
+    put(e, "<div class=\"s\"></div><p>Joining <b>");
     put_html(e, p->ssid);
-    put(e, "...");
+    put(e, "</b>&hellip;</p><p class=\"m\">This takes up to half a minute.</p>");
+    put_poll(e);
   }
   else if ((p->outcome == OWLINK_WEB_OUT_SAVED) || (p->outcome == OWLINK_WEB_OUT_UNSAVED))
   {
-    put(e, "Connected to ");
+    put(e, "<p class=\"i ok\">&#10003;</p><p>Connected to <b>");
     put_html(e, p->ssid);
+    put(e, "</b>");
     if (p->has_ip)
     {
       put(e, " as ");
       put_ip(e, p->sta_ip);
     }
     put(e, (p->outcome == OWLINK_WEB_OUT_SAVED) ? ", and saved." : ", but not saved.");
+    put(e, "</p><p class=\"m\">This setup network closes shortly; you can close this "
+           "page.</p>");
   }
   else if (p->outcome == OWLINK_WEB_OUT_FAILED)
   {
-    put(e, "Couldn't join ");
+    put(e, "<p class=\"i no\">&#10007;</p><p>Couldn't join <b>");
     put_html(e, p->ssid);
-    put(e, ": ");
+    put(e, "</b>: ");
     put_html(e, (p->why != NULL) ? p->why : "failed");
-    put(e, ".");
+    put(e, ".</p><a class=\"k\" href=\"/\">Try again</a>");
   }
   else
   {
-    put(e, "No network tried yet.");
+    put(e, "<p>No network tried yet.</p><a class=\"k\" href=\"/\">Back</a>");
   }
-  put(e, "</p><p><a href=\"/\">Back</a></p></body></html>");
+  if (p->outcome != OWLINK_WEB_OUT_TRYING)
+  {
+    put_tail(e);
+  }
 }
 
 static void put_final(owlink_web_emit_t *e, const owlink_web_page_t *p)
 {
-  put_head(e, "Wi-Fi setup", false);
-  put(e, "<p>Joining ");
+  put_head(e, false);
+  put(e, "<div class=\"s\"></div><p>Joining <b>");
   put_html(e, p->ssid);
-  put(e, ". This setup network goes away now; if it comes back, the network didn't work: "
-         "join it again.</p></body></html>");
+  put(e, "</b>.</p><p class=\"m\">This setup network goes away now. If it comes back, the "
+         "network didn't work: join it again.</p>");
+  put_tail(e);
 }
 
 static void put_refused(owlink_web_emit_t *e, const owlink_web_page_t *p)
 {
-  put_head(e, "Wi-Fi setup", false);
-  put(e, "<p>Not tried: ");
+  put_head(e, false);
+  put(e, "<p class=\"i no\">&#10007;</p><p>Not tried: ");
   put_html(e, (p->why != NULL) ? p->why : "refused");
-  put(e, ".</p><p><a href=\"/\">Back</a></p></body></html>");
+  put(e, ".</p><a class=\"k\" href=\"/\">Back</a>");
+  put_tail(e);
 }
 
 static void put_body(owlink_web_emit_t *e, const owlink_web_page_t *p)
@@ -630,7 +700,7 @@ static void put_body(owlink_web_emit_t *e, const owlink_web_page_t *p)
   }
   else
   {
-    /* The redirects: no body. */
+    /* The redirects and the 404: no body. */
   }
 }
 
@@ -684,6 +754,10 @@ size_t owlink_web_response(const owlink_web_page_t *page, uint8_t *out, size_t c
   else if (page->kind == OWLINK_WEB_PAGE_BAD)
   {
     put(&e, "HTTP/1.0 400 Bad Request\r\nContent-Type: text/plain\r\n");
+  }
+  else if (page->kind == OWLINK_WEB_PAGE_NOT_FOUND)
+  {
+    put(&e, "HTTP/1.0 404 Not Found\r\n");
   }
   else
   {

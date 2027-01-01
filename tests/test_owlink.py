@@ -6624,15 +6624,17 @@ def test_P21_file_backend_and_checks():
 # ---------------------------------------------------------------------------------------
 
 import owlink_prov as pv  # noqa: E402
+import re  # noqa: E402
 
 # (name, length, CRC-32) of the C's bytes for test_V06c_bytes's inputs
 _PV_PINNED = (
-    ("setup_empty", 748, 0xBBCC6B62), ("setup_two", 895, 0x58E0F743),
-    ("status_none", 502, 0x3F489478), ("status_trying", 545, 0xD912A993),
-    ("status_saved", 536, 0xCFEBA29E), ("status_unsaved", 524, 0x8D29B5C7),
-    ("status_failed", 523, 0xC7670822), ("final", 569, 0x5BA29817),
-    ("refused", 508, 0x473BA54A), ("to_status", 83, 0x9745A062), ("to_root", 77, 0x5427371E),
+    ("setup_empty", 2347, 0xE70867B8), ("setup_two", 2633, 0x16EDDB05),
+    ("status_none", 1787, 0xC159C278), ("status_trying", 2379, 0x5FEAABA4),
+    ("status_saved", 1902, 0xAFAF0736), ("status_unsaved", 1890, 0x3B3CC100),
+    ("status_failed", 1848, 0xA6C60217), ("final", 1895, 0x712650FB),
+    ("refused", 1821, 0x307970C0), ("to_status", 83, 0x9745A062), ("to_root", 77, 0x5427371E),
     ("portal", 91, 0x85FE9460), ("portal_8080", 96, 0x0D92AB6B), ("bad", 104, 0xE73A5322),
+    ("not_found", 64, 0x66EBEB89),
     ("frame_state", 13, 0x437BF003), ("result_info", 56, 0x72404B38),
     ("result_url", 29, 0x38CF5D8E), ("result_empty", 14, 0x7E532EA8),
     ("dns_a", 45, 0xCEE76514), ("dns_aaaa", 29, 0x07244C01),
@@ -6653,6 +6655,9 @@ class PvLink:
         self.bad = set()
         self.slow = set()
         self.bad_pass = None
+        self.bad_reason = w.AUTH_FAILED
+        self.fail_next = 0       # the next joins that fail with bad_reason
+        self.failing = False
         self.dropped = False
         self.restarts = 0
 
@@ -6660,6 +6665,8 @@ class PvLink:
         self.joined, self.password = ssid, password
         self.joins.append(ssid)
         self.dropped = False
+        self.failing = self.fail_next > 0
+        self.fail_next = max(0, self.fail_next - 1)
         return True
 
     def leave(self):
@@ -6668,9 +6675,9 @@ class PvLink:
     def read(self):
         if self.joined is None or self.dropped:
             return w.LINK_DOWN, w.NONE, 0
-        if self.joined in self.bad or (self.bad_pass is not None and
-                                       self.password == self.bad_pass):
-            return w.LINK_FAILED, w.AUTH_FAILED, 7
+        if self.joined in self.bad or self.failing or (self.bad_pass is not None and
+                                                       self.password == self.bad_pass):
+            return w.LINK_FAILED, self.bad_reason, 7
         if self.joined in self.slow:
             return w.LINK_JOINING, w.NONE, 0
         return w.LINK_UP, w.NONE, 0
@@ -7042,6 +7049,7 @@ def test_P23_bytes():
         "portal": pv.web_response(pv.PAGE_PORTAL, _PV_AP),
         "portal_8080": pv.web_response(pv.PAGE_PORTAL, _PV_AP, 8080),
         "bad": pv.web_response(pv.PAGE_BAD, _PV_AP),
+        "not_found": pv.web_response(pv.PAGE_NOT_FOUND, _PV_AP),
         "frame_state": pv.improv_frame(pv.IMPROV_TYPE_STATE, b"\x04"),
         "result_info": pv.improv_result(pv.IMPROV_CMD_INFO, ("OpenWiFiLink", "0.15.0",
                                                              "TESTCHIP", "OpenWiFiLink")),
@@ -7056,6 +7064,37 @@ def test_P23_bytes():
     for name in ("setup_two", "status_saved", "bad", "portal_8080"):
         head, body = got[name].split(b"\r\n\r\n", 1)
         assert b"Content-Length: %d\r\n" % len(body) in head + b"\r\n", name
+
+
+def test_P23_trace():
+    # trace= (the C's OWLINK_DEBUG_PROV_TRACE): the same lines as the C, one per event
+    lines = []
+    r = PvRig(trace=lines.append)
+    r.run(200)
+    r.to_active()
+    c = r.mod.connect(b"GET / HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n")
+    r.step()
+    c = r.mod.connect(b"GET /favicon.ico HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n")
+    r.step()
+    c = r.mod.connect(b"GET /generate_204 HTTP/1.1\r\nHost: example.com\r\n\r\n")
+    r.step()
+    c = r.mod.connect(_pv_post(b"ssid=Cafe&password=cafepass1"))
+    r.step()
+    web = [re.sub(r"^PROV web \d+:", "PROV web n:", line) for line in lines]
+    assert "PROV state: STOPPING -> ACTIVE" in lines
+    assert "PROV web n: GET / host=192.168.4.1 -> setup" in web
+    assert "PROV web n: GET /favicon.ico host=192.168.4.1 -> 404" in web
+    assert "PROV web n: GET /generate_204 host=example.com -> 302 portal" in web
+    assert "PROV web n: POST /save host=192.168.4.1 -> final" in web
+    assert "PROV state: ACTIVE -> TRYING" in lines
+    # Improv's commands; no trace function: nothing traced, the same outcome
+    r.serial.inbox += pv_cmd(pv.IMPROV_CMD_INFO)
+    r.run(200)
+    assert "PROV improv: command 0x03" in lines
+    quiet = PvRig()
+    quiet.run(200)
+    quiet.to_active()
+    assert quiet.state() == pv.ACTIVE
 
 
 def test_P23_helpers():
@@ -7084,6 +7123,18 @@ def test_P23_helpers():
     assert pv.web_form(b"ssid=a%00b")[0] == pv.FORM_BAD
     assert pv.web_form(b"ssid=" + b"a" * 33)[0] == pv.FORM_LONG
     assert pv.web_form(b"password=x")[0] == pv.FORM_NO_SSID
+    # "other": the typed network, used only when no listed one is chosen (as the C)
+    for body, outcome, ssid in (
+            (b"ssid=&other=Hidden+Net&password=pw", pv.FORM_OK, b"Hidden Net"),
+            (b"other=Typed&password=pw", pv.FORM_OK, b"Typed"),
+            (b"ssid=Alpha&other=Typed", pv.FORM_OK, b"Alpha"),
+            (b"ssid=Alpha&other=%zz", pv.FORM_OK, b"Alpha"),
+            (b"ssid=Alpha&other=" + b"a" * 33, pv.FORM_OK, b"Alpha"),
+            (b"ssid=&other=%zz", pv.FORM_BAD, None),
+            (b"ssid=&other=" + b"a" * 33, pv.FORM_LONG, None),
+            (b"ssid=&other=&password=pw", pv.FORM_NO_SSID, None)):
+        got = pv.web_form(body)
+        assert got[0] == outcome and (ssid is None or got[1] == ssid), body
     assert pv.html_escape("<b>&\"'") == "&lt;b&gt;&amp;&quot;&#39;"
     # The request parser: streamed, a long header that isn't kept, Host with a port
     r = pv.WebRequest()
@@ -7180,6 +7231,7 @@ def test_P23_tries():
     saved = r.event(pv.EVENT_SAVED)
     assert saved is not None and saved.ssid == "Cafe" and saved.saved
     assert r.ids()[-1] == pv.EVENT_STOPPED and r.state() == pv.OFF  # no access point: ended
+    assert r.event(pv.EVENT_FAILED) is None  # its own end, not an abandoned try
     d = r.store.reload()
     assert [n[0] for n in d.networks] == ["Cafe", "Home"] and d.config["cooldown_ms"] == 45000
     assert r.wifi.state() == w.CONNECTED and r.link.joined == "Cafe"
@@ -7214,12 +7266,14 @@ def test_P23_tries():
     r.to_active()
     c = r.mod.connect(b"GET / HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n")
     r.step()
+    r.step()  # about 3 KB, 2 KB a poll
     assert bytes(c.tx) == pv.web_response(pv.PAGE_SETUP) and c.closed
     c = r.mod.connect(b"GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n\r\n")
     r.step()
     assert bytes(c.tx) == pv.web_response(pv.PAGE_PORTAL, _PV_AP)
     stops = r.ap.calls.count(("active", False))
     c = r.mod.connect(_pv_post(b"ssid=Cafe&password=cafepass1"))
+    r.step()
     r.step()
     assert b"This setup network goes away" in bytes(c.tx) and c.closed
     assert r.state() == pv.TRYING and r.link.joined is None
@@ -7235,7 +7289,15 @@ def test_P23_tries():
     r.to_active()
     c = r.mod.connect(_pv_post(b"ssid=bad%2&password=x"))
     r.step()
+    r.step()
     assert b"malformed" in bytes(c.tx)
+    # A typed network (no listed one chosen) tried like a listed one
+    r = PvRig()
+    r.run(200)
+    r.to_active()
+    c = r.mod.connect(_pv_post(b"ssid=&other=Cafe&password=cafepass1"))
+    r.step()
+    assert r.state() == pv.TRYING and r.prov.status()["ssid"] == "Cafe"
     # DNS through the UDP socket
     r.mod.udp().queue.append((_PV_QUERY, ("192.168.4.16", 5353)))
     r.step()
@@ -7555,10 +7617,25 @@ def test_P23_more():
     r.to_active()
     c = r.mod.connect(b"GET / HTTP/1.0\r\n\r\n")
     r.step()
+    r.step()
     assert bytes(c.tx) == pv.web_response(pv.PAGE_SETUP)
     c = r.mod.connect(b"GET /status?r=1 HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n")
     r.step()
+    r.step()
     assert b"No network tried yet" in bytes(c.tx)
+    # The icons browsers ask for: an empty 404 on our host; elsewhere, or POST, the redirect
+    for path in (b"/favicon.ico", b"/favicon.ico?v=2", b"/apple-touch-icon.png",
+                 b"/apple-touch-icon-precomposed.png"):
+        c = r.mod.connect(b"GET " + path + b" HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n")
+        r.step()
+        assert bytes(c.tx) == (b"HTTP/1.0 404 Not Found\r\nConnection: close\r\n"
+                               b"Content-Length: 0\r\n\r\n"), path
+    for req in (b"GET /favicon.ico HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n\r\n",
+                b"POST /favicon.ico HTTP/1.1\r\nHost: 192.168.4.1\r\nContent-Length: 0\r\n\r\n",
+                b"GET /favicon.icon HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n"):
+        c = r.mod.connect(req)
+        r.step()
+        assert b"302 Found" in bytes(c.tx), req
     c = r.mod.connect(b"GET / HTTP/1.1\r\nHost: 192.")
     r.run(4800)
     assert not c.tx
@@ -7611,6 +7688,7 @@ def test_P23_more():
     r.to_active()
     c = r.mod.connect(b"GET / HTTP/1.1\r\nHost: 192.168.4.1:80\r\n\r\n")
     r.step()
+    r.step()
     assert bytes(c.tx) == pv.web_response(pv.PAGE_SETUP)
     # A try for the network in use with a new password, read before the manager carried the
     # change out (network_change_pending): not taken as joined on the old connection
@@ -7623,6 +7701,73 @@ def test_P23_more():
     assert r.state() == pv.TRYING and r.events[-1].id == pv.EVENT_TRYING
     r.run(300)
     assert r.event(pv.EVENT_CONNECTED) is not None and r.link.password == "newpass12"
+
+
+def test_P23_retries():
+    # The first join fails once with ASSOC_FAILED: the manager joins again after its own backoff
+    # (810 ms here), saved, no FAILED, no error 0x03
+    r = PvRig(store=True, web=False)
+    r.link.bad_reason = w.ASSOC_FAILED
+    r.run(200)
+    r.prov.start()
+    r.run(300)
+    r.link.fail_next = 1
+    r.serial.inbox += pv_wifi("Cafe", "cafepass1")
+    r.run(500)
+    assert r.link.joins.count("Cafe") == 1  # the retry waits for the backoff
+    r.run(1500)
+    assert r.link.joins.count("Cafe") == 2
+    assert r.event(pv.EVENT_SAVED) is not None and r.event(pv.EVENT_FAILED) is None
+    assert (pv.IMPROV_TYPE_ERROR, b"\x03") not in r.packets()
+    # ASSOC_FAILED every time: FAILED after 4 joins, each after the backoff; no radio restart
+    r = PvRig(web=False)
+    r.link.bad_reason = w.ASSOC_FAILED
+    r.link.bad.add("Cafe")
+    r.run(200)
+    r.prov.start()
+    r.run(300)
+    r.serial.inbox += pv_wifi("Cafe", "cafepass1")
+    at = []
+    t0 = r.clock.now()
+    while r.clock.now() - t0 < 20000:
+        before = r.link.joins.count("Cafe")
+        r.step()
+        if r.link.joins.count("Cafe") > before:
+            at.append(r.clock.now())
+    assert len(at) == 4 and all(b - a >= 800 for a, b in zip(at, at[1:])), at
+    assert r.link.restarts == 0
+    assert [e.id for e in r.events].count(pv.EVENT_FAILED) == 1
+    assert r.event(pv.EVENT_FAILED).join_reason == w.ASSOC_FAILED
+    assert r.packets().count((pv.IMPROV_TYPE_ERROR, b"\x03")) == 1
+    # The next try has its own retries: its first join fails once, then it joins
+    r.link.bad.clear()
+    r.link.fail_next = 1
+    r.serial.inbox += pv_wifi("Cafe", "cafepass1")
+    r.run(3000)
+    assert r.event(pv.EVENT_CONNECTED) is not None
+    assert [e.id for e in r.events].count(pv.EVENT_FAILED) == 1
+    # Fewer failures than restart_after_failures: 3 allows 2 retries, 1 none; backoff at 0 ms
+    for restart, joins in ((3, 3), (1, 1)):
+        r = PvRig(web=False, mgr={"restart_after_failures": restart, "jitter_pct": 100})
+        r.wifi._rand32 = lambda: 0
+        r.link.bad_reason = w.ASSOC_FAILED
+        r.link.bad.add("Cafe")
+        r.run(200)
+        r.prov.start()
+        r.run(300)
+        r.serial.inbox += pv_wifi("Cafe", "cafepass1")
+        r.run(5000)
+        assert r.link.joins.count("Cafe") == joins and r.link.restarts == 0, restart
+        assert [e.id for e in r.events].count(pv.EVENT_FAILED) == 1
+    # A wrong password: one join
+    r = PvRig(web=False)
+    r.link.bad.add("Cafe")
+    r.run(200)
+    r.prov.start()
+    r.run(300)
+    r.serial.inbox += pv_wifi("Cafe", "wrongpass")
+    r.run(2000)
+    assert r.link.joins.count("Cafe") == 1 and r.event(pv.EVENT_FAILED) is not None
 
 
 def main():

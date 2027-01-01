@@ -60,3 +60,30 @@ target_include_directories(owlink_store_pico INTERFACE ${CMAKE_CURRENT_LIST_DIR}
 target_compile_definitions(owlink_store_pico INTERFACE OWLINK_STORE_PICO_FLASH=1)
 
 target_link_libraries(owlink_store_pico INTERFACE pico_flash hardware_flash)
+
+# Provisioning (src/extensions/provisioning): link owlink_prov_pico beside owlink_pico_w. The
+# handler, the store it saves through, the setup page over lwIP's raw API, the handler's DHCP
+# server, Improv over USB stdio and the RP2040/RP2350 UART driver. The application's lwipopts.h
+# needs LWIP_TCP and LWIP_UDP; USB stdio needs CFG_TUD_CDC_TX_BUFSIZE of 256 or more.
+# docs/provisioning.md#pico-sdk
+add_library(owlink_prov_pico INTERFACE)
+
+target_sources(owlink_prov_pico INTERFACE
+        ${CMAKE_CURRENT_LIST_DIR}/../../src/extensions/storage/owlink_store.c
+        ${CMAKE_CURRENT_LIST_DIR}/../../src/extensions/provisioning/owlink_dhcpd.c
+        ${CMAKE_CURRENT_LIST_DIR}/../../src/extensions/provisioning/owlink_improv.c
+        ${CMAKE_CURRENT_LIST_DIR}/../../src/extensions/provisioning/owlink_prov.c
+        ${CMAKE_CURRENT_LIST_DIR}/../../src/extensions/provisioning/owlink_web.c
+        ${CMAKE_CURRENT_LIST_DIR}/../../src/extensions/provisioning/lwip/owlink_prov_lwip.c
+        ${CMAKE_CURRENT_LIST_DIR}/../../src/extensions/provisioning/pico_sdk/owlink_prov_pico.c
+        ${CMAKE_CURRENT_LIST_DIR}/../../src/extensions/provisioning/serial/owlink_ring.c
+        ${CMAKE_CURRENT_LIST_DIR}/../../src/extensions/provisioning/serial/owlink_prov_uart_rp2.c
+        )
+
+target_include_directories(owlink_prov_pico INTERFACE ${CMAKE_CURRENT_LIST_DIR}/../../src)
+
+target_compile_definitions(owlink_prov_pico INTERFACE OWLINK_PROV_PICO=1 OWLINK_PROV_LWIP=1
+                                                      OWLINK_PROV_UART_RP2=1)
+
+target_link_libraries(owlink_prov_pico INTERFACE hardware_uart hardware_sync hardware_irq
+                                                 hardware_gpio)

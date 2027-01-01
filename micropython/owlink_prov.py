@@ -70,7 +70,13 @@ WEB_GET, WEB_POST, WEB_OTHER = 1, 2, 3
 REQ_MORE, REQ_DONE, REQ_BAD = range(3)
 FORM_OK, FORM_BAD, FORM_LONG, FORM_NO_SSID = range(4)
 (PAGE_SETUP, PAGE_STATUS, PAGE_FINAL, PAGE_REFUSED, PAGE_TO_STATUS, PAGE_TO_ROOT, PAGE_PORTAL,
- PAGE_BAD) = range(1, 9)
+ PAGE_BAD, PAGE_NOT_FOUND) = range(1, 10)
+# Icons browsers ask for: a 404, since the redirect would send them the whole page again
+_ICONS = (b"/favicon.ico", b"/apple-touch-icon.png", b"/apple-touch-icon-precomposed.png")
+# The trace's names, as the C's
+_STATE_NAMES = ("OFF", "STOPPING", "ACTIVE", "TRYING", "LINGER")
+_PAGE_NAMES = ("none", "setup", "status", "final", "refused", "303 /status", "303 /", "302 portal",
+               "400", "404")
 OUT_NONE, OUT_TRYING, OUT_SAVED, OUT_UNSAVED, OUT_FAILED = range(5)
 
 _MAGIC = b"IMPROV"
@@ -92,6 +98,10 @@ _FINAL_MS = 5000
 _IDLE_MS = 1000
 _IMPROV_MS = 250
 _DEFAULT_NAME = "OpenWiFiLink"
+_TRY_RETRIES = 3  # passing failures left to the manager's backoff, at most
+# Failures that pass (cyw43's first join after boot, a lost association, no address in time)
+_PASSING = (owlink.ASSOC_FAILED, owlink.CONNECT_FAILED, owlink.DHCP_TIMEOUT, owlink.LINK_LOST,
+            owlink.DRIVER_ERROR)
 
 # The access point's security values: cyw43's CYW43_AUTH_*, ESP-IDF's WIFI_AUTH_*
 _RP2_WPA2, _ESP32_WPA2, _AUTH_OPEN = 0x00400004, 3, 0
@@ -358,8 +368,10 @@ def _form_decode(v, limit):
 
 
 def web_form(body):
-    """An application/x-www-form-urlencoded body: (FORM_*, ssid, password) as bytes."""
-    ssid = password = b""
+    """An application/x-www-form-urlencoded body: (FORM_*, ssid, password) as bytes. ssid: the
+    listed network chosen; none chosen: the typed "other", whose field only counts then."""
+    ssid = password = other = b""
+    other_outcome = FORM_OK
     at = 0
     body = bytes(body)
     while at < len(body):
@@ -369,15 +381,20 @@ def web_form(body):
         eq = body.find(b"=", at, end)
         if eq >= 0:
             name = body[at:eq]
+            outcome = FORM_OK
             if name == b"ssid":
                 outcome, ssid = _form_decode(body[eq + 1:end], 32)
             elif name == b"password":
                 outcome, password = _form_decode(body[eq + 1:end], 64)
-            else:
-                outcome = FORM_OK
+            elif name == b"other":
+                other_outcome, other = _form_decode(body[eq + 1:end], 32)
             if outcome != FORM_OK:
                 return outcome, b"", b""
         at = end + 1
+    if not ssid:
+        if other_outcome != FORM_OK:
+            return other_outcome, b"", b""
+        ssid = other
     if not ssid:
         return FORM_NO_SSID, ssid, password
     return FORM_OK, ssid, password
@@ -393,46 +410,98 @@ def _ip_text(ip):
     return "%d.%d.%d.%d" % tuple(ip)
 
 
-def _head(title, refresh):
-    return ('<!DOCTYPE html><html><head><meta charset="utf-8">'
+_CSS = (":root{color-scheme:light dark;--a:#2563eb;--l:#d1d5db;--c:#fff;--g:#f3f4f6;"
+        "--t:#6b7280}@media(prefers-color-scheme:dark){:root{--a:#60a5fa;--l:#4b5563;"
+        "--c:#1f2937;--g:#111827;--t:#9ca3af}}*{box-sizing:border-box}"
+        "body{margin:0;padding:1rem;background:var(--g);"
+        'font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}'
+        "main{max-width:26rem;margin:0 auto;padding:1.25rem;border-radius:1rem;"
+        "background:var(--c);box-shadow:0 4px 16px #0002}h1{margin:0 0 .5rem;font-size:1.4rem}"
+        ".m{color:var(--t);font-size:.9rem}"
+        "label{display:block;margin-top:.9rem;font-size:.9rem;font-weight:600}"
+        "label.m{font-weight:400}"
+        "select,input[name=other],input[name=password]{display:block;width:100%;"
+        "margin-top:.35rem;padding:.7rem;border:1px solid var(--l);border-radius:.7rem;"
+        "background:none;color:inherit;font:inherit;font-weight:400}input[hidden]{display:none}"
+        "button,.k{display:block;width:100%;margin-top:1rem;padding:.8rem;border:0;"
+        "border-radius:.7rem;background:var(--a);color:#fff;font:inherit;font-weight:600;"
+        "text-align:center;text-decoration:none}"
+        ".k2{border:1px solid var(--l);background:none;color:var(--a)}"
+        ".s{width:2.5rem;height:2.5rem;margin:1rem auto;border:.3rem solid var(--l);"
+        "border-top-color:var(--a);border-radius:50%;animation:r 1s linear infinite}"
+        "@keyframes r{to{transform:rotate(1turn)}}"
+        ".i{margin:.5rem 0;font-size:2.5rem;text-align:center}.ok{color:#16a34a}"
+        ".no{color:#dc2626}")
+_TAIL = "</main></body></html>"
+# While trying: /status fetched every 2 s (4 s at most each), the card replaced until the outcome
+_POLL = ("</main><script>function p(){var c=new AbortController(),t=setTimeout(function(){"
+         "c.abort()},4000);fetch('/status',{cache:'no-store',signal:c.signal}).then("
+         "function(r){return r.text()}).then(function(h){var m=new DOMParser()."
+         "parseFromString(h,'text/html').querySelector('main');clearTimeout(t);if(m){"
+         "document.querySelector('main').innerHTML=m.innerHTML}if(!m||m.querySelector('.s')){"
+         "setTimeout(p,2000)}}).catch(function(){clearTimeout(t);setTimeout(p,2000)})}"
+         "setTimeout(p,2000)</script></body></html>")
+_BARS = ("&#9602;", "&#9602;&#9604;", "&#9602;&#9604;&#9606;", "&#9602;&#9604;&#9606;&#9608;")
+
+
+def _head(refresh):
+    return ('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">' +
-            ('<meta http-equiv="refresh" content="2">' if refresh else "") +
-            "<title>" + title + "</title><style>body{font-family:sans-serif;margin:1em;"
-            "max-width:30em}input,button{font-size:1em;width:100%;margin:.3em 0;padding:.4em}"
-            "</style></head><body><h1>" + title + "</h1>")
+            ('<noscript><meta http-equiv="refresh" content="2"></noscript>' if refresh else "") +
+            "<title>Wi-Fi setup</title><style>" + _CSS +
+            "</style></head><body><main><h1>Wi-Fi setup</h1>")
+
+
+def _option(ssid, rssi, is_open):
+    """A network's choice: a lock or "open" and the signal's bars as text (no markup there)."""
+    level = 3 if rssi >= -55 else 2 if rssi >= -65 else 1 if rssi >= -75 else 0
+    e = html_escape(ssid)
+    return ('<option value="' + e + '">' + e +
+            (" &middot; open &middot; " if is_open else " &middot; &#128274; &middot; ") +
+            _BARS[level] + "</option>")
 
 
 def _setup_body(nets):
-    s = _head("Wi-Fi setup", False)
-    s += ('<form method="post" action="/save"><label>Network<input name="ssid" list="n" '
-          'maxlength="32" autocapitalize="none" required></label><datalist id="n">')
-    for ssid, _, _ in nets:
-        s += '<option value="' + html_escape(ssid) + '">'
-    s += ('</datalist><label>Password<input name="password" type="password" maxlength="64">'
-          "</label><button>Save</button></form>")
+    s = _head(False)
     if nets:
-        s += "<ul>"
+        s += ('<p class="m">Choose the network this device should join.</p>'
+              '<form method="post" action="/save"><label>Network<select name="ssid" '
+              "onchange=\"this.form.other.hidden=this.value!=''\">")
         for ssid, rssi, is_open in nets:
-            s += ("<li>" + html_escape(ssid) + (" (open, " if is_open else " (") + str(rssi) +
-                  " dBm)</li>")
-        s += "</ul>"
-    return s + '<p><a href="/scan">Scan again</a></p></body></html>'
+            s += _option(ssid, rssi, is_open)
+        s += ('<option value="">Other network&hellip;</option></select></label>'
+              '<input name="other" placeholder="Network name" maxlength="32" '
+              'autocapitalize="none" autocomplete="off" hidden>')
+    else:
+        s += ('<p class="m">No networks found nearby: type the name of the network this '
+              'device should join, or scan again.</p><form method="post" action="/save">'
+              '<label>Network<input name="other" placeholder="Network name" '
+              'maxlength="32" autocapitalize="none" autocomplete="off" required></label>')
+    s += ('<label>Password<input name="password" type="password" maxlength="64" '
+          'autocomplete="off" placeholder="Empty for an open network"></label>'
+          '<label class="m"><input type="checkbox" onchange="this.form.password.type='
+          "this.checked?'text':'password'\"> Show password</label>"
+          '<button>Connect</button></form><a class="k k2" href="/scan">Scan again</a>')
+    return s + _TAIL
 
 
 def _status_body(outcome, ssid, sta_ip, why):
-    s = _head("Wi-Fi setup", outcome == OUT_TRYING) + "<p>"
+    s = _head(outcome == OUT_TRYING)
     if outcome == OUT_TRYING:
-        s += "Joining " + html_escape(ssid) + "..."
-    elif outcome in (OUT_SAVED, OUT_UNSAVED):
-        s += "Connected to " + html_escape(ssid)
+        return (s + '<div class="s"></div><p>Joining <b>' + html_escape(ssid) +
+                '</b>&hellip;</p><p class="m">This takes up to half a minute.</p>' + _POLL)
+    if outcome in (OUT_SAVED, OUT_UNSAVED):
+        s += '<p class="i ok">&#10003;</p><p>Connected to <b>' + html_escape(ssid) + "</b>"
         if sta_ip is not None:
             s += " as " + _ip_text(sta_ip)
         s += ", and saved." if outcome == OUT_SAVED else ", but not saved."
+        s += '</p><p class="m">This setup network closes shortly; you can close this page.</p>'
     elif outcome == OUT_FAILED:
-        s += "Couldn't join " + html_escape(ssid) + ": " + html_escape(why or "failed") + "."
+        s += ('<p class="i no">&#10007;</p><p>Couldn\'t join <b>' + html_escape(ssid) +
+              "</b>: " + html_escape(why or "failed") + '.</p><a class="k" href="/">Try again</a>')
     else:
-        s += "No network tried yet."
-    return s + '</p><p><a href="/">Back</a></p></body></html>'
+        s += '<p>No network tried yet.</p><a class="k" href="/">Back</a>'
+    return s + _TAIL
 
 
 def web_response(kind, ip=(0, 0, 0, 0), port=80, nets=(), outcome=OUT_NONE, ssid="",
@@ -444,12 +513,12 @@ def web_response(kind, ip=(0, 0, 0, 0), port=80, nets=(), outcome=OUT_NONE, ssid
     elif kind == PAGE_STATUS:
         body = _status_body(outcome, ssid, sta_ip, why)
     elif kind == PAGE_FINAL:
-        body = (_head("Wi-Fi setup", False) + "<p>Joining " + html_escape(ssid) +
-                ". This setup network goes away now; if it comes back, the network didn't "
-                "work: join it again.</p></body></html>")
+        body = (_head(False) + '<div class="s"></div><p>Joining <b>' + html_escape(ssid) +
+                '</b>.</p><p class="m">This setup network goes away now. If it comes back, the '
+                "network didn't work: join it again.</p>" + _TAIL)
     elif kind == PAGE_REFUSED:
-        body = (_head("Wi-Fi setup", False) + "<p>Not tried: " + html_escape(why or "refused") +
-                '.</p><p><a href="/">Back</a></p></body></html>')
+        body = (_head(False) + '<p class="i no">&#10007;</p><p>Not tried: ' +
+                html_escape(why or "refused") + '.</p><a class="k" href="/">Back</a>' + _TAIL)
     elif kind == PAGE_BAD:
         body = "Bad request"
     else:
@@ -463,6 +532,8 @@ def web_response(kind, ip=(0, 0, 0, 0), port=80, nets=(), outcome=OUT_NONE, ssid
                 "HTTP/1.0 303 See Other\r\n") + "Location: " + where + "\r\n"
     elif kind == PAGE_BAD:
         head = "HTTP/1.0 400 Bad Request\r\nContent-Type: text/plain\r\n"
+    elif kind == PAGE_NOT_FOUND:
+        head = "HTTP/1.0 404 Not Found\r\n"
     else:
         head = ("HTTP/1.0 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
                 "Cache-Control: no-store\r\n")
@@ -571,9 +642,11 @@ class Prov:
                  firmware_name=None, firmware_version=None, url=None, chip=None, ap=None,
                  sta=None, platform=None, reset_sta_after_ap=None, serial=None, kbd_intr=None,
                  http_port=80, dns_port=53, now_ms=None, ticks_diff=None, socket_mod=None,
-                 select_mod=None):
+                 select_mod=None, trace=None):
         if link is None:
             raise ValueError("a link")
+        self._trace = trace  # C's OWLINK_DEBUG_PROV_TRACE: a function given each line (print)
+        self._why_not = None  # the last refused access point start's error, for the trace
         self._socket_mod = socket_mod if socket_mod is not None else _socket_default
         self._select_mod = select_mod if select_mod is not None else _select_default
         self._ap = None
@@ -668,6 +741,7 @@ class Prov:
         self._try_limit = 0
         self._try_improv = False
         self._try_base = 0
+        self._try_retries = 0
         self._try_phase = _TRY_REQ
         self._try_refused = None
         self._final_slot = -1
@@ -744,6 +818,7 @@ class Prov:
         """Carry out what is due; return the ms until it needs to run again. Call it right
         after the manager's poll(), on every pass."""
         now = self._now()
+        was = self._state
         self._read()
         self._step(now)
         if self._switch_pending and self._reading_ok and self._mgr[0] != owlink.CONNECTED:
@@ -754,6 +829,8 @@ class Prov:
             self._dns_step()
         if self._improv:
             self._improv_step(now)
+        if self._trace is not None and self._state != was:
+            self._trace("PROV state: %s -> %s" % (_STATE_NAMES[was], _STATE_NAMES[self._state]))
         if (self._out and not self._refused) or self._start_req or self._stop_req:
             wait = 0
         elif self._state != OFF or self._refused:
@@ -852,7 +929,8 @@ class Prov:
                 self._ap_flag = True
                 self._ap.active(True)
                 self._ap.config(**kw)
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError) as e:
+            self._why_not = e
             return False
         return True
 
@@ -870,16 +948,25 @@ class Prov:
     def _ap_up_now(self):
         ok = self._ap_start()
         self._ap_up = True  # a refused start is undone too
-        if ok:
+        if not ok:
+            self._trace_line("PROV ap: ap_start() refused (%r)" % (self._why_not,))
+        else:
             ip = None
             try:
                 ip = _parse_ip(self._ap.ifconfig()[0])
-            except OSError:
-                pass
+            except OSError as e:
+                self._why_not = e
             ok = ip is not None and self._open(ip)
+            if not ok:
+                self._trace_line("PROV ap: open() refused on %s (%r)" % (
+                    _ip_text(ip) if ip is not None else "no address", self._why_not))
         if not ok:
             self._ap_down()
         return ok
+
+    def _trace_line(self, line):
+        if self._trace is not None:
+            self._trace(line)
 
     def _ap_down(self):
         self._close()
@@ -901,7 +988,8 @@ class Prov:
             udp = s.socket(s.AF_INET, s.SOCK_DGRAM)
             udp.bind((addr, self._dns_port))
             udp.setblocking(False)
-        except OSError:
+        except OSError as e:
+            self._why_not = e
             for sock in (listen, udp):
                 if sock is not None:
                     sock.close()
@@ -989,7 +1077,7 @@ class Prov:
         self._out_add(_OUT_STATE, IMPROV_STATE_READY)
 
     def _session_end(self, result):
-        abandoned = self._state == TRYING
+        abandoned = self._state == TRYING and not self._session_joined  # not its own end
         self._ap_down()
         self._ap_retrying = False
         if not self._session_joined:
@@ -1085,6 +1173,7 @@ class Prov:
         if self._try_improv and self._try_limit > _IMPROV_TRY_MS:
             self._try_limit = _IMPROV_TRY_MS
         self._try_base = self._mgr[2]
+        self._try_retries = 0
         self._try_refused = None
         self._switch_pending = False  # its list is this try's previous list
         self._ap_retrying = False     # a try cancels the access point's retry
@@ -1157,9 +1246,19 @@ class Prov:
         elif settled and state == owlink.CONNECTED and ssid == self._cand[0]:
             self._try_joined(now)
         elif settled and failures != self._try_base and failure_ssid == self._cand[0]:
-            self._try_failed(FAIL_JOIN, OK, now)
+            if self._mgr[5] in _PASSING and self._try_retries < self._retries_allowed():
+                self._try_retries += 1  # left to the manager: it joins again after its backoff
+                self._try_base = failures
+            else:
+                self._try_failed(FAIL_JOIN, OK, now)
         elif self._since(now, self._try_t0) >= self._try_limit:
             self._try_failed(FAIL_TIMEOUT, OK, now)
+
+    def _retries_allowed(self):
+        """3 at most, and fewer failures in all than the manager's restart_after_failures (each
+        counted), since its radio restart ends the access point."""
+        restart = self.wifi.restart_after_failures if self.wifi is not None else 5
+        return min(_TRY_RETRIES, restart - 1) if restart else _TRY_RETRIES
 
     def _off(self, start, now):
         if start:
@@ -1242,30 +1341,40 @@ class Prov:
             elif net == _NET_OPEN:
                 why = "this device can't join an open network"
             elif self._state == TRYING and self._try_phase == _TRY_PAGE:
-                return web_response(PAGE_FINAL, ssid=self._ssid)
+                return PAGE_FINAL, web_response(PAGE_FINAL, ssid=self._ssid)
             else:
                 kind = PAGE_TO_STATUS
-        return web_response(kind, why=why)
+        return kind, web_response(kind, why=why)
 
     def _route(self, i, outcome, now):
         slot = self._slots[i]
         req = slot["req"]
         ip, port = self._ap_ip, self._http_port
         if outcome != REQ_DONE:
-            data = web_response(PAGE_BAD)
+            kind = PAGE_BAD
         elif not self._host_ours(req):
-            data = web_response(PAGE_PORTAL, ip, port)
+            kind = PAGE_PORTAL
         elif req.method == WEB_POST and self._path_is(req, b"/save"):
-            data = self._form(i, now)
+            kind, data = self._form(i, now)
         elif req.method == WEB_GET and self._path_is(req, b"/"):
-            data = web_response(PAGE_SETUP)
+            kind = PAGE_SETUP
         elif req.method == WEB_GET and self._path_is(req, b"/status"):
+            kind = PAGE_STATUS
+        elif req.method == WEB_GET and self._path_is(req, b"/scan"):
+            kind = PAGE_TO_ROOT
+        elif req.method == WEB_GET and any(self._path_is(req, p) for p in _ICONS):
+            kind = PAGE_NOT_FOUND
+        else:
+            kind = PAGE_PORTAL
+        if kind == PAGE_STATUS:
             data = web_response(PAGE_STATUS, outcome=self._outcome, ssid=self._ssid,
                                 sta_ip=self._sta_ip, why=self._why)
-        elif req.method == WEB_GET and self._path_is(req, b"/scan"):
-            data = web_response(PAGE_TO_ROOT)
-        else:
-            data = web_response(PAGE_PORTAL, ip, port)
+        elif kind in (PAGE_BAD, PAGE_SETUP, PAGE_TO_ROOT, PAGE_NOT_FOUND, PAGE_PORTAL):
+            data = web_response(kind, ip, port)
+        if self._trace is not None:
+            self._trace("PROV web %d: %s %s host=%s -> %s" % (
+                i, req.method_text.decode("utf-8", "replace"), req.path.decode("utf-8", "replace"),
+                req.host.decode("utf-8", "replace") if req.has_host else "-", _PAGE_NAMES[kind]))
         slot["state"] = _SLOT_SEND
         slot["data"] = data
         slot["sent"] = 0
@@ -1318,6 +1427,8 @@ class Prov:
             if not taken or taken < len(piece):
                 break
         if self._since(now, slot["t0"]) >= _REQUEST_MS:
+            if self._trace is not None:
+                self._trace("PROV web %d: dropped, not taken in %d ms" % (i, _REQUEST_MS))
             self._slot_end(i, now)  # not taken in time: dropped
 
     def _web_step(self, now):
@@ -1393,6 +1504,8 @@ class Prov:
             self._out_add(_OUT_ERROR, IMPROV_ERROR_INVALID)
             return
         cmd, data = rpc
+        if self._trace is not None:
+            self._trace("PROV improv: command 0x%02X" % cmd)
         self._reply_seq = 1 if self._reply_seq == 255 else self._reply_seq + 1
         reply = self._reply_seq
         self._out_add(_OUT_ERROR, IMPROV_ERROR_NONE, reply)

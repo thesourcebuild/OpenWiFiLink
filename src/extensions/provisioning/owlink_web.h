@@ -73,7 +73,8 @@ uint8_t owlink_web_feed(owlink_web_request_t *r, const uint8_t *data, size_t len
 #define OWLINK_WEB_FORM_LONG 2U    /* a field over its limit */
 #define OWLINK_WEB_FORM_NO_SSID 3U /* no ssid, or an empty one */
 
-/** The form's ssid and password (absent: "") decoded into terminated text. */
+/** The form's ssid (a listed network; none chosen: the typed "other") and password (absent:
+ *  "") decoded into terminated text. */
 uint8_t owlink_web_form(const uint8_t *body, size_t len, char ssid[33], char password[65]);
 
 /** A network of the page's list. */
@@ -93,6 +94,7 @@ typedef struct
 #define OWLINK_WEB_PAGE_TO_ROOT 6U  /* 303 to / */
 #define OWLINK_WEB_PAGE_PORTAL 7U   /* 302 to http://<access point>/ */
 #define OWLINK_WEB_PAGE_BAD 8U      /* 400 */
+#define OWLINK_WEB_PAGE_NOT_FOUND 9U /* 404, no body: an icon the page hasn't */
 
 /** The status page's outcomes. */
 #define OWLINK_WEB_OUT_NONE 0U

@@ -60,8 +60,28 @@
 #define OWLINK_PROV_IDLE_MS 1000U        /* OFF with nothing to do */
 #define OWLINK_PROV_IMPROV_MS 250U       /* the most wait while Improv listens */
 #define OWLINK_PROV_CHUNK 256U
+#define OWLINK_PROV_TRY_RETRIES 3U /* passing failures left to the manager's backoff, at most */
 
 static const char owlink_prov_default_name[] = "OpenWiFiLink";
+
+/* OWLINK_DEBUG_PROV_TRACE 1: a line for each web request, drop, state change and Improv command,
+ * through OWLINK_DEBUG_PRINTF (printf unless defined); 0, the default: no trace code at all. */
+#ifndef OWLINK_DEBUG_PROV_TRACE
+#define OWLINK_DEBUG_PROV_TRACE 0
+#endif
+#if OWLINK_DEBUG_PROV_TRACE
+#ifndef OWLINK_DEBUG_PRINTF
+#include <stdio.h>
+#define OWLINK_DEBUG_PRINTF printf
+#endif
+#define PROV_TRACE(...) ((void)OWLINK_DEBUG_PRINTF(__VA_ARGS__))
+static const char *const prov_state_names[] = {"OFF", "STOPPING", "ACTIVE", "TRYING", "LINGER"};
+static const char *const prov_page_names[] = {"none",    "setup",   "status", "final",
+                                              "refused", "303 /status", "303 /", "302 portal",
+                                              "400",     "404"};
+#else
+#define PROV_TRACE(...) ((void)0)
+#endif
 
 /*---------------------------------------------------------------------------------------
  * Small helpers
@@ -436,11 +456,20 @@ static bool prov_ap_up(owlink_prov_t *p)
   bool ok = p->pport.ap_start(p->pport.ctx, p->ap_ssid, p->cfg.ap_password, p->cfg.ap_channel);
 
   p->ap_up = true;
-  if (ok)
+  if (!ok)
+  {
+    PROV_TRACE("PROV ap: ap_start() refused\n");
+  }
+  else
   {
     p->pport.ap_address(p->pport.ctx, p->ap_ip);
     ok = p->pport.net->open(p->pport.net->ctx, p->ap_ip, p->pport.dhcp);
-    if (ok)
+    if (!ok)
+    {
+      PROV_TRACE("PROV ap: open() refused on %u.%u.%u.%u\n", (unsigned)p->ap_ip[0],
+                 (unsigned)p->ap_ip[1], (unsigned)p->ap_ip[2], (unsigned)p->ap_ip[3]);
+    }
+    else
     {
       p->net_open = true;
       prov_slots_reset(p);
@@ -539,7 +568,7 @@ static void prov_fail_event(owlink_prov_t *p, owlink_prov_fail_t fail, owlink_re
 static void prov_session_end(owlink_prov_t *p, owlink_result_t result)
 {
   owlink_prov_event_t e;
-  bool abandoned = (p->state == OWLINK_PROV_TRYING);
+  bool abandoned = (p->state == OWLINK_PROV_TRYING) && !p->session_joined; /* not its own end */
 
   prov_ap_down(p);
   p->ap_retrying = false;
@@ -723,6 +752,7 @@ static void prov_try_begin(owlink_prov_t *p, int8_t slot, uint32_t now)
     p->try_limit = OWLINK_PROV_IMPROV_TRY_MS;
   }
   p->try_base = p->mgr_failures;
+  p->try_retries = 0U;
   p->try_refused = OWLINK_OK;
   p->switch_pending = false; /* its list is this try's previous list */
   p->ap_retrying = false;    /* a try cancels the access point's retry */
@@ -830,6 +860,38 @@ static void prov_active(owlink_prov_t *p, bool stopped, uint32_t now)
   }
 }
 
+/* A failure that passes (cyw43's first join after boot, a lost association, no address in
+ * time): worth giving the network again. A wrong password, no such network, or the whole join
+ * timeout end the try at once. */
+static bool prov_passing(owlink_reason_t reason)
+{
+  return (reason == OWLINK_REASON_ASSOC_FAILED) || (reason == OWLINK_REASON_CONNECT_FAILED) ||
+         (reason == OWLINK_REASON_DHCP_TIMEOUT) || (reason == OWLINK_REASON_LINK_LOST) ||
+         (reason == OWLINK_REASON_DRIVER_ERROR);
+}
+
+/* The retries a try leaves to the manager's own backoff: 3 at most, and fewer failures in all
+ * than its restart_after_failures (each counted), since its radio restart ends the access point. */
+static uint8_t prov_retries_allowed(const owlink_prov_t *p)
+{
+  owlink_config_t defaults;
+  const owlink_config_t *cfg = p->mgr_config;
+  uint8_t n = OWLINK_PROV_TRY_RETRIES;
+
+  if (cfg == NULL)
+  {
+    (void)owlink_config_defaults(&defaults);
+    cfg = &defaults;
+  }
+  if ((cfg->restart_after_failures != 0U) &&
+      ((uint8_t)(cfg->restart_after_failures - 1U) < n))
+  {
+    n = (uint8_t)(cfg->restart_after_failures - 1U);
+  }
+
+  return n;
+}
+
 /* TRYING: the final page, then the manager's outcome or the try's timeout. */
 static void prov_trying(owlink_prov_t *p, uint32_t now)
 {
@@ -866,7 +928,16 @@ static void prov_trying(owlink_prov_t *p, uint32_t now)
            p->reading_ok && !p->mgr_ncp && (p->mgr_failures != p->try_base) &&
            (strcmp(p->mgr_failure_ssid, c->ssid) == 0))
   {
-    prov_try_failed(p, OWLINK_PROV_FAIL_JOIN, OWLINK_OK, now);
+    if (prov_passing(p->mgr_reason) && (p->try_retries < prov_retries_allowed(p)))
+    {
+      /* Left to the manager: it joins again after its own backoff (about 1, 2, then 4 s). */
+      p->try_retries++;
+      p->try_base = p->mgr_failures;
+    }
+    else
+    {
+      prov_try_failed(p, OWLINK_PROV_FAIL_JOIN, OWLINK_OK, now);
+    }
   }
   else if (prov_since(now, p->try_t0) >= p->try_limit)
   {
@@ -1019,6 +1090,59 @@ static bool prov_page_sending(const owlink_prov_t *p)
   return sending;
 }
 
+/* A new SSID into the list; when it's full, in place of the weakest if stronger than it. */
+static void prov_scan_add(owlink_prov_t *p, const owlink_scan_entry_t *e)
+{
+  uint8_t k = p->net_count;
+
+  if (k == OWLINK_PROV_SCAN_MAX)
+  {
+    uint8_t j;
+
+    k = 0U;
+    for (j = 1U; j < p->net_count; j++)
+    {
+      if (p->nets[j].rssi_dbm < p->nets[k].rssi_dbm)
+      {
+        k = j;
+      }
+    }
+    if (e->rssi_dbm <= p->nets[k].rssi_dbm)
+    {
+      k = OWLINK_PROV_SCAN_MAX; /* weaker than all 16: left out */
+    }
+  }
+  else
+  {
+    p->net_count++;
+  }
+  if (k < OWLINK_PROV_SCAN_MAX)
+  {
+    prov_copy(p->nets[k].ssid, e->ssid, OWLINK_SSID_MAX_LEN);
+    p->nets[k].rssi_dbm = e->rssi_dbm;
+    p->nets[k].open = e->open;
+  }
+}
+
+/* The list strongest first (an insertion sort: equal ones keep their order). */
+static void prov_scan_sort(owlink_prov_t *p)
+{
+  uint8_t i;
+
+  for (i = 1U; i < p->net_count; i++)
+  {
+    owlink_web_net_t n = p->nets[i];
+    uint8_t j = i;
+
+    while ((j > 0U) && (p->nets[j - 1U].rssi_dbm < n.rssi_dbm))
+    {
+      p->nets[j] = p->nets[j - 1U];
+      j--;
+    }
+    p->nets[j] = n;
+  }
+}
+
 /* The port's results into the handler's list: each SSID once, the strongest, no hidden ones. */
 static void prov_scan_copy(owlink_prov_t *p)
 {
@@ -1044,20 +1168,14 @@ static void prov_scan_copy(owlink_prov_t *p)
           p->nets[k].open = e.open;
         }
       }
-      else if (p->net_count < OWLINK_PROV_SCAN_MAX)
-      {
-        prov_copy(p->nets[k].ssid, e.ssid, OWLINK_SSID_MAX_LEN);
-        p->nets[k].rssi_dbm = e.rssi_dbm;
-        p->nets[k].open = e.open;
-        p->net_count++;
-      }
       else
       {
-        /* The list is full. */
+        prov_scan_add(p, &e);
       }
     }
     i++;
   }
+  prov_scan_sort(p);
 }
 
 static void prov_scan_step(owlink_prov_t *p, uint32_t now)
@@ -1202,6 +1320,13 @@ static bool prov_path_is(const owlink_web_request_t *r, const char *route)
   return !r->path_long && (n == strlen(route)) && (memcmp(r->path, route, n) == 0);
 }
 
+/* An icon browsers ask for: a 404, since the redirect would send them the whole page again. */
+static bool prov_icon(const owlink_web_request_t *r)
+{
+  return prov_path_is(r, "/favicon.ico") || prov_path_is(r, "/apple-touch-icon.png") ||
+         prov_path_is(r, "/apple-touch-icon-precomposed.png");
+}
+
 /* POST /save: the form decoded and the network received. */
 static void prov_form(owlink_prov_t *p, uint8_t i, uint32_t now)
 {
@@ -1295,10 +1420,16 @@ static void prov_route(owlink_prov_t *p, uint8_t i, uint8_t req, uint32_t now)
     }
     s->page.kind = OWLINK_WEB_PAGE_TO_ROOT;
   }
+  else if ((r->method == OWLINK_WEB_GET) && prov_icon(r))
+  {
+    s->page.kind = OWLINK_WEB_PAGE_NOT_FOUND;
+  }
   else
   {
     s->page.kind = OWLINK_WEB_PAGE_PORTAL;
   }
+  PROV_TRACE("PROV web %u: %s %s host=%s -> %s\n", (unsigned)i, r->method_text, r->path,
+             r->has_host ? r->host : "-", prov_page_names[s->page.kind]);
   s->state = SLOT_SEND;
   s->sent = 0U;
   s->t0 = now;
@@ -1385,6 +1516,8 @@ static void prov_slot_send(owlink_prov_t *p, uint8_t i, uint32_t now)
   }
   if ((s->state == SLOT_SEND) && (prov_since(now, s->t0) >= OWLINK_PROV_REQUEST_MS))
   {
+    PROV_TRACE("PROV web %u: dropped, not taken in %u ms\n", (unsigned)i,
+               (unsigned)OWLINK_PROV_REQUEST_MS);
     prov_slot_end(p, i, now); /* not taken in time: dropped */
   }
 }
@@ -1495,6 +1628,7 @@ static void prov_command(owlink_prov_t *p, uint32_t now)
   {
     uint8_t reply;
 
+    PROV_TRACE("PROV improv: command 0x%02X\n", (unsigned)cmd);
     p->reply_seq = (uint8_t)((p->reply_seq == 255U) ? 1U : (p->reply_seq + 1U));
     reply = p->reply_seq;
     prov_out(p, OUT_ERROR, OWLINK_IMPROV_ERROR_NONE, reply);
@@ -2047,6 +2181,9 @@ uint32_t owlink_prov_poll(owlink_prov_t *p)
   if ((p != NULL) && p->initialised)
   {
     uint32_t now = prov_now(p);
+#if OWLINK_DEBUG_PROV_TRACE
+    owlink_prov_state_t was = p->state;
+#endif
 
     prov_issue(p);
     prov_read(p);
@@ -2071,6 +2208,12 @@ uint32_t owlink_prov_poll(owlink_prov_t *p)
     {
       p->input_len = 0U;
     }
+#if OWLINK_DEBUG_PROV_TRACE
+    if (p->state != was)
+    {
+      PROV_TRACE("PROV state: %s -> %s\n", prov_state_names[was], prov_state_names[p->state]);
+    }
+#endif
 
     if (((p->out_n > 0U) && !p->refused) || p->start_req || p->stop_req)
     {
