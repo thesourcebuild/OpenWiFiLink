@@ -15,7 +15,9 @@ while it runs, it can move to a stronger access point while connected (roaming),
 events can be kept for later, and the networks and the configuration can be saved to the
 board's own storage and loaded at boot. A person can give it a network from a phone, through the
 board's own access point and setup page, or from a computer over Improv on a serial port; the
-board tries the network and saves it only when it joins.
+board tries the network and saves it only when it joins. The setup page can also ask for the
+application's own settings, list and reorder or forget the saved networks, and take the
+application's title, colours, logo and texts.
 
 - **Core:** `src/owlink.{h,c}` (the state machine and the API) and `src/owlink_result.h` (the
   result codes), with its modules: `owlink_radio` (the link reading, the backoff and the
@@ -28,9 +30,9 @@ board tries the network and saves it only when it joins.
   as pure functions.
 - **Status lines:** `src/owlink_status.{h,c}`, the status as text lines for a
   console, a log or a CLI command.
-- **Store:** `src/extensions/storage/owlink_store.{h,c}`, the networks and the configuration in
-  two slots of non-volatile storage, with a backend for each platform in `pico_sdk/`,
-  `esp_idf/` and `arduino/` beside it.
+- **Store:** `src/extensions/storage/owlink_store.{h,c}`, the networks, the configuration and the
+  application's values in two slots of non-volatile storage, with a backend for each platform
+  in `pico_sdk/`, `esp_idf/` and `arduino/` beside it.
 - **Provisioning:** `src/extensions/provisioning/`, the handler (`owlink_prov`) with the setup
   page, DNS and DHCP (`owlink_web`, `owlink_dhcpd`) and Improv (`owlink_improv`), the network
   interfaces in `lwip/` and `esp_idf/`, the serial ports in `serial/` (a ring, and an interrupt
@@ -796,9 +798,11 @@ arduino-pico ports, not the UNO R4 or the MicroPython board links. See
 
 ### Keep the networks in storage
 
-The store saves the networks (up to 8) and the whole configuration to the board's own storage,
-and loads them at boot; a power cut in the middle of a save loses nothing. While nothing is
-saved, the manager runs on the application's defaults, which the store never saves by itself:
+The store saves the networks (4 by default, 1 to 8 with the build-wide
+`OWLINK_STORE_NETWORKS_MAX`, 2 on the UNO R4 WiFi), the whole configuration and the
+application's own values to the board's own storage, and loads them at boot; a power cut in the
+middle of a save loses nothing. While nothing is saved, the manager runs on the application's
+defaults, which the store never saves by itself:
 
 ```c
 static owlink_store_t store;
@@ -825,8 +829,9 @@ The backend comes from the platform: `owlink_store_pico_flash()` on the Pico SDK
 sectors; link `owlink_store_pico`), `owlink_store_nvs()` on ESP-IDF (NVS, encrypted when the
 partition is), and `owlink_store_arduino()` on the ESP32 core, arduino-pico and the UNO R4; an
 application can write one for an SD card, an SPI flash or an FRAM. A save blocks for the
-storage (about 35 ms on a Pico W), so the application calls it, never `owlink_poll()`. See
-[docs/storage.md](docs/storage.md).
+storage (about 45 ms on a Pico W), so the application calls it, never `owlink_poll()`. A record
+holds key/value pairs beside the networks (`owlink_store_read_values()`, `owlink_store_edit()`),
+saved with them in one write. See [docs/storage.md](docs/storage.md).
 
 ### Provision a network
 
@@ -847,8 +852,12 @@ for (;;)
 }
 ```
 
-Each platform has a port (`owlink_prov_pico_port()`, `owlink_prov_esp_idf_port()`,
-`owlink_prov_arduino_port()`) and ready serial ports for Improv. See
+The page can ask for the application's own settings (fields such as a device name or an MQTT
+server, checked by the application's callback and saved with the network, read back with
+`owlink_prov_value()`), lists the saved networks with **Up**, **Down**, **Forget** and
+**Forget all**, and takes the application's title, colours, logo and texts (every text
+replaceable, English built in). Each platform has a port (`owlink_prov_pico_port()`,
+`owlink_prov_esp_idf_port()`, `owlink_prov_arduino_port()`) and ready serial ports for Improv. See
 [docs/provisioning.md](docs/provisioning.md).
 
 ### MicroPython
@@ -1208,12 +1217,13 @@ the lock under four threads; it needs `lib/OpenRTOSAL`); the lwIP probe modules 
 own headers and a fake of its calls (`tests/test_owlink_lwip.c`: lwIP from `OWLINK_LWIP_DIR`, by
 default the Pico SDK's; set `OWLINK_REQUIRE_L01` to make a missing one an error instead of a
 skipped test); the socket probe modules against local servers (`tests/test_owlink_sockets.c`,
-on Linux and other POSIX hosts); the store on a fake storage (`tests/test_owlink_store.c`);
-provisioning with the real manager on fakes (`tests/test_owlink_prov.c`, built a second time with
-`OWLINK_DEBUG_PROV_TRACE`), the ring under two threads (`tests/test_owlink_ring.c`), and the
-setup page's interfaces (`tests/test_owlink_prov_lwip.c` against lwIP's headers, and
-`tests/test_owlink_prov_sockets.c` on real sockets, on Linux);
-and the MicroPython twin's tests under Python 3 when one is found and under MicroPython's unix
+on Linux and other POSIX hosts); the store on a fake storage (`tests/test_owlink_store.c`, also
+built at 2 and 8 networks); provisioning with the real manager on fakes
+(`tests/test_owlink_prov.c`, built again with `OWLINK_DEBUG_PROV_TRACE`, without fields or
+network editing, and with the UNO R4's switches), the ring under two threads
+(`tests/test_owlink_ring.c`), and the setup page's interfaces (`tests/test_owlink_prov_lwip.c`
+against lwIP's headers, and `tests/test_owlink_prov_sockets.c` on real sockets, on Linux); and
+the MicroPython twin's tests under Python 3 when one is found and under MicroPython's unix
 port when `micropython` is on the PATH.
 
 ```sh

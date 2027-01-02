@@ -266,7 +266,7 @@ if(OWLINK_BUILD_TESTS)
     add_test(NAME test_owlink_store_${n} COMMAND test_owlink_store_${n})
   endforeach()
 
-  # Provisioning (V01 to V11) with the real manager on fakes, and the ring under two threads:
+  # Provisioning (V01 to V17) with the real manager on fakes, and the ring under two threads:
   # Win32 threads on Windows, else pthreads.
   add_executable(test_owlink_prov tests/test_owlink_prov.c)
   target_link_libraries(test_owlink_prov PRIVATE owlink)

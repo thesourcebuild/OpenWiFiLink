@@ -153,7 +153,11 @@ assert. Reset the board to recover. See [cyw43-driver issue 181](https://github.
 `info()` checks the address under the lwIP lock and reports a valid address
 with the RSSI (`cyw43_wifi_get_rssi()`) and the access point (`cyw43_wifi_get_bssid()`).
 It reads both under that lock while the station interface is up, so a radio restart
-in another task can't come between the check and the reads. It doesn't report the channel.
+in another task can't come between the check and the reads. It reports the channel too, read
+there with `CYW43_IOCTL_GET_CHANNEL` into a zeroed buffer (1 to 14, else none), but not while a
+scan of the port's may still run, since a scan moves the radio off the station's channel. The
+firmware's own roaming scans without telling the port, so a read during one can still give a
+scanned channel.
 
 ### Pico W scan and probe
 
@@ -165,6 +169,14 @@ turning false, so the manager sees it at the next poll. `join()`, `leave()` and
 scan waits while an abandoned one may still run, for at most 10 s; that round then
 goes in list order. After a `scan_timeout_ms`, the join starts while the driver may
 still be scanning.
+
+**A result's channel.** The driver gives the chanspec's channel, which for a 40 MHz access
+point is the centre of its two channels, not the control channel stations use. The port reads
+the control channel (`ctl_ch`) from the driver's raw BSS record, where the record's version is
+109 and its length reaches it (`owlink_cyw43_record_ctl_ch()`), and keeps it when it equals the
+chanspec's channel or lies 2 from it (`owlink_cyw43_scan_channel()`); otherwise the chanspec's
+channel, as before. `OWLINK_DEBUG_SCAN_TRACE` prints each result's record
+([provisioning.md](provisioning.md#tracing)).
 
 **Probing.** With `LWIP_RAW`, the port pings over an lwIP raw socket
 (`src/probes/lwip/owlink_lwip_icmp.c`). The gateway is the station interface's own, never the
@@ -538,7 +550,7 @@ late events and pending disconnects.
 | Join | `WiFi.STA.connect()` copies the credentials and reports whether this attempt started. `WiFi.begin()` can return an earlier attempt's status. By BSSID, `WiFi.STA.connect(ssid, password, channel, bssid)`. |
 | Leave | `WiFi.disconnect()` waits up to 100 ms while associated. |
 | Restart | Switch from `WIFI_OFF` to `WIFI_STA` with `WiFi.mode()`. A failed disconnect can prevent `WiFi.disconnect(true)` from powering off the radio. |
-| Status | Read `WiFi.localIP()`, RSSI, channel and `WiFi.BSSID()` while associated. |
+| Status | Read `WiFi.localIP()`, RSSI and `WiFi.BSSID()` while associated, and the channel from `esp_wifi_sta_get_ap_info()` (the joined access point's primary; `WiFi.channel()` is the radio's, which the background scan moves). |
 | Timing and jitter | `millis()` and `esp_random()` |
 | Scan | `WiFi.scanNetworks(true)`, then `WiFi.scanComplete()` from the polling task, which copies the results into the port's buffer at the end. |
 | Probe | An `esp_ping` session per probe, through the same module as the [ESP-IDF probe](#esp-idf-probe), to `WiFi.gatewayIP()`. Nothing wakes `loop()`: the next poll sees the end. |
@@ -590,7 +602,9 @@ as none. The clock uses `millis()` and jitter uses `rp2040.hwrand32()`.
 rather than `WiFi.scanNetworks()`: the core keeps its results in a `std::map` that the
 driver's callback writes while `scanNetworks()` may clear it. The port's buffer is
 guarded by a `critical_section_t`, since under FreeRTOS the callback runs in the core's
-lwIP task. The rules are the [Pico W's](#pico-w-scan-and-probe), stale scan included.
+lwIP task. The rules are the [Pico W's](#pico-w-scan-and-probe), stale scan and a result's
+control channel included, and so is `OWLINK_DEBUG_SCAN_TRACE`. Its `info()` still gives
+`WiFi.channel()`, the radio's current channel, which a scan moves.
 
 **Probing.** The probe is the Pico W's lwIP raw socket, to `WiFi.gatewayIP()`. The port
 takes no lwIP lock around it: the core wraps every `raw_*` and `pbuf_*` call, and
@@ -703,6 +717,8 @@ shared rules too.
 | `owlink_scan_keep()` | Keep a result in a port's buffer: one per BSSID, the stronger reading; a full buffer swaps its weakest result for a stronger one. | every scanning port |
 | `owlink_scan_set_ssid()` | Copy an SSID by its length (cyw43 gives 32 bytes without a terminator) and terminate it. | every scanning port |
 | `owlink_cyw43_scan_may_start()` | Whether a scan may start while an abandoned one may still run, for at most a stale time. | Pico SDK, arduino-pico |
+| `owlink_cyw43_record_ctl_ch()` | A scan result's control channel from the driver's raw BSS record: byte 100, read only when the record's version is 109 and its length at least 89; else 0. | Pico SDK, arduino-pico |
+| `owlink_cyw43_scan_channel()` | The result's channel: the control channel when both are 1 to 14 and it equals the chanspec's channel or lies 2 from it, else the chanspec's. | Pico SDK, arduino-pico |
 | `owlink_icmp_echo_build()` | Build an echo request: 8 bytes of header with its checksum, then 8 of payload. | Pico SDK, arduino-pico |
 | `owlink_icmp_echo_match()` | Whether a packet, from its IPv4 header on, is the reply to an id and a sequence. The header's length is read from it; the checksum isn't checked. | Pico SDK, arduino-pico |
 | `owlink_dns_query_build()` | Build a query for a name's A record, recursion desired, with an id: its length, 0 if it doesn't fit (`OWLINK_DNS_QUERY_MAX`, 271) or the name isn't valid. | the internet probe's ports, MicroPython |

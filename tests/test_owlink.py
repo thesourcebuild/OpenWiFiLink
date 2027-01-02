@@ -6701,7 +6701,7 @@ _PV_PINNED = (
     ("refused", 2134, 0x1D31A81A), ("to_status", 83, 0x9745A062), ("to_root", 77, 0x5427371E),
     ("portal", 91, 0x85FE9460), ("portal_8080", 96, 0x0D92AB6B), ("bad", 104, 0xE73A5322),
     ("not_found", 64, 0x66EBEB89),
-    ("frame_state", 13, 0x437BF003), ("result_info", 56, 0x72404B38),
+    ("frame_state", 13, 0x437BF003), ("result_info", 56, 0xEAF93538),
     ("result_url", 29, 0x38CF5D8E), ("result_empty", 14, 0x7E532EA8),
     ("dns_a", 45, 0xCEE76514), ("dns_aaaa", 29, 0x07244C01),
     # 0.16.0's pages, as the C V06c pins them
@@ -7142,7 +7142,7 @@ def test_P23_bytes():
         "bad": pv.web_response(pv.PAGE_BAD, _PV_AP),
         "not_found": pv.web_response(pv.PAGE_NOT_FOUND, _PV_AP),
         "frame_state": pv.improv_frame(pv.IMPROV_TYPE_STATE, b"\x04"),
-        "result_info": pv.improv_result(pv.IMPROV_CMD_INFO, ("OpenWiFiLink", "0.15.0",
+        "result_info": pv.improv_result(pv.IMPROV_CMD_INFO, ("OpenWiFiLink", "0.16.0",
                                                              "TESTCHIP", "OpenWiFiLink")),
         "result_url": pv.improv_result(pv.IMPROV_CMD_WIFI, ("http://x.local",)),
         "result_empty": pv.improv_result(pv.IMPROV_CMD_SCAN, ()),
@@ -8347,7 +8347,7 @@ def test_P23_improv():
         writes = r.serial.writes
         r.step()
         assert r.serial.writes - writes <= 1
-    assert r.packets() == [(2, b"\x00"), (4, b"\x03\x2a\x0cOpenWiFiLink\x060.15.0\x08TESTCHIP"
+    assert r.packets() == [(2, b"\x00"), (4, b"\x03\x2a\x0cOpenWiFiLink\x060.16.0\x08TESTCHIP"
                                                   b"\x0cOpenWiFiLink"),
                            (2, b"\x00"), (2, b"\x02"), (2, b"\x01")]
     # 0x02 when provisioned: the state and the result; 0x04: the empty result (no list)

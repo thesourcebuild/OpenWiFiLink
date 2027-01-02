@@ -48,7 +48,7 @@ except ImportError:
     _select_default = None
     _socket_default = None
 
-VERSION = "0.15.0"
+VERSION = "0.16.0"
 
 # The handler's states, a session's reasons, a try's failures, the events (the C's)
 OFF, STOPPING, ACTIVE, TRYING, LINGER = range(5)

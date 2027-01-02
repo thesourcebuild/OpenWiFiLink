@@ -3,6 +3,176 @@
 OpenWiFiLink's versions, newest first. From 0.6.0 on, each version has an **Upgrading** list:
 what can break, and how to fix it. Back to the [README](README.md).
 
+## 0.16.0
+
+The setup page, extended: it can ask for the application's own settings and save them with the
+network, list the saved networks with Up, Down, Forget and Forget all, and take the
+application's title, colours, logo and texts. The setup network's channel now follows the
+board's last connection, MicroPython keeps its setup network up during a try, and a trace
+switch shows the CYW43 ports' scan records.
+
+### New
+
+- **Fields on the setup page** (`owlink_prov_config_t.fields`, `field_count`, `check`,
+  `check_user`): up to 6 of the application's settings (text, password, number, checkbox), each
+  with a label, a length, `required` and a hint, checked by the handler and by the application's
+  callback in the poll, and saved in the store's record with the network, in the same write.
+  **Save settings** saves them alone. `owlink_prov_value(p, key)` reads them, and the new event
+  `VALUES` says when they were saved (or not). See
+  [docs/provisioning.md](docs/provisioning.md#fields).
+- **The saved networks on the page:** listed by name in the manager's order, each with **Up**,
+  **Down** and **Forget**, then **Forget all** (both erasing ones confirmed first). Each action
+  is an edit of the record the page showed, so a stale tab gets "the list changed" and never
+  erases a newer list; the manager is given the new list at once; the new event `NETWORKS`
+  carries the store's result. See [the saved networks](docs/provisioning.md#the-saved-networks).
+- **Customisation:** `page_title`, `accent`, `accent_dark` (CSS colours), `logo_svg`, and every
+  page text replaceable through `text` and `text_count`, indexed by `owlink_prov_text_t` (English
+  built in; the twin's `strings`). The default texts are now plain UTF-8, and every text and
+  value is HTML-escaped. See [customisation](docs/provisioning.md#customisation).
+- **The store's values** (`owlink_store_read_values()`, `owlink_store_value()`,
+  `owlink_store_values_t`): up to 480 bytes of sorted `key`/`value` pairs in every record, beside
+  the networks; `owlink_store_save()` keeps them. **`owlink_store_edit()`** rewrites the current
+  record in one save: put a network first, move one, forget one, set or remove values, checked
+  against the sequence the caller saw (`OWLINK_ERR_STALE` when it changed). The twin:
+  `Store.read_values()`, `Store.edit()`, `store_value()`. See
+  [docs/storage.md](docs/storage.md#edit).
+- **Build-wide switches:** `OWLINK_STORE_NETWORKS_MAX` (1 to 8, default 4, 2 on the UNO R4 WiFi),
+  `OWLINK_PROV_FIELDS_MAX` (0 to 6, default 6, 0 on the UNO R4 WiFi), `OWLINK_PROV_NETWORK_EDIT`
+  (1) and `OWLINK_WEB_BODY_MAX`; the root CMake project and the ESP-IDF component pass the first
+  three when set (cache variables). See [the switches](docs/provisioning.md#the-switches).
+- **One request buffer** for the web server's 3 connections, read one request at a time, which
+  pays for the fields' RAM; a request body of up to 1664 bytes by default (a longer one is read
+  to its end and answered with a page saying a field is too long).
+- **The kept channel:** where the setup network stays up while the station joins (the Pico SDK,
+  ESP-IDF, Arduino ESP32, MicroPython on the Pico W and Pico 2 W), a session starts the access
+  point at once on the channel of the board's last connection this boot, read from the manager's
+  `owlink_get_info()`, and scans with it up; the scan's rule applies only without one. The board
+  usually rejoins that network, so the access point doesn't move and the phone keeps the page.
+- **The Pico SDK port's channels:** a scan result's channel is the access point's control
+  channel, read from the driver's raw record (`ctl_ch`; the driver gives a 40 MHz access point's
+  centre channel), through the new `owlink_cyw43_record_ctl_ch()` and
+  `owlink_cyw43_scan_channel()`; arduino-pico's scan does the same. The Pico SDK's `info()` now
+  reports the station's channel, so its status lines show it.
+- **`OWLINK_DEBUG_SCAN_TRACE`** (off by default) prints each CYW43 scan result's record version,
+  length, control channel, chanspec channel, the channel kept and its RSSI, on the Pico SDK and
+  arduino-pico; the Pico example has the option. See
+  [tracing](docs/provisioning.md#tracing).
+- **MicroPython:** `Prov(ap_with_sta=None)`, True on the Pico W and Pico 2 W, keeps the access
+  point up during a try, as the C ports do, so the page reaches "Connected … and saved" (it was
+  left at "Joining"); the ESP32 stays False. `Prov(scan=True)` runs MicroPython's blocking scan
+  (about 0.7 s on a Pico W) for the page's list, the channel and Improv's 0x04. The twin also has
+  the fields, the saved networks and customisation, byte for byte with the C.
+- **Examples:** two fields (a device name checked as a host name, and an MQTT server), a page
+  title, the values printed at boot and on `VALUES`, and the two new event names. The Pico W
+  examples keep the setup network for 60 s after a join. The ESP-IDF example reads its BOOT
+  button through an interrupt.
+
+### Fixed
+
+- **"Bad request" on a first tap:** a browser opens spare connections ahead of the next tap and
+  sends nothing on them. The handler answered such a connection 400 (5 s after it was accepted
+  in 0.15.0), and the browser could take that as the next tap's answer (a first **Forget** or
+  **Down** showed "Bad request"). An idle connection is now closed unanswered, 10 s after it was
+  accepted.
+- **Arduino ESP32's `info()` channel** was `WiFi.channel()`, the radio's channel, which the
+  core's background scan moves; it is now the joined access point's primary channel
+  (`esp_wifi_sta_get_ap_info()`).
+- **The store's sequence within a boot:** a reload or a rescan no longer lowers the highest
+  sequence, so a save after an erase writes a new number; an edit's sequence check relies on it.
+
+### Docs
+
+- **[docs/provisioning.md](docs/provisioning.md):** fields, the saved networks, customisation and
+  the texts table, the switches and their memory, the kept channel, the web server's one request
+  buffer and its limits, the events each write raises, the scan trace, arduino-pico's Debug
+  Port for every trace, MicroPython's `ap_with_sta`, `scan` and channel notes, and field notes (a
+  40 MHz router's channel, a browser's spare connections, the Pico W's stall at the join).
+- **[docs/storage.md](docs/storage.md):** the values block, edits, how many networks, the
+  1816-byte record and slot, the save keeping values, reload keeping the sequence.
+- **[docs/api.md](docs/api.md):** the results of the new store functions, `OWLINK_ERR_STALE`
+  and `OWLINK_ERR_NETWORKS` widened.
+- **[docs/ports.md](docs/ports.md):** the Pico W's `info()` channel, a scan result's control
+  channel and the two new helpers, arduino-pico's scan, Arduino ESP32's channel.
+- **The Pico W can stall a phone at the join:** as the station joins, even on the access point's
+  own channel, a phone may get nothing through for up to about 30 s on some joins; set
+  `ap_linger_ms` to 60000 there, as the examples do.
+
+### Upgrading
+
+- **Saved records from 0.15.0 aren't read:** the record is now 1816 bytes, always written
+  whole, and an older record is invalid. An upgraded board opens with nothing stored (its
+  defaults, or provisioning) and is provisioned once more.
+- **4 saved networks by default, was 8** (2 on the UNO R4 WiFi): a save or `data_fill()` with
+  more returns `OWLINK_ERR_NETWORKS`. Build with `OWLINK_STORE_NETWORKS_MAX` up to 8 for more; the
+  record always has room for 8, and a build with a smaller limit loads the first ones.
+- **The store's slot is at least 1816 bytes** (`OWLINK_ERR_PORT` below it): a backend of your own
+  reads and writes pieces of up to 1816 bytes. The shipped backends already have room.
+- **The switches are build-wide:** set them for the whole build (CMake, ESP-IDF, arduino-cli
+  build properties), never with a `#define` in one file or a sketch, since they change
+  structures' sizes.
+- **Two new events**, `OWLINK_PROV_EVENT_VALUES` and `_NETWORKS`, appended to the enum: an
+  event-name table indexed by the id needs two more names (the examples' and the twin's
+  `EVENT_NAMES` have them).
+- **`owlink_store_save()` keeps the stored values**; to change them, use `owlink_store_edit()`.
+- **The handler saves by edits:** the reload before a merge and after a save are gone. A try
+  that joins keeps what the application saved meanwhile; the page shows such a save at its next
+  action or the next boot.
+- **Busy until the manager holds the list:** the page's Connect, actions and Save settings, and
+  Improv's 0x01, are refused as busy while a request to the manager is owed or no reading has
+  confirmed the last list the handler gave it.
+- **No timeout with nothing to give back:** a session on a board with nothing saved (and no
+  network joined yet), or after **Forget all**, no longer ends on `timeout_ms`, so the board stays
+  reachable; `owlink_prov_stop()` still ends it. After **Forget all** the manager stays stopped
+  with its old list: an application that starts it then reloads the store first.
+- **The web server reads one request at a time:** an idle connection is closed unanswered 10 s
+  after it was accepted; a request that starts and stalls is answered 400 5 s after its first
+  byte (0.15.0: 5 s after the connection was accepted).
+  A body over 512 bytes is now read (up to `OWLINK_WEB_BODY_MAX`), and a longer one gets a page,
+  not 400.
+- **The page's bytes changed** (the texts in UTF-8, the new parts), and the Improv firmware
+  version is 0.16.0.
+- **The setup network's channel:** on the ports whose access point stays up while the station
+  joins, a session begun after a connection this boot starts its access point at once on that
+  channel, so an Improv network is no longer tried before it is up (0.15.0's scan-first rule now
+  applies only without a kept channel). On the Pico SDK and arduino-pico,
+  `owlink_get_scan_entry()`'s channel for a 40 MHz access point is its control channel, where it
+  was the centre; on the Pico SDK a setup network that didn't move lingers `ap_linger_ms`, not
+  always 30 s; and on Arduino ESP32 `info()`'s channel is the joined access point's primary.
+- **MicroPython on the Pico W** keeps the access point up during a try (`ap_with_sta` True): the
+  station reaches only its own subnet until the session ends, and the session's end resets the
+  station, which then rejoins (a few seconds). Pass `ap_with_sta=False` for 0.15.0's behaviour.
+  With `scan=False` (the default) and no kept channel, the access point may move at the join:
+  set `ap_channel` to the router's channel, or `scan=True`.
+- **CMake:** the root project's library is now `owlink_core` (the manager and the sources no
+  switch changes) under `owlink` (the store, the handler and the web server); an application
+  still links `owlink`.
+- **Sizes** (Cortex-M0+, x86-64 in brackets): `owlink_prov_t` 7012 to 8332 bytes (7584 to 9016)
+  with the defaults, 5816 with the UNO R4's; `owlink_store_t` 1364 to 1848 (1392 to 1872);
+  `owlink_store_data_t` 1404 to 956 at 4 networks (1488 to 1008), 732 at 2. Code at `-Os`: the
+  handler about 15.6 KB, the pages 10.9 KB, the store 5.5 KB. The UNO R4 example leaves about
+  3.9 KB between its heap and stack (0.15.0: 2.5 KB).
+- **The version is 0.16.0** (`version`, `library.json`, `library.properties`).
+
+### Unchanged
+
+- The manager's behaviour, every existing function's signature, and every result code's number
+  (no new codes: the store's edit reuses `OWLINK_ERR_STALE`).
+
+### Tests
+
+- C: K11 (values and edits; `tests/test_owlink_store.c` built at 4, 2 and 8 networks); V12 to
+  V17 (fields, the saved networks, customisation, the build without fields or editing and the
+  UNO R4's, in their own targets, and the shared request buffer); V04c's kept-channel cases; M16
+  (the CYW43 channel helpers); V02, V06 and V06c repinned.
+- MicroPython: P19's edits, P23's fields, saved networks and pages, `ap_with_sta`, `scan` and
+  the kept channel.
+- On boards, with a phone: the classic ESP32 (ESP-IDF) and the Pico W (C): fields shown and
+  saved with a network, a refusal, Save settings, Up, Down, Forget, Forget all, the values kept
+  across a reboot; on the Pico W a session begun while connected starting on the router's
+  control channel. MicroPython 1.30 on the Pico W: the page reaching "Connected", the blocking
+  scan's 0.7 s, the kept channel. Not run on a board: the ESP-IDF kept channel, the Arduino
+  ESP32 and arduino-pico changes, and the scan trace (built and checked only).
+
 ## 0.15.0
 
 A person can give the board a network without rebuilding the firmware: from a phone, through the

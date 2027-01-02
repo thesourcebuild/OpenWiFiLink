@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 /** The library's version, Improv's default firmware version. */
-#define OWLINK_PROV_VERSION "0.15.0"
+#define OWLINK_PROV_VERSION "0.16.0"
 
 /** The saved networks' buttons (Up, Down, Forget): a build-wide define, 1 or 0 (0: one list
  *  buffer, the saved list shown by name only). docs/provisioning.md#the-switches */

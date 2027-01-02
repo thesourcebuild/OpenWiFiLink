@@ -2758,7 +2758,7 @@ static void test_V09_improv(void)
   ASSERT_EQ(s_pk_bad, 0);
   ASSERT_TRUE(pk_is(0, OWLINK_IMPROV_TYPE_ERROR, OWLINK_IMPROV_ERROR_NONE));
   ASSERT_TRUE(pk_is(1, OWLINK_IMPROV_TYPE_RESULT, OWLINK_IMPROV_CMD_INFO));
-  ASSERT_TRUE(memcmp(&s_pk_data[1][2], "\x0cOpenWiFiLink\x06" "0.15.0\x08TESTCHIP", 29U) == 0);
+  ASSERT_TRUE(memcmp(&s_pk_data[1][2], "\x0cOpenWiFiLink\x06" "0.16.0\x08TESTCHIP", 29U) == 0);
   ASSERT_TRUE(pk_is(2, OWLINK_IMPROV_TYPE_ERROR, OWLINK_IMPROV_ERROR_NONE));
   ASSERT_TRUE(pk_is(3, OWLINK_IMPROV_TYPE_STATE, OWLINK_IMPROV_STATE_PROVISIONED));
   ASSERT_TRUE(pk_is(4, OWLINK_IMPROV_TYPE_RESULT, OWLINK_IMPROV_CMD_STATE));
@@ -4396,7 +4396,7 @@ static void test_V06c_bytes(void)
   owlink_web_page_t p;
   uint8_t f[300];
   size_t n;
-  const char *info[4] = {"OpenWiFiLink", "0.15.0", "TESTCHIP", "OpenWiFiLink"};
+  const char *info[4] = {"OpenWiFiLink", "0.16.0", "TESTCHIP", "OpenWiFiLink"};
   const char *url[1] = {"http://x.local"};
   uint8_t four = 4U;
   uint8_t dns[64];
@@ -4523,7 +4523,7 @@ static void test_V06c_bytes(void)
   n = owlink_improv_frame(f, sizeof(f), OWLINK_IMPROV_TYPE_STATE, &four, 1U);
   ASSERT_TRUE(pinned(f, n, 13U, 0x437BF003UL));
   n = owlink_improv_result(f, sizeof(f), OWLINK_IMPROV_CMD_INFO, info, 4U);
-  ASSERT_TRUE(pinned(f, n, 56U, 0x72404B38UL));
+  ASSERT_TRUE(pinned(f, n, 56U, 0xEAF93538UL));
   n = owlink_improv_result(f, sizeof(f), OWLINK_IMPROV_CMD_WIFI, url, 1U);
   ASSERT_TRUE(pinned(f, n, 29U, 0x38CF5D8EUL));
   n = owlink_improv_result(f, sizeof(f), OWLINK_IMPROV_CMD_SCAN, NULL, 0U);
