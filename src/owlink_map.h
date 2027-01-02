@@ -137,6 +137,12 @@ void owlink_scan_keep(owlink_scan_entry_t *entries, uint16_t cap, uint16_t *coun
  *  last scan started: an abandoned one still active blocks it for @p stale_ms. */
 bool owlink_cyw43_scan_may_start(bool active, uint32_t started_ms, uint32_t now_ms,
                                  uint32_t stale_ms);
+/** cyw43: a scan result's control channel (ctl_ch, byte 100 of the driver's record at @p result)
+ *  when the record says it has that layout (version 109, length 89 or more); else 0. */
+uint8_t owlink_cyw43_record_ctl_ch(const uint8_t *result);
+/** cyw43: a scan result's channel: @p ctl_ch when both are 1 to 14 and it equals @p chanspec_ch
+ *  or is 2 away (a 40 MHz access point's primary; the driver gives its centre), else chanspec. */
+uint8_t owlink_cyw43_scan_channel(uint8_t chanspec_ch, uint8_t ctl_ch);
 
 /** An ICMP echo request's size: 8 bytes of header, 8 of payload. */
 #define OWLINK_ICMP_ECHO_SIZE 16U

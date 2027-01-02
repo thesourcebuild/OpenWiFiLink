@@ -388,6 +388,40 @@ bool owlink_cyw43_scan_may_start(bool active, uint32_t started_ms, uint32_t now_
   return !active || ((uint32_t)(now_ms - started_ms) >= stale_ms);
 }
 
+/* A little-endian 32-bit word at @p p. */
+static uint32_t cyw43_le32(const uint8_t *p)
+{
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+uint8_t owlink_cyw43_record_ctl_ch(const uint8_t *result)
+{
+  /* The driver's record (cyw43_ll.c, cyw43_ll_wifi_parse_scan_result()): a 12-byte escan header,
+   * then the BSS record: its version at 12, its length (counted from 12) at 16, ctl_ch at 12+88. */
+  uint8_t ctl = 0U;
+
+  if ((result != NULL) && (cyw43_le32(&result[12]) == 109U) && (cyw43_le32(&result[16]) >= 89U))
+  {
+    ctl = result[100];
+  }
+
+  return ctl;
+}
+
+uint8_t owlink_cyw43_scan_channel(uint8_t chanspec_ch, uint8_t ctl_ch)
+{
+  uint8_t ch = chanspec_ch;
+
+  if ((chanspec_ch >= 1U) && (chanspec_ch <= 14U) && (ctl_ch >= 1U) && (ctl_ch <= 14U) &&
+      ((ctl_ch == chanspec_ch) || ((ctl_ch + 2U) == chanspec_ch) ||
+       (ctl_ch == (chanspec_ch + 2U))))
+  {
+    ch = ctl_ch;
+  }
+
+  return ch;
+}
+
 /* The echo's payload: fixed, so the C and Python tests share their vectors. */
 static const uint8_t icmp_payload[OWLINK_ICMP_ECHO_SIZE - 8U] = {
   (uint8_t)'O', (uint8_t)'W', (uint8_t)'L', (uint8_t)'p',

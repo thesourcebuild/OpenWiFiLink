@@ -39,6 +39,9 @@ owlink_scan_poll_t owlink_pico_w_scan_poll(void *ctx);
 bool owlink_pico_w_scan_entry(void *ctx, uint16_t index, owlink_scan_entry_t *out);
 /** Under cyw43_arch_lwip_begin(): a scan still running is abandoned (its results dropped). */
 void owlink_pico_w_scan_abandon_locked(void);
+/** Under cyw43_arch_lwip_begin(): no scan of the port's may be running (the radio on the
+ *  station's channel). */
+bool owlink_pico_w_scan_quiet_locked(uint32_t now_ms);
 
 /* owlink_pico_w.c, under cyw43_arch_lwip_begin(): the internet probe abandoned (leave()), and
  * its deadline applied (link_status()); nothing without the probe modules. */

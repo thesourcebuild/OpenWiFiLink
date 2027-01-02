@@ -5,7 +5,8 @@
  *        OpenWiFiLink-XXXX (password AP_PASSWORD) and the setup page pops up, or send the
  *        network over Improv Wi-Fi on the console's serial port. The BOOT button starts a
  *        session, and so does a minute without a connection. The network is tried first and
- *        saved only when it joins.
+ *        saved only when it joins, with the page's two fields (device name, MQTT server); the
+ *        page also lists, reorders and forgets the saved networks.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -79,11 +80,52 @@ static owlink_prov_setup_t s_setup;
 static owlink_port_t s_port;
 static owlink_prov_port_t s_pport;
 static rtosal_freertos_mutex_t s_wifi_mutex;
+static volatile bool s_button_pressed; /* set by the BOOT button's interrupt */
 
-static const char *const s_prov_events[] = {"STARTED", "TRYING", "SAVED", "CONNECTED", "FAILED",
-                                            "STOPPED"};
+static const char *const s_prov_events[] = {"STARTED", "TRYING", "SAVED",  "CONNECTED",
+                                            "FAILED",  "STOPPED", "VALUES", "NETWORKS"};
 static const char *const s_prov_reasons[] = {"NONE", "APP", "CANT_CONNECT"};
 static const char *const s_prov_fails[] = {"NONE", "JOIN", "TIMEOUT", "REFUSED", "ABANDONED"};
+
+/* The setup page's two fields, saved with the networks under their keys. */
+static const owlink_prov_field_t s_fields[] = {
+    {"name", "Device name", OWLINK_PROV_FIELD_TEXT, 32U, true, "e.g. lamp-1"},
+    {"mqtt", "MQTT server", OWLINK_PROV_FIELD_TEXT, 63U, false, "e.g. broker.local"}};
+
+/* The application's check of the fields, in the poll (it never blocks): the device name becomes
+ * a host name. NULL accepts; a message refuses, shown for field *bad. */
+static const char *check_fields(void *user, const char *const values[], uint8_t count,
+                                uint8_t *bad)
+{
+  const char *name = values[0];
+  const char *why = NULL;
+  size_t i;
+
+  (void)user;
+  (void)count;
+  for (i = 0U; (name[i] != '\0') && (why == NULL); i++)
+  {
+    char c = name[i];
+
+    if (!(((c >= 'a') && (c <= 'z')) || ((c >= 'A') && (c <= 'Z')) ||
+          ((c >= '0') && (c <= '9')) || ((c == '-') && (i > 0U))))
+    {
+      why = "letters, digits and - only";
+      *bad = 0U;
+    }
+  }
+  return why;
+}
+
+/* The fields' values as the handler holds them (the store's, current). */
+static void print_values(void)
+{
+  const char *name = owlink_prov_value(&s_prov, "name");
+  const char *mqtt = owlink_prov_value(&s_prov, "mqtt");
+
+  printf("values: name=%s mqtt=%s\n", (name != NULL) ? name : "(none)",
+         (mqtt != NULL) ? mqtt : "(none)");
+}
 
 /* The manager's events (in the provisioning task, inside owlink_poll()). */
 static void wifi_event(void *user, const owlink_event_t *event)
@@ -118,11 +160,23 @@ static void prov_event(const owlink_prov_event_t *e, void *user)
       printf(" reason=%s", owlink_reason_name(e->join_reason));
     }
   }
-  if ((e->id == OWLINK_PROV_EVENT_CONNECTED) || (e->id == OWLINK_PROV_EVENT_STOPPED))
+  if ((e->id == OWLINK_PROV_EVENT_CONNECTED) || (e->id == OWLINK_PROV_EVENT_STOPPED) ||
+      (e->id == OWLINK_PROV_EVENT_VALUES) || (e->id == OWLINK_PROV_EVENT_NETWORKS))
   {
     printf(" result=%s", owlink_result_name(e->result));
   }
   printf("\n");
+  if (e->id == OWLINK_PROV_EVENT_VALUES)
+  {
+    print_values();
+  }
+}
+
+/* The BOOT button's falling edge: the press kept for the task, however long it waits. */
+static void button_isr(void *arg)
+{
+  (void)arg;
+  s_button_pressed = true;
 }
 
 /* The manager's lock and event hook: before it starts, whichever way it was initialised. */
@@ -152,7 +206,6 @@ static void prov_task(void *arg)
 {
   int64_t status_due_us = esp_timer_get_time() + ((int64_t)STATUS_PERIOD_MS * 1000);
   TaskHandle_t self = rtosal_freertos_wake_self();
-  bool was_pressed = false;
 
   (void)arg;
   if (self != NULL)
@@ -163,13 +216,12 @@ static void prov_task(void *arg)
   {
     uint32_t a = owlink_poll(&s_wifi);
     uint32_t b = owlink_prov_poll(&s_prov);
-    bool pressed = (gpio_get_level(BUTTON_GPIO) == 0);
 
-    if (pressed && !was_pressed)
+    if (s_button_pressed)
     {
+      s_button_pressed = false;
       (void)owlink_prov_start(&s_prov);
     }
-    was_pressed = pressed;
     if (esp_timer_get_time() >= status_due_us)
     {
       if (owlink_status_lines(&s_wifi, print_line, NULL) == OWLINK_OK)
@@ -210,6 +262,11 @@ void app_main(void)
   gpio_reset_pin(BUTTON_GPIO);
   gpio_set_direction(BUTTON_GPIO, GPIO_MODE_INPUT);
   gpio_set_pull_mode(BUTTON_GPIO, GPIO_PULLUP_ONLY);
+  gpio_set_intr_type(BUTTON_GPIO, GPIO_INTR_NEGEDGE);
+  if (gpio_install_isr_service(0) == ESP_OK)
+  {
+    (void)gpio_isr_handler_add(BUTTON_GPIO, button_isr, NULL);
+  }
   (void)owlink_config_defaults(&s_app_config);
   s_app_config.inet_period_ms = 30000U; /* a DNS probe every 30 s: INTERNET_UP / _DOWN */
   s_app_config.inet_host = "example.com";
@@ -258,6 +315,10 @@ void app_main(void)
     s_pcfg.ap_password = AP_PASSWORD;
     s_pcfg.cant_connect_ms = 60000U;
     s_pcfg.timeout_ms = 600000U;
+    s_pcfg.page_title = "OpenWiFiLink example";
+    s_pcfg.fields = s_fields;
+    s_pcfg.field_count = (uint8_t)(sizeof(s_fields) / sizeof(s_fields[0]));
+    s_pcfg.check = check_fields;
     s_setup.m = &s_wifi;
     s_setup.port = &s_port;
     s_setup.config = s_data.has_config ? &s_data.config : &s_app_config;
@@ -276,6 +337,7 @@ void app_main(void)
     else
     {
       (void)owlink_prov_set_event_cb(&s_prov, prov_event, NULL);
+      print_values();
       if (!saved)
       {
         (void)owlink_prov_start(&s_prov); /* nothing saved: a session at once */

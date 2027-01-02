@@ -70,6 +70,67 @@ static uintptr_t s_scan_number = 0U;
 static uint8_t s_scan_state = RP2040_SCAN_IDLE;
 static uint32_t s_scan_started_ms = 0U;
 
+/* OWLINK_DEBUG_SCAN_TRACE (0 by default: no trace code): each result of a scan that completes,
+ * recorded under s_crit and printed by the poll that sees the end (docs/provisioning.md). */
+#ifndef OWLINK_DEBUG_SCAN_TRACE
+#define OWLINK_DEBUG_SCAN_TRACE 0
+#endif
+#if OWLINK_DEBUG_SCAN_TRACE
+#ifndef OWLINK_DEBUG_PRINTF
+#include <stdio.h>
+#define OWLINK_DEBUG_PRINTF printf
+#endif
+#define RP2040_SCAN_TRACE_MAX 32U
+typedef struct
+{
+  uint32_t version;
+  uint32_t length;
+  uint8_t ctl;
+  uint8_t chanspec;
+  uint8_t channel;
+  int16_t rssi;
+} rp2040_scan_trace_t;
+static rp2040_scan_trace_t s_trace[RP2040_SCAN_TRACE_MAX];
+static uint16_t s_trace_count = 0U;
+/* The poll's copy, printed after s_crit is released. */
+static rp2040_scan_trace_t s_trace_out[RP2040_SCAN_TRACE_MAX];
+
+/* Under s_crit: one result recorded (@p rec), the rest counted. */
+static void rp2040_scan_trace_add(const rp2040_scan_trace_t *rec)
+{
+  if (s_trace_count < RP2040_SCAN_TRACE_MAX)
+  {
+    s_trace[s_trace_count] = *rec;
+  }
+  if (s_trace_count < UINT16_MAX)
+  {
+    s_trace_count++;
+  }
+}
+
+/* Outside s_crit: the @p count results copied into s_trace_out. */
+static void rp2040_scan_trace_print(uint16_t count)
+{
+  uint16_t i;
+
+  for (i = 0U; (i < count) && (i < RP2040_SCAN_TRACE_MAX); i++)
+  {
+    (void)OWLINK_DEBUG_PRINTF("SCAN: version %lu length %lu ctl %u chanspec %u -> channel %u "
+                              "rssi %d\n",
+                              (unsigned long)s_trace_out[i].version,
+                              (unsigned long)s_trace_out[i].length,
+                              (unsigned int)s_trace_out[i].ctl,
+                              (unsigned int)s_trace_out[i].chanspec,
+                              (unsigned int)s_trace_out[i].channel, (int)s_trace_out[i].rssi);
+  }
+  if (count > RP2040_SCAN_TRACE_MAX)
+  {
+    (void)OWLINK_DEBUG_PRINTF("SCAN: %u more not shown\n",
+                              (unsigned int)(count - RP2040_SCAN_TRACE_MAX));
+  }
+}
+#endif
+
 /* A scan still running is abandoned: its late results are dropped. */
 static void rp2040_scan_abandon(void)
 {
@@ -86,6 +147,10 @@ static void rp2040_scan_abandon(void)
 static int rp2040_scan_result(void *env, const cyw43_ev_scan_result_t *result)
 {
   owlink_scan_entry_t entry;
+  uint8_t ctl;
+#if OWLINK_DEBUG_SCAN_TRACE
+  rp2040_scan_trace_t rec;
+#endif
 
   if (result != NULL)
   {
@@ -93,12 +158,26 @@ static int rp2040_scan_result(void *env, const cyw43_ev_scan_result_t *result)
     owlink_scan_set_ssid(&entry, result->ssid, result->ssid_len);
     (void)memcpy(entry.bssid, result->bssid, sizeof(entry.bssid));
     entry.rssi_dbm = result->rssi;
-    entry.channel = (uint8_t)result->channel;
+    /* The driver gives a 40 MHz access point's centre channel; its record's ctl_ch is the one
+     * stations use (owlink_map.h). */
+    ctl = owlink_cyw43_record_ctl_ch((const uint8_t *)result);
+    entry.channel = owlink_cyw43_scan_channel((uint8_t)result->channel, ctl);
     entry.open = (result->auth_mode == 0U);
+#if OWLINK_DEBUG_SCAN_TRACE
+    rec.version = result->_0[3];
+    rec.length = result->_0[4];
+    rec.ctl = ctl;
+    rec.chanspec = (uint8_t)result->channel;
+    rec.channel = entry.channel;
+    rec.rssi = result->rssi;
+#endif
     critical_section_enter_blocking(&s_crit);
     if (((uintptr_t)env == s_scan_number) && (s_scan_state == RP2040_SCAN_RUNNING))
     {
       owlink_scan_keep(s_scan, OWLINK_RP2040_SCAN_MAX, &s_scan_count, &entry);
+#if OWLINK_DEBUG_SCAN_TRACE
+      rp2040_scan_trace_add(&rec);
+#endif
     }
     critical_section_exit(&s_crit);
   }
@@ -125,6 +204,9 @@ static bool rp2040_scan_start(void *ctx)
     s_scan_number++;
     number = s_scan_number;
     s_scan_count = 0U;
+#if OWLINK_DEBUG_SCAN_TRACE
+    s_trace_count = 0U;
+#endif
     s_scan_started_ms = now;
     s_scan_state = RP2040_SCAN_RUNNING;
   }
@@ -146,12 +228,21 @@ static owlink_scan_poll_t rp2040_scan_poll(void *ctx)
 {
   owlink_scan_poll_t result = OWLINK_SCAN_FAILED;
   bool active = cyw43_wifi_scan_active(&cyw43_state);
+#if OWLINK_DEBUG_SCAN_TRACE
+  bool trace = false;
+  uint16_t trace_count = 0U;
+#endif
 
   (void)ctx;
   critical_section_enter_blocking(&s_crit);
   if ((s_scan_state == RP2040_SCAN_RUNNING) && !active)
   {
     s_scan_state = RP2040_SCAN_DONE;
+#if OWLINK_DEBUG_SCAN_TRACE
+    trace = true;
+    trace_count = s_trace_count;
+    (void)memcpy(s_trace_out, s_trace, sizeof(s_trace_out));
+#endif
   }
   if (s_scan_state == RP2040_SCAN_RUNNING)
   {
@@ -166,6 +257,12 @@ static owlink_scan_poll_t rp2040_scan_poll(void *ctx)
     /* Abandoned or never started. */
   }
   critical_section_exit(&s_crit);
+#if OWLINK_DEBUG_SCAN_TRACE
+  if (trace)
+  {
+    rp2040_scan_trace_print(trace_count);
+  }
+#endif
 
   return result;
 }

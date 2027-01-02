@@ -418,8 +418,14 @@ static void esp32_info(void *ctx, owlink_info_t *out)
     out->ip[3] = ip[3];
     out->has_rssi = true;
     out->rssi_dbm = (int16_t)WiFi.RSSI();
-    out->has_channel = true;
-    out->channel = (uint8_t)WiFi.channel();
+    /* The joined access point's primary channel (WiFi.channel() is the radio's, which a scan
+     * moves). */
+    wifi_ap_record_t ap;
+    if ((esp_wifi_sta_get_ap_info(&ap) == ESP_OK) && (ap.primary >= 1U) && (ap.primary <= 14U))
+    {
+      out->has_channel = true;
+      out->channel = ap.primary;
+    }
     /* Zeroed first: the core writes nothing when the station isn't started. */
     uint8_t bssid[6] = {0U, 0U, 0U, 0U, 0U, 0U};
     (void)WiFi.BSSID(bssid);

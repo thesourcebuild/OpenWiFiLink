@@ -63,6 +63,11 @@ option(OWLINK_DEBUG_PROV_TRACE "Trace the provisioning handler on USB stdio" OFF
 if(OWLINK_DEBUG_PROV_TRACE)
   target_compile_definitions(owlink_provisioning PRIVATE OWLINK_DEBUG_PROV_TRACE=1)
 endif()
+# -DOWLINK_DEBUG_SCAN_TRACE=ON: each scan result's record, control and chosen channel, on USB.
+option(OWLINK_DEBUG_SCAN_TRACE "Trace the CYW43 scan results on USB stdio" OFF)
+if(OWLINK_DEBUG_SCAN_TRACE)
+  target_compile_definitions(owlink_provisioning PRIVATE OWLINK_DEBUG_SCAN_TRACE=1)
+endif()
 
 # Improv on uart1 (no stdio at all).
 add_executable(owlink_provisioning_uart main.c)

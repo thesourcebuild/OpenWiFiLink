@@ -6,7 +6,8 @@
  *        setup page pops up, or send the network over Improv Wi-Fi on the USB serial port (the
  *        owlink_provisioning_uart target: on uart1, GP4 TX, GP5 RX). A button from GP15 to GND
  *        starts a session, and so does a minute without a connection. The network is tried
- *        first and saved only when it joins.
+ *        first and saved only when it joins, with the page's two fields (device name, MQTT
+ *        server); the page also lists, reorders and forgets the saved networks.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -55,14 +56,54 @@ static owlink_prov_pico_t s_pico;
 static owlink_prov_uart_rp2_t s_uart;
 #endif
 
-static const char *const s_prov_events[] = {"STARTED", "TRYING", "SAVED", "CONNECTED", "FAILED",
-                                            "STOPPED"};
+static const char *const s_prov_events[] = {"STARTED", "TRYING", "SAVED",  "CONNECTED",
+                                            "FAILED",  "STOPPED", "VALUES", "NETWORKS"};
 static const char *const s_prov_reasons[] = {"NONE", "APP", "CANT_CONNECT"};
 static const char *const s_prov_fails[] = {"NONE", "JOIN", "TIMEOUT", "REFUSED", "ABANDONED"};
+
+/* The setup page's two fields, saved with the networks under their keys. */
+static const owlink_prov_field_t s_fields[] = {
+    {"name", "Device name", OWLINK_PROV_FIELD_TEXT, 32U, true, "e.g. lamp-1"},
+    {"mqtt", "MQTT server", OWLINK_PROV_FIELD_TEXT, 63U, false, "e.g. broker.local"}};
 
 static uint32_t now_ms(void)
 {
   return to_ms_since_boot(get_absolute_time());
+}
+
+/* The application's check of the fields, in the poll (it never blocks): the device name becomes
+ * a host name. NULL accepts; a message refuses, shown for field *bad. */
+static const char *check_fields(void *user, const char *const values[], uint8_t count,
+                                uint8_t *bad)
+{
+  const char *name = values[0];
+  const char *why = NULL;
+  size_t i;
+
+  (void)user;
+  (void)count;
+  for (i = 0U; (name[i] != '\0') && (why == NULL); i++)
+  {
+    char c = name[i];
+
+    if (!(((c >= 'a') && (c <= 'z')) || ((c >= 'A') && (c <= 'Z')) ||
+          ((c >= '0') && (c <= '9')) || ((c == '-') && (i > 0U))))
+    {
+      why = "letters, digits and - only";
+      *bad = 0U;
+    }
+  }
+  return why;
+}
+
+/* The fields' values as the handler holds them (the store's, current). */
+static void print_values(void)
+{
+  const char *name = owlink_prov_value(&s_prov, "name");
+  const char *mqtt = owlink_prov_value(&s_prov, "mqtt");
+
+  printf("values: name=%s mqtt=%s\n", (name != NULL) ? name : "(none)",
+         (mqtt != NULL) ? mqtt : "(none)");
 }
 
 #if OWLINK_DEBUG_PROV_TRACE
@@ -130,11 +171,16 @@ static void prov_event(const owlink_prov_event_t *e, void *user)
       printf(" reason=%s", owlink_reason_name(e->join_reason));
     }
   }
-  if ((e->id == OWLINK_PROV_EVENT_CONNECTED) || (e->id == OWLINK_PROV_EVENT_STOPPED))
+  if ((e->id == OWLINK_PROV_EVENT_CONNECTED) || (e->id == OWLINK_PROV_EVENT_STOPPED) ||
+      (e->id == OWLINK_PROV_EVENT_VALUES) || (e->id == OWLINK_PROV_EVENT_NETWORKS))
   {
     printf(" result=%s", owlink_result_name(e->result));
   }
   printf("\n");
+  if (e->id == OWLINK_PROV_EVENT_VALUES)
+  {
+    print_values();
+  }
 }
 
 /* Called once when the handler initialises the manager itself (nothing was saved). */
@@ -220,6 +266,13 @@ int main(void)
     pcfg.ap_password = AP_PASSWORD;
     pcfg.cant_connect_ms = 60000U;
     pcfg.timeout_ms = 600000U;
+    /* A minute after a join: the Pico W's chip can stall a phone's traffic for about 30 s as the
+     * station joins, and the page catches up once the phone reconnects. */
+    pcfg.ap_linger_ms = 60000U;
+    pcfg.page_title = "OpenWiFiLink example";
+    pcfg.fields = s_fields;
+    pcfg.field_count = (uint8_t)(sizeof(s_fields) / sizeof(s_fields[0]));
+    pcfg.check = check_fields;
     setup.m = &s_wifi;
     setup.port = &port;
     setup.config = s_data.has_config ? &s_data.config : &s_app_config;
@@ -238,6 +291,7 @@ int main(void)
     else
     {
       (void)owlink_prov_set_event_cb(&s_prov, prov_event, NULL);
+      print_values();
       if (!saved)
       {
         (void)owlink_prov_start(&s_prov); /* nothing saved: a session at once */

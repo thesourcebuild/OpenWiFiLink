@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "pico/cyw43_arch.h"
+#include "pico/time.h"
 #include "lwip/netif.h"
 #if LWIP_DHCP
 #include "lwip/dhcp.h"
@@ -193,6 +194,22 @@ void owlink_pico_w_info(void *ctx, owlink_info_t *out)
     {
       out->has_bssid = true;
       (void)memcpy(out->bssid, bssid, sizeof(out->bssid));
+    }
+    /* The channel the radio is tuned to: the station's, unless a scan of ours runs. Zeroed
+     * first: the driver ignores the ioctl's status. */
+    if (owlink_pico_w_scan_quiet_locked(to_ms_since_boot(get_absolute_time())))
+    {
+      uint8_t buf[4] = {0U, 0U, 0U, 0U};
+      uint32_t ch;
+
+      (void)cyw43_ioctl(&cyw43_state, CYW43_IOCTL_GET_CHANNEL, sizeof(buf), buf, CYW43_ITF_STA);
+      ch = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) | ((uint32_t)buf[2] << 16) |
+           ((uint32_t)buf[3] << 24);
+      if ((ch >= 1U) && (ch <= 14U))
+      {
+        out->has_channel = true;
+        out->channel = (uint8_t)ch;
+      }
     }
   }
   cyw43_arch_lwip_end();

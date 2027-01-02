@@ -361,6 +361,29 @@ static void prov_intent_stop_set(owlink_prov_t *p)
 #endif
 
 /* The manager's status: a reading (OK, ERR_UNLOCK), or none this poll (ERR_LOCK). */
+/* The station's channel from the manager's info, 1 to 14, where the access point stays up while
+ * it joins (the only use; a UNO R4's info() is three serial exchanges); 0 otherwise. */
+static uint8_t prov_conn_channel(const owlink_prov_t *p)
+{
+  uint8_t ch = 0U;
+
+  if (p->pport.ap_with_sta && p->mgr_init)
+  {
+    owlink_info_t info;
+    owlink_result_t r;
+
+    (void)memset(&info, 0, sizeof(info));
+    r = owlink_get_info(p->m, &info);
+    if (((r == OWLINK_OK) || (r == OWLINK_ERR_UNLOCK)) && info.has_channel &&
+        (info.channel >= 1U) && (info.channel <= 14U))
+    {
+      ch = info.channel;
+    }
+  }
+
+  return ch;
+}
+
 static void prov_read(owlink_prov_t *p)
 {
   p->reading_ok = false;
@@ -393,6 +416,16 @@ static void prov_read(owlink_prov_t *p)
   if (p->reading_ok && !p->mgr_ncp)
   {
     p->mgr_unconfirmed = false; /* the list last given is the manager's own now */
+  }
+  if (p->reading_ok)
+  {
+    bool connected = p->mgr_init && (p->mgr_state == OWLINK_STATE_CONNECTED);
+
+    if (connected && !p->conn_seen)
+    {
+      p->conn_chan = prov_conn_channel(p); /* a connection's first reading: 0 without one */
+    }
+    p->conn_seen = connected;
   }
 }
 
@@ -516,7 +549,8 @@ static void prov_ap_down(owlink_prov_t *p)
 }
 
 /* The access point's channel: the configured one; else, where it stays up while the station joins,
- * the scan's strongest known network's (the likely choice), else its strongest; 0: the default. */
+ * the station's at its last connection, else the scan's strongest known network's (the likely
+ * choice), else its strongest; 0: the default. */
 static uint8_t prov_ap_channel(const owlink_prov_t *p)
 {
   uint8_t ch = p->cfg.ap_channel;
@@ -524,7 +558,11 @@ static uint8_t prov_ap_channel(const owlink_prov_t *p)
   size_t k;
   bool known = false;
 
-  if ((ch == 0U) && p->pport.ap_with_sta && (p->net_count > 0U))
+  if ((ch == 0U) && p->pport.ap_with_sta && (p->conn_chan != 0U))
+  {
+    ch = p->conn_chan; /* the station's own channel at its last connection: exact */
+  }
+  else if ((ch == 0U) && p->pport.ap_with_sta && (p->net_count > 0U))
   {
     ch = p->nets[0].channel; /* strongest first */
     for (i = 0U; (i < p->net_count) && !known; i++)
@@ -808,6 +846,15 @@ static void prov_session_begin(owlink_prov_t *p, owlink_prov_reason_t reason, ui
   p->scan_copy = false;
   p->scan_want = false;
   p->scan_running = false;
+  if (p->reading_ok && p->mgr_init && (p->mgr_state == OWLINK_STATE_CONNECTED))
+  {
+    uint8_t ch = prov_conn_channel(p); /* a roam may have moved it; none: the kept one stays */
+
+    if (ch != 0U)
+    {
+      p->conn_chan = ch;
+    }
+  }
   prov_intent_stop(p);
   prov_event_init(&e, OWLINK_PROV_EVENT_STARTED);
   e.reason = reason;
@@ -1379,7 +1426,7 @@ static void prov_step(owlink_prov_t *p, uint32_t now)
       prov_scan_request(p, now); /* once, where the port can */
       /* Where it stays up while the station joins, the access point waits for this scan. */
       p->ap_wait_scan = p->cfg.web && p->pport.ap_with_sta && (p->cfg.ap_channel == 0U) &&
-                        p->scan_want;
+                        (p->conn_chan == 0U) && p->scan_want;
     }
     if (p->state == OWLINK_PROV_ACTIVE)
     {
@@ -2344,7 +2391,9 @@ static void prov_slot_read(owlink_prov_t *p, uint8_t i, uint32_t now)
   {
     if (prov_since(now, s->t0) >= OWLINK_PROV_IDLE_CONN_MS)
     {
-      prov_route(p, i, OWLINK_WEB_REQ_BAD, now); /* nothing sent: 400, the buffer untouched */
+      /* Closed unanswered: a browser's spare connection, used later, would read an answer. */
+      PROV_TRACE("PROV web %u: idle, closed\n", (unsigned)i);
+      prov_slot_end(p, i, now);
     }
   }
   else if (s->state != SLOT_READ)

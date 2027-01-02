@@ -21,9 +21,18 @@ C's, byte for byte; docs/provisioning.md describes them.
         b = prov.poll()                     # right after the manager's poll, on every pass
         ...                                 # wait at most min(a, b)
 
-MicroPython has no lock: call everything from the task that polls. MicroPython's drivers
-can't keep the access point while the station joins, so it stops for every try, and its links
-can't scan without blocking, so there is no network list.
+MicroPython has no lock: call everything from the task that polls. ap_with_sta (the Pico W's
+default) keeps the access point up while the station joins, so the page shows the result; the
+access point then holds lwIP's default route, so the station reaches only its own subnet until
+the session ends, and its end resets the station (a reconnect of a few seconds). The ESP32
+stops it for every try by default (its access point can't be set to 20 MHz from MicroPython,
+which a router needed). The access point starts on the station's channel at its last connection
+this boot; without one, scan=True (MicroPython's blocking scan, about 0.7 s on the Pico W: at a
+session's start, after "Scan again", for Improv's 0x04) gives the page's list and the channel.
+It stays put when the board rejoins the network it was last connected to, or joins a 20 MHz
+router on the scan's channel; it moves at the join next to a 40 MHz router with no kept channel
+(the Pico W's scan gives the centre channel), for another network, for a router that changed
+channel, and with the scan off and no kept channel (set ap_channel to the router's then).
 """
 
 import os
@@ -159,7 +168,11 @@ _SLOT_READ, _SLOT_SEND, _SLOT_WAIT = 1, 2, 4
 _IDLE_CONN_MS = 10000  # a connection that sends nothing
 _SETTINGS_MS = 5000    # the least linger after Save settings
 _LIST_MAX = 4          # the saved names the page shows (the C store's default limit)
-_OUT_STATE, _OUT_ERROR, _OUT_RESULT, _OUT_SCAN_END = 1, 2, 3, 5
+_OUT_STATE, _OUT_ERROR, _OUT_RESULT, _OUT_SCAN, _OUT_SCAN_END = 1, 2, 3, 4, 5
+_SCAN_MS = 10000          # a scan's limit; Improv 0x04's wait (the C's OWLINK_PROV_SCAN_MS)
+_SCAN_KEEP = 16           # the C ports' scan buffer (OWLINK_PICO_W_SCAN_MAX, _ESP_IDF_)
+_SCAN_MAX = 16            # the page's list (the C's OWLINK_PROV_SCAN_MAX)
+_LINGER_MOVED_MS = 30000  # the linger once the access point changed channel
 _NET_OK, _NET_BUSY, _NET_BAD, _NET_OPEN, _NET_WAIT = range(5)
 _EDIT_NONE, _EDIT_FIRST, _EDIT_MOVE, _EDIT_FORGET = range(4)  # owlink_store's EDIT_*
 _VALUE_MAX = 63
@@ -865,7 +878,9 @@ class Prov:
     ap and sta: the WLANs (None: network.WLAN(AP_IF) / (STA_IF)); the access point's driver
     picks the platform (a CYW43: rp2; a WLAN with platform "esp32": the ESP32), else ValueError.
     serial: an object with any(), read(n) and write(b) (a machine.UART), or None for stdin and
-    stdout (Ctrl-C is off while Improv is on: close() gives it back). ValueError for a
+    stdout (Ctrl-C is off while Improv is on: close() gives it back). ap_with_sta (None: True on
+    CYW43, False on the ESP32): the access point kept while the station joins. scan: True for
+    MicroPython's blocking scan (the page's list), False for none. ValueError for a
     configuration the C refuses."""
 
     def __init__(self, link, wifi=None, config=None, ready=None, store=None, networks=None,
@@ -876,7 +891,8 @@ class Prov:
                  sta=None, platform=None, reset_sta_after_ap=None, serial=None, kbd_intr=None,
                  http_port=80, dns_port=53, now_ms=None, ticks_diff=None, socket_mod=None,
                  select_mod=None, trace=None, fields=None, check=None, page_title=None,
-                 accent=None, accent_dark=None, logo_svg=None, strings=None):
+                 accent=None, accent_dark=None, logo_svg=None, strings=None, ap_with_sta=None,
+                 scan=False):
         if link is None:
             raise ValueError("a link")
         self._trace = trace  # C's OWLINK_DEBUG_PROV_TRACE: a function given each line (print)
@@ -899,6 +915,18 @@ class Prov:
                 raise ValueError("no access point for the %s driver" % driver)
             self._ap = ap
         self._reset_sta = self._rp2 if reset_sta_after_ap is None else bool(reset_sta_after_ap)
+        # The access point kept while the station joins (the C ports' ap_with_sta): CYW43 by
+        # default; the ESP32 not (its 40 MHz access point, see the module's notes)
+        self._ap_with_sta = self._rp2 if ap_with_sta is None else bool(ap_with_sta)
+        self._scan_on = bool(scan)  # MicroPython's blocking scan, or none
+        self._nets = []             # the page's list: (ssid, rssi, open, channel), strongest first
+        self._scan_want = False     # a scan asked for
+        self._scan_waiting = False  # an Improv 0x04 waiting for it
+        self._scan_wait_t0 = 0
+        self._ap_wait_scan = False  # the access point waiting for the session's first scan
+        self._ap_chan = 0           # the channel the access point started on (0: the default)
+        self._conn_chan = 0         # the station's channel at its last connection this boot
+        self._conn_seen = False     # the last reading was CONNECTED
         if (wifi is not None) != bool(networks):
             raise ValueError("a manager with the networks it was given, or neither")
         prev = list(owlink.check_networks(networks)) if networks else []
@@ -1070,8 +1098,9 @@ class Prov:
         return {"state": self._state, "reason": self._reason, "ssid": self._ssid,
                 "fail": self._fail, "fail_reason": self._fail_reason,
                 "fail_raw": self._fail_raw, "fail_result": self._fail_result,
-                "saved": self._saved, "store_result": self._store_result, "scan_count": 0,
-                "requests_owed": 0, "improv_state": self._improv_state()}
+                "saved": self._saved, "store_result": self._store_result,
+                "scan_count": len(self._nets), "requests_owed": 0,
+                "improv_state": self._improv_state()}
 
     def close(self):
         """The access point and the sockets down, Ctrl-C given back."""
@@ -1090,6 +1119,8 @@ class Prov:
         if self._switch_pending and self._reading_ok and self._mgr[0] != owlink.CONNECTED:
             self._switch_pending = False
             self._intent_switch()
+        if self._scan_want:
+            now = self._scan_step(now)
         if self._net_open:
             self._web_step(now)
             self._dns_step()
@@ -1183,6 +1214,18 @@ class Prov:
         self._reading_ok = True
         if not self._mgr[1]:
             self._mgr_unconfirmed = False  # the list last given is the manager's own now
+        connected = self.wifi is not None and self._mgr[0] == owlink.CONNECTED
+        if connected and not self._conn_seen:
+            self._conn_chan = self._conn_channel()  # a connection's first reading: 0 without one
+        self._conn_seen = connected
+
+    def _conn_channel(self):
+        """The station's channel from the manager's info, 1 to 14, where the access point stays
+        up while it joins (the only use); 0 otherwise (MicroPython's ioctl status is ignored)."""
+        if not self._ap_with_sta or self.wifi is None:
+            return 0
+        ch = self.wifi.info().get("channel")
+        return ch if isinstance(ch, int) and 1 <= ch <= 14 else 0
 
     # ---- The lists and values ----
 
@@ -1250,6 +1293,59 @@ class Prov:
     def _is_stopped(self):
         return self._intent == _INTENT_STOP and self._reading_ok and self._mgr[0] == owlink.IDLE
 
+    # ---- The scan (scan=True: MicroPython's blocking scan) ----
+
+    def _scan_request(self):
+        if self._scan_on:
+            self._scan_want = True
+
+    def _scan_answer(self):
+        """A waiting 0x04 answered from the list as it is."""
+        if self._scan_waiting:
+            self._scan_waiting = False
+            self._out_add(_OUT_SCAN, IMPROV_CMD_SCAN)
+
+    def _scan_drop(self):
+        self._scan_want = False
+        self._scan_answer()
+
+    def _scan_step(self, now):
+        """The C's prov_scan_step(): the scan once the manager reads stopped, no setup page is
+        being sent and no 0x04 reply is queued; then the clock read again, each connection's
+        moved on by the scan's time. The time to go on with."""
+        sending = any(sl is not None and sl["state"] == _SLOT_SEND and
+                      sl["page"].get("kind") == PAGE_SETUP for sl in self._slots)
+        queued = any(e[0] == _OUT_SCAN for e in self._out)
+        if not self._is_stopped() or sending or queued:
+            return now
+        t0 = self._now()
+        nets = self._scan_run()
+        later = self._now()
+        if nets is not None and self._since(later, t0) < _SCAN_MS:
+            self._nets = nets
+        elif nets is not None:
+            self._trace_line("PROV scan: over %d ms, its results left out" % _SCAN_MS)
+        self._scan_want = False
+        self._scan_answer()
+        shift = self._since(later, now)
+        for sl in self._slots:
+            if sl is not None:
+                sl["t0"] += shift  # no connection charged for the scan
+        return later
+
+    def _scan_run(self):
+        """One blocking scan: the list, or None when it failed (the list then kept)."""
+        sta = self._sta_wlan()
+        cyw43 = self._rp2 or type(sta).__name__ == "CYW43"
+        try:
+            results = sta.scan()
+        except (OSError, RuntimeError, MemoryError) as e:
+            self._trace_line("PROV scan: failed (%r)" % (e,))
+            return None
+        if not cyw43 and not results:
+            return None  # the ESP32 gives [] for a scan it couldn't start
+        return _scan_list(results, not cyw43)
+
     # ---- The access point and the sockets ----
 
     def _sta_wlan(self):
@@ -1265,8 +1361,9 @@ class Prov:
             kw["security"] = _RP2_WPA2 if self._rp2 else _ESP32_WPA2
         else:
             kw["security"] = _AUTH_OPEN
-        if self._ap_channel:
-            kw["channel"] = self._ap_channel
+        self._ap_chan = self._choose_channel()
+        if self._ap_chan:
+            kw["channel"] = self._ap_chan
         try:
             if self._rp2:  # cyw43 stores the settings; active(True) brings them up
                 self._ap.config(**kw)
@@ -1280,6 +1377,22 @@ class Prov:
             self._why_not = e
             return False
         return True
+
+    def _choose_channel(self):
+        """The C's prov_ap_channel(): the configured channel; else, where it stays up while the
+        station joins, the station's at its last connection, else the list's strongest known
+        network's, else its strongest; 0: default."""
+        ch = self._ap_channel
+        if ch == 0 and self._ap_with_sta and self._conn_chan:
+            ch = self._conn_chan  # the station's own channel at its last connection: exact
+        elif ch == 0 and self._ap_with_sta and self._nets:
+            ch = self._nets[0][3]
+            known = [n[0] for n in self._prev]
+            for n in self._nets:
+                if n[0] in known:
+                    ch = n[3]
+                    break
+        return ch
 
     def _ap_stop(self):
         try:
@@ -1308,7 +1421,7 @@ class Prov:
                 self._trace_line("PROV ap: open() refused on %s (%r)" % (
                     _ip_text(ip) if ip is not None else "no address", self._why_not))
             else:
-                self._trace_line("PROV ap: up on channel %d" % self._ap_channel)
+                self._trace_line("PROV ap: up on channel %d" % self._ap_chan)
         if not ok:
             self._ap_down()
         return ok
@@ -1375,11 +1488,13 @@ class Prov:
         return self._reason != REASON_NONE
 
     def _out_add(self, kind, value, reply=0):
+        if not self._improv:
+            return  # the C's prov_out: nothing queued without Improv
         if kind == _OUT_STATE and reply == 0 and self._out and self._out[-1][0] == _OUT_STATE \
                 and self._out[-1][2] == 0:
             self._out[-1][1] = value  # a newer state replaces one not sent yet
         elif len(self._out) < _REPLY_MAX:
-            self._out.append([kind, value, reply])
+            self._out.append([kind, value, reply, 0])  # the last: a scan list's next entry
 
     def _improv_state(self):
         if self._state == TRYING:
@@ -1396,6 +1511,13 @@ class Prov:
         self._cc_running = False
         self._switch_pending = False  # its list is the previous list now
         self._ap_retrying = False
+        self._ap_wait_scan = False
+        self._nets = []  # no session shows an earlier one's networks
+        self._scan_want = False
+        if self._reading_ok and self.wifi is not None and self._mgr[0] == owlink.CONNECTED:
+            ch = self._conn_channel()  # a roam may have moved it; none: the kept one stays
+            if ch:
+                self._conn_chan = ch
         self._intent_stop()
         e = ProvEvent(EVENT_STARTED)
         e.reason = reason
@@ -1437,6 +1559,7 @@ class Prov:
         self._state = OFF
         self._reason = REASON_NONE
         self._cc_running = False
+        self._scan_drop()
         if abandoned:
             self._fail_event(FAIL_ABANDONED, OK)
         e = ProvEvent(EVENT_STOPPED)
@@ -1496,6 +1619,11 @@ class Prov:
                 self._state = LINGER
                 self._linger_t0 = now
                 self._linger_now = self._linger_ms
+                channel = info.get("channel")
+                if 0 < self._linger_now < _LINGER_MOVED_MS and (
+                        self._ap_chan == 0 or channel is None or channel != self._ap_chan):
+                    # It moved to the station's channel: a phone may take a while to find it
+                    self._linger_now = _LINGER_MOVED_MS
             else:
                 self._session_end(OK)
         else:
@@ -1531,17 +1659,19 @@ class Prov:
         self._try_fields = False  # the form sets it once this try began from a page with fields
         self._switch_pending = False  # its list is this try's previous list
         self._ap_retrying = False     # a try cancels the access point's retry
+        self._ap_wait_scan = False    # and its wait for the scan
         self._cc_running = False
+        self._scan_drop()
         self._ssid = self._cand[0]
         self._fail = FAIL_NONE
         self._outcome = OUT_TRYING
         self._final_ending = False
-        if self._ap_up and slot >= 0:
+        if not self._ap_with_sta and self._ap_up and slot >= 0:
             self._try_phase = _TRY_PAGE  # the final page first, then the access point goes
             self._final_slot = slot
             self._final_t0 = now
         else:
-            if self._ap_up:
+            if not self._ap_with_sta and self._ap_up:
                 self._ap_down()
             self._try_phase = _TRY_REQ
             self._intent_try()
@@ -1577,7 +1707,9 @@ class Prov:
                 self._since(now, self._session_t0) >= self._timeout_ms)
 
     def _active(self, stopped, now):
-        if self._web and not self._ap_up and stopped:
+        if self._ap_wait_scan and not self._scan_want:
+            self._ap_wait_scan = False  # scanned, failed or dropped: the list as it is
+        if self._web and not self._ap_up and stopped and not self._ap_wait_scan:
             if self._ap_up_now():
                 self._ap_retrying = False
             elif not self._ap_retrying:
@@ -1665,6 +1797,11 @@ class Prov:
         else:
             if self._state == STOPPING and stopped:
                 self._state = ACTIVE
+                self._scan_request()  # once, where the twin scans
+                # Where it stays up while the station joins, the access point waits for it
+                self._ap_wait_scan = (self._web and self._ap_with_sta and
+                                      self._ap_channel == 0 and self._conn_chan == 0 and
+                                      self._scan_want)
             if self._state == ACTIVE:
                 self._active(stopped, now)
 
@@ -1904,7 +2041,8 @@ class Prov:
             flags |= F_FIELDS
             if self._live_stored and self._prev:
                 flags |= F_SAVE
-        page.update(kind=PAGE_SETUP, saved=[n[0] for n in shown],
+        page.update(kind=PAGE_SETUP, nets=[n[:3] for n in self._nets],
+                    saved=[n[0] for n in shown],
                     saved_more=len(self._prev) - len(shown), seq=self._live_seq or 0,
                     flags=flags)
 
@@ -1928,6 +2066,8 @@ class Prov:
             page.update(kind=PAGE_STATUS, outcome=self._outcome, ssid=self._ssid,
                         sta_ip=self._sta_ip, why=self._why, why_id=self._why_id)
         elif req.method == WEB_GET and self._path_is(req, b"/scan"):
+            if self._state == ACTIVE:
+                self._scan_request()
             page["kind"] = PAGE_TO_ROOT
         elif req.method == WEB_GET and any(self._path_is(req, p) for p in _ICONS):
             page["kind"] = PAGE_NOT_FOUND
@@ -1981,7 +2121,10 @@ class Prov:
             outcome, _ = self._req.feed(data)
         if slot["state"] == _SLOT_WAIT:
             if self._since(now, slot["t0"]) >= _IDLE_CONN_MS:
-                self._route(i, REQ_BAD, now)
+                # Closed unanswered: a browser's spare connection, used later, would read one
+                if self._trace is not None:
+                    self._trace("PROV web %d: idle, closed" % i)
+                self._slot_end(i, now)
         elif outcome != REQ_MORE or self._since(now, slot["t0"]) >= _REQUEST_MS:
             self._route(i, REQ_DONE if outcome == REQ_DONE else REQ_BAD, now)
 
@@ -2124,7 +2267,15 @@ class Prov:
         elif cmd == IMPROV_CMD_INFO:
             self._out_add(_OUT_RESULT, IMPROV_CMD_INFO, reply)
         elif cmd == IMPROV_CMD_SCAN:
-            self._out_add(_OUT_SCAN_END, IMPROV_CMD_SCAN, reply)  # no network list
+            if self._state == ACTIVE and self._scan_on:
+                if not self._scan_waiting:
+                    self._scan_waiting = True  # another 0x04 meanwhile shares the reply
+                    self._scan_wait_t0 = now
+                    self._scan_request()
+            elif self._state in (STOPPING, LINGER):
+                self._out_add(_OUT_SCAN, IMPROV_CMD_SCAN, reply)  # the list as it is
+            else:
+                self._out_add(_OUT_SCAN_END, IMPROV_CMD_SCAN, reply)
         else:
             self._out_add(_OUT_ERROR, IMPROV_ERROR_UNKNOWN, reply)
 
@@ -2139,10 +2290,19 @@ class Prov:
                 name, version, chip, device = self._names
                 return improv_result(value, (name, version, chip, device))
             return improv_result(value, (self._url,) if self._url is not None else ())
+        if kind == _OUT_SCAN and entry[3] < len(self._nets):
+            n = self._nets[entry[3]]  # a password needed: "YES"
+            return improv_result(IMPROV_CMD_SCAN, (n[0], improv_rssi(n[1]),
+                                                   "NO" if n[2] else "YES"))
         return improv_result(IMPROV_CMD_SCAN, ())
 
     def _pop(self, whole_reply):
-        reply = self._out[0][2]
+        first = self._out[0]
+        if not whole_reply and first[0] == _OUT_SCAN and first[3] < len(self._nets):
+            first[3] += 1  # the list's next entry, one a poll
+            self._tail = b""
+            return
+        reply = first[2]
         rest = self._out[1:]
         if whole_reply and reply != 0:
             rest = [e for e in rest if e[2] != reply]
@@ -2164,6 +2324,8 @@ class Prov:
     def _improv_step(self, now):
         self._serial_read()
         self._parse(now)
+        if self._scan_waiting and self._since(now, self._scan_wait_t0) >= _SCAN_MS:
+            self._scan_answer()  # the list as it is, the scan still asked for
         if self._out:  # at most one packet a poll; one refused for 2 s goes with its reply
             data = self._tail or self._frame(self._out[0])
             n = self._serial_write(data)
@@ -2180,6 +2342,77 @@ class Prov:
                 self._refused = False
                 self._pop(True)
         self._parse(now)  # a command left waiting behind the reply just finished
+
+
+def _scan_keep(keep, e):
+    """The C's owlink_scan_keep(): one entry per BSSID (e[1]), the stronger reading (e[3])
+    kept; a new one appended while there is room, else in the weakest's place if stronger."""
+    weakest = 0
+    for i, k in enumerate(keep):
+        if k[1] == e[1]:
+            if e[3] > k[3]:
+                keep[i] = e
+            return
+        if k[3] < keep[weakest][3]:
+            weakest = i
+    if len(keep) < _SCAN_KEEP:
+        keep.append(e)
+    elif e[3] > keep[weakest][3]:
+        keep[weakest] = e
+
+
+def _scan_add(nets, n):
+    """The C's prov_scan_add(): a new SSID; when full, in the weakest's place if stronger."""
+    if len(nets) < _SCAN_MAX:
+        nets.append(n)
+        return
+    k = 0
+    for j in range(1, len(nets)):
+        if nets[j][1] < nets[k][1]:
+            k = j
+    if n[1] > nets[k][1]:
+        nets[k] = n
+
+
+def _scan_sort(nets):
+    """The C's prov_scan_sort(): strongest first, an insertion sort (ties keep their order;
+    MicroPython's list.sort isn't stable)."""
+    for i in range(1, len(nets)):
+        n = nets[i]
+        j = i
+        while j > 0 and nets[j - 1][1] < n[1]:
+            nets[j] = nets[j - 1]
+            j -= 1
+        nets[j] = n
+
+
+def _scan_list(results, drop_hidden):
+    """scan() tuples (ssid, bssid, channel, rssi, security, ...) into the page's list of
+    (ssid, rssi, open, channel): the C ports' buffer, then the handler's copy (each SSID once
+    at its strongest, no hidden or non-UTF-8 one, at most 16, strongest first)."""
+    keep = []
+    for r in results:
+        ssid = bytes(r[0])
+        z = ssid.find(b"\0")
+        if z >= 0:
+            ssid = ssid[:z]  # as the C copies it into a C string
+        if drop_hidden and not ssid:
+            continue  # the C ESP32 ports scan without hidden networks
+        _scan_keep(keep, (ssid, bytes(r[1]), r[2], r[3], r[4]))
+    nets = []
+    for ssid, _, channel, rssi, security in keep:
+        if not ssid or not owlink._utf8_ok(ssid):
+            continue
+        name = ssid.decode()
+        for n in nets:
+            if n[0] == name:
+                if rssi > n[1]:
+                    n[1], n[2], n[3] = rssi, security == 0, channel
+                break
+        else:
+            _scan_add(nets, [name, rssi, security == 0, channel])
+    _scan_sort(nets)
+    return [tuple(n) for n in nets]
 
 
 def _value_of(pairs, key):

@@ -4403,6 +4403,41 @@ static void test_M11_cyw43_scan_stale(void)
   ASSERT_TRUE(owlink_cyw43_scan_may_start(true, UINT32_MAX - 100U, 9899U, 10000U));
 }
 
+static void test_M16_cyw43_scan_channel(void)
+{
+  uint8_t rec[128];
+
+  /* The control channel taken when equal or 2 away (a 40 MHz access point's centre), else the
+   * chanspec channel; 0 and 15 out of range on either side. */
+  ASSERT_EQ(owlink_cyw43_scan_channel(6U, 6U), 6U);
+  ASSERT_EQ(owlink_cyw43_scan_channel(6U, 4U), 4U);
+  ASSERT_EQ(owlink_cyw43_scan_channel(6U, 8U), 8U);
+  ASSERT_EQ(owlink_cyw43_scan_channel(6U, 5U), 6U);
+  ASSERT_EQ(owlink_cyw43_scan_channel(6U, 0U), 6U);
+  ASSERT_EQ(owlink_cyw43_scan_channel(13U, 15U), 13U);
+  ASSERT_EQ(owlink_cyw43_scan_channel(0U, 2U), 0U);
+  ASSERT_EQ(owlink_cyw43_scan_channel(15U, 13U), 15U);
+  ASSERT_EQ(owlink_cyw43_scan_channel(3U, 1U), 1U);
+  /* The record: ctl_ch at byte 100 when the BSS record's version (at 12) is 109 and its length
+   * (at 16) at least 89; otherwise 0. */
+  (void)memset(rec, 0, sizeof(rec));
+  rec[12] = 109U;
+  rec[16] = 89U;
+  rec[100] = 4U;
+  ASSERT_EQ(owlink_cyw43_record_ctl_ch(rec), 4U);
+  rec[16] = 88U;
+  ASSERT_EQ(owlink_cyw43_record_ctl_ch(rec), 0U);
+  rec[16] = 0U;
+  rec[17] = 1U; /* 256, little-endian */
+  ASSERT_EQ(owlink_cyw43_record_ctl_ch(rec), 4U);
+  rec[12] = 108U;
+  ASSERT_EQ(owlink_cyw43_record_ctl_ch(rec), 0U);
+  rec[12] = 109U;
+  rec[15] = 1U; /* version 0x0100006D */
+  ASSERT_EQ(owlink_cyw43_record_ctl_ch(rec), 0U);
+  ASSERT_EQ(owlink_cyw43_record_ctl_ch(NULL), 0U);
+}
+
 /*=======================================================================================
  * Health probes
  *=======================================================================================*/
@@ -8740,6 +8775,7 @@ int main(void)
   RUN(test_M09_esp_leave_pending);
   RUN(test_M10_scan_buffer);
   RUN(test_M11_cyw43_scan_stale);
+  RUN(test_M16_cyw43_scan_channel);
   RUN(test_M12_icmp_echo);
   RUN(test_M13_uno_r4_probe);
   RUN(test_C01_status_connected);

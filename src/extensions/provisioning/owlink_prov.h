@@ -353,6 +353,8 @@ typedef struct
   bool net_open;
   bool ap_wait_scan; /* the access point waits for the session's first scan, for its channel */
   uint8_t ap_chan;   /* the channel it started on (0: the platform's default) */
+  uint8_t conn_chan; /* the station's channel at its last connection this boot (0: none) */
+  bool conn_seen;    /* the last reading was CONNECTED */
   uint32_t linger_ms;
   bool ap_retrying;
   uint32_t ap_retry_t0;

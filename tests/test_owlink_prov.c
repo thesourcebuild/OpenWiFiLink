@@ -192,10 +192,12 @@ static uint32_t mp_rand(void *ctx)
 }
 
 static uint8_t s_sta_channel; /* the joined network's channel (0: not reported) */
+static int s_info_calls;      /* info() calls */
 
 static void mp_info(void *ctx, owlink_info_t *out)
 {
   (void)ctx;
+  s_info_calls++;
   (void)memset(out, 0, sizeof(*out));
   if (s_joined[0] != '\0')
   {
@@ -974,6 +976,7 @@ static void reset_all(void)
   s_scan_n = 0;
   s_scan_channel = 6U;
   s_sta_channel = 6U;
+  s_info_calls = 0;
   s_ap_channel = 0U;
   s_scan_ok = true;
   s_scan_result = OWLINK_SCAN_DONE;
@@ -1446,7 +1449,7 @@ static void test_V02_joins(void)
   ASSERT_EQ(s_check.config.cooldown_ms, 45000);
   ASSERT_EQ(owlink_prov_get_status(&s_prov, &st), OWLINK_OK);
   ASSERT_TRUE(st.saved);
-  run(30500U); /* LINGER over (no scan: the channel unknown, 30 s): the session ends */
+  run(30500U); /* LINGER over (at least 15 s: on the kept channel 6, not moved): it ends */
   ASSERT_EQ(prov_state(), OWLINK_PROV_OFF);
   ASSERT_EQ(mgr_state(), OWLINK_STATE_CONNECTED);
   ASSERT_STR(s_joined, "Cafe");
@@ -2013,7 +2016,7 @@ static void test_V04_access_point(void)
   run(500U);
   ASSERT_EQ(prov_state(), OWLINK_PROV_LINGER);
   ASSERT_EQ(s_ap_stops, 0);
-  run(30000U); /* no scan: the channel unknown, 30 s */
+  run(30000U); /* the LINGER over (15 s: on the kept channel 6, not moved) */
   ASSERT_EQ(prov_state(), OWLINK_PROV_OFF);
   ASSERT_EQ(s_ap_stops, 1);
   ASSERT_EQ(mgr_state(), OWLINK_STATE_CONNECTED);
@@ -4540,6 +4543,7 @@ static void test_V04c_channel(void)
 {
   /* It waits for the session's first scan, then starts on the strongest network's channel. */
   reset_all();
+  s_sta_channel = 0U; /* no kept channel: the scan's rule */
   s_scan_result = OWLINK_SCAN_RUNNING;
   add_scan("Alpha", -50, false);
   s_scan[0].channel = 11U;
@@ -4557,6 +4561,7 @@ static void test_V04c_channel(void)
 
   /* A network the board knows (the setup's Home) wins over a stronger one. */
   reset_all();
+  s_sta_channel = 0U; /* no kept channel: the scan's rule */
   add_scan("Alpha", -50, false);
   s_scan[0].channel = 11U;
   add_scan("Home", -75, false);
@@ -4570,6 +4575,7 @@ static void test_V04c_channel(void)
 
   /* A configured channel, or a port that stops the access point for each try: no wait. */
   reset_all();
+  s_sta_channel = 0U; /* no kept channel: the scan's rule */
   s_scan_result = OWLINK_SCAN_RUNNING;
   add_scan("Alpha", -50, false);
   s_pcfg.ap_channel = 4U;
@@ -4579,6 +4585,7 @@ static void test_V04c_channel(void)
   ASSERT_EQ(s_ap_starts, 1);
   ASSERT_EQ(s_ap_channel, 4U);
   reset_all();
+  s_sta_channel = 0U; /* no kept channel: the scan's rule */
   s_scan_result = OWLINK_SCAN_RUNNING;
   add_scan("Alpha", -50, false);
   s_pport.ap_with_sta = false;
@@ -4590,6 +4597,7 @@ static void test_V04c_channel(void)
 
   /* A scan that never ends: the access point once it is given up (10 s), the default channel. */
   reset_all();
+  s_sta_channel = 0U; /* no kept channel: the scan's rule */
   s_scan_result = OWLINK_SCAN_RUNNING;
   ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
   run(200U);
@@ -4602,6 +4610,7 @@ static void test_V04c_channel(void)
 
   /* An Improv try during the wait: no access point during it; after its failure, it starts. */
   reset_all();
+  s_sta_channel = 0U; /* no kept channel: the scan's rule */
   s_scan_result = OWLINK_SCAN_RUNNING;
   s_bad[0] = "Cafe";
   s_bad_why = OWLINK_REASON_AUTH_FAILED;
@@ -4629,14 +4638,15 @@ static void test_V04c_channel(void)
       uint32_t t0;
 
       reset_all();
+      s_sta_channel = 0U; /* no kept channel: the scan's rule */
       add_scan("Alpha", -50, false); /* channel 6 */
-      s_sta_channel = sta[c];
       s_pcfg.ap_linger_ms = linger[c];
       ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
       run(200U);
       to_active();
       run(300U);
       ASSERT_EQ(s_ap_channel, 6U);
+      s_sta_channel = sta[c]; /* the network joined */
       improv_wifi("Cafe", "cafepass1");
       t0 = s_clock;
       while ((prov_state() != OWLINK_PROV_LINGER) && (prov_state() != OWLINK_PROV_OFF) &&
@@ -4654,6 +4664,133 @@ static void test_V04c_channel(void)
       ASSERT_TRUE((s_clock - t0) <= (expect[c] + 100U));
     }
   }
+
+  /* 0.16.0: the kept channel (the station's at its last connection) before the scan's rule. A
+   * session begun while connected on 4 starts at once on 4 (no wait for the scan) although the
+   * scan's known network reports 6. */
+  reset_all();
+  s_scan_result = OWLINK_SCAN_RUNNING;
+  add_scan("Home", -60, false);
+  s_scan[0].channel = 6U;
+  s_sta_channel = 4U;
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  ASSERT_EQ(mgr_state(), OWLINK_STATE_CONNECTED);
+  ASSERT_EQ(s_info_calls, 1); /* once for the connection, not each reading */
+  to_active();
+  ASSERT_EQ(s_info_calls, 2); /* and again at the session's start */
+  ASSERT_EQ(s_ap_starts, 1);
+  ASSERT_EQ(s_ap_channel, 4U);
+
+  /* In BACKOFF after a connection on 4: on 4. */
+  reset_all();
+  add_scan("Home", -60, false);
+  s_scan[0].channel = 6U;
+  s_sta_channel = 4U;
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  s_bad[0] = "Home";
+  s_drop = true;
+  {
+    uint32_t t0 = s_clock;
+
+    while ((mgr_state() != OWLINK_STATE_BACKOFF) && ((s_clock - t0) < 30000U))
+    {
+      step(50U);
+    }
+  }
+  ASSERT_EQ(mgr_state(), OWLINK_STATE_BACKOFF);
+  to_active();
+  run(300U);
+  ASSERT_EQ(s_ap_channel, 4U);
+
+  /* Never connected, and no manager: the scan's rule. */
+  reset_all();
+  add_scan("Home", -60, false);
+  s_scan[0].channel = 6U;
+  s_sta_channel = 4U;
+  s_bad[0] = "Home";
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  run(300U);
+  ASSERT_EQ(s_ap_channel, 6U);
+  reset_all();
+  add_scan("Alpha", -60, false);
+  s_scan[0].channel = 9U;
+  ASSERT_EQ(prov_setup(0U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  run(300U);
+  ASSERT_EQ(s_ap_channel, 9U);
+
+  /* A roam moved it: connected on 6, then on 4 while still CONNECTED: a session's start reads 4. */
+  reset_all();
+  add_scan("Home", -60, false);
+  s_scan[0].channel = 6U;
+  s_sta_channel = 6U;
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  s_sta_channel = 4U;
+  to_active();
+  ASSERT_EQ(s_ap_channel, 4U);
+
+  /* A later connection whose info gives no channel: nothing kept, the scan's rule. */
+  reset_all();
+  add_scan("Home", -60, false);
+  s_scan[0].channel = 6U;
+  s_sta_channel = 4U;
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  s_sta_channel = 0U;
+  s_drop = true;
+  run(200U);
+  s_drop = false;
+  {
+    uint32_t t0 = s_clock;
+
+    while ((mgr_state() != OWLINK_STATE_CONNECTED) && ((s_clock - t0) < 30000U))
+    {
+      step(50U);
+    }
+  }
+  ASSERT_EQ(mgr_state(), OWLINK_STATE_CONNECTED);
+  to_active();
+  run(300U);
+  ASSERT_EQ(s_ap_channel, 6U);
+
+  /* A start during the LINGER after a join on 4: the new session's access point on 4. */
+  reset_all();
+  s_sta_channel = 0U;
+  add_scan("Alpha", -50, false); /* channel 6 */
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  run(300U);
+  ASSERT_EQ(s_ap_channel, 6U);
+  s_sta_channel = 4U;
+  improv_wifi("Cafe", "cafepass1");
+  {
+    uint32_t t0 = s_clock;
+
+    while ((prov_state() != OWLINK_PROV_LINGER) && ((s_clock - t0) < 5000U))
+    {
+      step(50U);
+    }
+  }
+  ASSERT_EQ(prov_state(), OWLINK_PROV_LINGER);
+  ASSERT_EQ(owlink_prov_start(&s_prov), OWLINK_OK);
+  run(300U);
+  ASSERT_EQ(prov_state(), OWLINK_PROV_ACTIVE);
+  ASSERT_EQ(s_ap_channel, 4U);
+
+  /* A port that stops the access point for each try never reads info() for it. */
+  reset_all();
+  s_pport.ap_with_sta = false;
+  ASSERT_EQ(prov_setup(1U, true), OWLINK_OK);
+  run(200U);
+  to_active();
+  ASSERT_EQ(s_info_calls, 0);
 }
 
 /*=======================================================================================
@@ -4982,6 +5119,31 @@ static void test_V12_fields(void)
   ASSERT_TRUE(reply_has(k, "Not saved: the list changed."));
   ASSERT_EQ(count_events(OWLINK_PROV_EVENT_VALUES), 0);
   ASSERT_EQ(owlink_store_reload(&s_store, &s_check), OWLINK_ERR_NO_ENTRY);
+
+  /* 0.16.0: a start during Save settings' LINGER (the manager stopped): the new session's
+   * access point on the kept channel, 4, where the scan's rule would give 6. */
+  {
+    static const owlink_store_value_t v1[1] = {{"mqtt", "a.local"}};
+
+    reset_all();
+    s_sta_channel = 4U;
+    add_scan("Home", -60, false);
+    s_scan[0].channel = 6U;
+    store_prepare(s_home, 1U, v1, 1U);
+    ASSERT_EQ(fields_setup(), OWLINK_OK);
+    run(200U);
+    to_active();
+    ASSERT_EQ(s_ap_channel, 4U);
+    k = http_save("save=1&f0=b.local&f1=k1&f2=&other=");
+    run(100U);
+    ASSERT_TRUE(reply_has(k, "Settings saved."));
+    ASSERT_EQ(prov_state(), OWLINK_PROV_LINGER);
+    ASSERT_EQ(owlink_prov_start(&s_prov), OWLINK_OK);
+    run(300U);
+    ASSERT_EQ(prov_state(), OWLINK_PROV_ACTIVE);
+    ASSERT_EQ(s_ap_channel, 4U);
+    run(31000U);
+  }
 }
 #endif
 
@@ -5441,7 +5603,8 @@ static void test_V17_request_buffer(void)
 
   ASSERT_EQ(s_prov.req_slot, -1);
 
-  /* An idle connection never holds the buffer; another is served; the idle one 400 at 10 s. */
+  /* An idle connection never holds the buffer; another is served; the idle one closed at 10 s,
+   * unanswered (a browser's spare connection, used later, would read an answer). */
   a = http_connect("");
   step(50U);
   b = http_get("/status");
@@ -5450,8 +5613,10 @@ static void test_V17_request_buffer(void)
   ASSERT_EQ(s_prov.req_slot, -1);
   run(9700U);
   ASSERT_EQ(s_ns[a].tx_len, 0U);
+  ASSERT_FALSE(s_ns[a].ended);
   run(300U);
-  ASSERT_TRUE(reply_has(a, "400 Bad Request"));
+  ASSERT_TRUE(s_ns[a].ended);
+  ASSERT_EQ(s_ns[a].tx_len, 0U);
 
   /* A staller holds it: a request waiting behind it (over 10 s from its accept) is served once
    * the staller's 5 s end in a 400. */

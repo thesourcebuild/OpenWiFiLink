@@ -6731,6 +6731,8 @@ class PvLink:
         self.failing = False
         self.dropped = False
         self.restarts = 0
+        self.channel = None      # info()'s channel, while joined
+        self.info_calls = 0
 
     def join(self, ssid, password):
         self.joined, self.password = ssid, password
@@ -6758,8 +6760,9 @@ class PvLink:
         self.joined = None
 
     def info(self):
-        return {"ip": "192.168.1.50" if self.joined else None, "rssi": None, "channel": None,
-                "bssid": None}
+        self.info_calls += 1
+        return {"ip": "192.168.1.50" if self.joined else None, "rssi": None,
+                "channel": self.channel if self.joined else None, "bssid": None}
 
 
 def _pv_ap_classes():
@@ -6824,9 +6827,23 @@ PvCYW43, PvWLAN = _pv_ap_classes()
 
 
 class PvSta:
-    def __init__(self, ap):
+    def __init__(self, ap, link=None):
         self.ap = ap
+        self.link = link        # the manager's link: a reset drops its join
         self.calls = []
+        self.scan_results = []  # scan()'s tuples
+        self.scan_raise = None  # an exception scan() raises
+        self.scan_clock = None  # the clock scan() moves on by scan_ms
+        self.scan_ms = 0
+        self.scans = 0
+
+    def scan(self):
+        self.scans += 1
+        if self.scan_clock is not None:
+            self.scan_clock.add(self.scan_ms)
+        if self.scan_raise is not None:
+            raise self.scan_raise
+        return list(self.scan_results)
 
     def config(self, name):
         assert name == "mac"
@@ -6835,6 +6852,8 @@ class PvSta:
     def deinit(self):
         self.calls.append("deinit")
         self.ap.stored = {}  # cyw43_deinit(): the access point's settings back to defaults
+        if self.link is not None:
+            self.link.joined = None  # and the station disconnected
 
     def active(self, on):
         self.calls.append(("active", on))
@@ -7047,7 +7066,8 @@ class PvRig:
         self.sel = PvSelect()
         self.serial = PvSerial()
         self.ap = PvCYW43() if kind == "rp2" else PvWLAN()
-        self.sta = PvSta(self.ap)
+        self.sta = PvSta(self.ap, self.link)
+        self.sta.scan_clock = self.clock
         self.backend = RamBackend() if store else None
         self.store = ws.Store(self.backend) if store else None
         self.events = []
@@ -7437,8 +7457,8 @@ def test_P23_page():
                  b"<button>Verbinden &lt;jetzt&gt;</button>", b"Scan again"):
         assert want in page, want
 
-    # One request buffer: two in one poll; an idle connection never holds it (400 at 10 s); a
-    # staller holds it 5 s, then the one behind it is served; a reset frees it
+    # One request buffer: two in one poll; an idle connection never holds it (closed at 10 s,
+    # unanswered); a staller holds it 5 s, then the one behind it is served; a reset frees it
     r = PvRig()
     r.run(200)
     r.to_active()
@@ -7452,9 +7472,9 @@ def test_P23_page():
     r.step()
     assert b"200 OK" in bytes(b.tx)
     r.run(9700)
-    assert not a.tx
+    assert not a.tx and not a.closed
     r.run(300)
-    assert b"400 Bad Request" in bytes(a.tx)
+    assert a.closed and not a.tx
     a = r.mod.connect(b"")
     r.run(8000)
     b = r.mod.connect(b"GET /status HTTP/1.1\r\nHost: 192.168.4.1\r\n")
@@ -7471,6 +7491,479 @@ def test_P23_page():
     r.step()
     r.step()
     assert b"200 OK" in bytes(c.tx)
+
+
+def _pv_scan(ssid, rssi, open_=False, channel=1, bssid=None):
+    """A scan() tuple: (ssid, bssid, channel, rssi, security, count)."""
+    if bssid is None:
+        bssid = bytes(6) if False else bytes((2, 0, 0)) + bytes(ssid[:3].ljust(3, b"-"))
+    return (ssid, bssid, channel, rssi, 0 if open_ else 3, 1)
+
+
+def _pv_scan_result(ssid, rssi, open_):
+    body = b""
+    for x in (ssid.encode(), pv.improv_rssi(rssi).encode(), b"NO" if open_ else b"YES"):
+        body += bytes((len(x),)) + x
+    return (pv.IMPROV_TYPE_RESULT, bytes((pv.IMPROV_CMD_SCAN, len(body))) + body)
+
+
+def test_P23_apsta():
+    """ap_with_sta: the access point kept while the station joins (CYW43's default), as the C
+    ports that can; the ESP32's default the old path."""
+    assert PvRig().prov._ap_with_sta and not PvRig(kind="esp32").prov._ap_with_sta
+    # A page try: 303 to /status, the status page while trying, the access point never stopped
+    r = PvRig(store=True)
+    r.run(200)
+    r.to_active()
+    calls = len(r.ap.calls)
+    r.link.slow.add("Cafe")
+    c = r.mod.connect(_pv_post(b"ssid=Cafe&password=cafepass1"))
+    r.step()
+    assert b"303 See Other" in bytes(c.tx) and b"Location: /status" in bytes(c.tx)
+    r.run(500)
+    assert r.state() == pv.TRYING and r.ap.up
+    c = r.mod.connect(_pv_req(b"GET", b"/status"))
+    r.run(200)
+    assert b"Joining" in bytes(c.tx)
+    # The join: LINGER, 30 s when the access point moved (its channel unknown)
+    r.link.slow.discard("Cafe")
+    r.run(1000)
+    assert r.event(pv.EVENT_SAVED) is not None and r.state() == pv.LINGER
+    assert ("active", False) not in r.ap.calls[calls:] and r.sta.calls == []
+    assert r.prov._linger_now == 30000
+    c = r.mod.connect(_pv_req(b"GET", b"/status"))
+    r.run(200)
+    assert b"Connected to <b>Cafe</b>" in bytes(c.tx)
+    r.run(28000)
+    assert r.state() == pv.LINGER
+    r.run(1500)
+    assert r.state() == pv.OFF and r.ap.calls[-1] == ("active", False)
+    assert r.sta.calls == ["deinit", ("active", True)]  # cyw43: the station reset once
+    # Not moved (the access point on 6, the station on 6): ap_linger_ms; ap_linger_ms 0: LINGER
+    # ends at the next poll
+    for linger, want in ((15000, 15000), (0, 0)):
+        r = PvRig(ap_channel=6, ap_linger_ms=linger)
+        r.link.channel = 6
+        r.run(200)
+        r.to_active()
+        r.mod.connect(_pv_post(b"ssid=Cafe&password=cafepass1"))
+        r.run(300)
+        assert r.prov._linger_now == want, (linger, r.prov._linger_now)
+        r.step()
+        assert (r.state() == pv.OFF) == (linger == 0)
+    # A failed try: ACTIVE, the access point never stopped
+    r = PvRig()
+    r.link.bad.add("Cafe")
+    r.run(200)
+    r.to_active()
+    calls = len(r.ap.calls)
+    r.mod.connect(_pv_post(b"ssid=Cafe&password=wrongpass"))
+    r.run(1000)
+    assert r.event(pv.EVENT_FAILED) is not None and r.state() == pv.ACTIVE and r.ap.up
+    assert ("active", False) not in r.ap.calls[calls:] and r.sta.calls == []
+    # An Improv try keeps it up too; a start during its LINGER: the session ends (the station
+    # reset), a new one begins
+    r = PvRig()
+    r.run(200)
+    r.to_active()
+    r.serial.inbox += pv_wifi("Cafe", "cafepass1")
+    r.run(300)
+    assert r.state() == pv.LINGER and r.ap.up and r.sta.calls == []
+    del r.events[:]
+    r.prov.start()
+    r.step()
+    assert r.ids()[:2] == [pv.EVENT_STOPPED, pv.EVENT_STARTED]
+    assert r.sta.calls == ["deinit", ("active", True)]
+    r.run(300)
+    assert r.state() == pv.ACTIVE and r.ap.up
+    # A session ending during a try: a stop during a page try, timeout_ms during an Improv try:
+    # the access point stopped once, the station reset once, ABANDONED then STOPPED, the
+    # previous list given back
+    for how in ("stop", "timeout"):
+        r = PvRig(timeout_ms=30000) if how == "timeout" else PvRig()
+        r.link.slow.add("Cafe")
+        r.run(200)
+        r.to_active()
+        calls = len(r.ap.calls)
+        del r.events[:]
+        if how == "stop":
+            r.mod.connect(_pv_post(b"ssid=Cafe&password=cafepass1"))
+            r.run(300)
+            assert r.state() == pv.TRYING
+            r.prov.stop()
+        else:
+            r.run(25000)  # late in the session: its 30 s come before Improv's 28 s try limit
+            r.serial.inbox += pv_wifi("Cafe", "cafepass1")
+            r.run(300)
+            assert r.state() == pv.TRYING
+        r.run(5000)
+        assert r.state() == pv.OFF, how
+        assert r.ap.calls[calls:].count(("active", False)) == 1
+        assert r.sta.calls == ["deinit", ("active", True)]
+        ids = r.ids()
+        f = r.event(pv.EVENT_FAILED)
+        assert f.fail == pv.FAIL_ABANDONED and ids.index(pv.EVENT_FAILED) < ids.index(
+            pv.EVENT_STOPPED)
+        r.run(1000)
+        assert r.wifi.status()["network_count"] == 1 and r.link.joined == "Home"
+    # Improv off: nothing queued for it (the C's prov_out), so poll()'s wait isn't stuck at 0
+    r = PvRig(improv=False)
+    r.run(200)
+    r.to_active()
+    r.mod.connect(_pv_post(b"ssid=Cafe&password=cafepass1"))
+    r.run(300)
+    assert r.prov._out == [] and r.wait > 0
+    # The ESP32 with ap_with_sta True: kept, no station reset at the end
+    r = PvRig(kind="esp32", ap_with_sta=True)
+    r.run(200)
+    r.to_active()
+    calls = len(r.ap.calls)
+    r.mod.connect(_pv_post(b"ssid=Cafe&password=cafepass1"))
+    r.run(300)
+    assert r.state() == pv.LINGER and ("active", False) not in r.ap.calls[calls:]
+    r.run(31000)
+    assert r.state() == pv.OFF and r.ap.calls[-1] == ("active", False) and r.sta.calls == []
+
+
+def test_P23_scan():
+    """scan=True: MicroPython's blocking scan, with the C's rules (its port's buffer, the
+    handler's copy, when it runs, Improv's 0x04); scan=False: none."""
+    # scan False: never called
+    r = PvRig()
+    r.run(200)
+    r.to_active()
+    r.mod.connect(_pv_req(b"GET", b"/scan"))
+    r.serial.inbox += pv_cmd(pv.IMPROV_CMD_SCAN)
+    r.run(500)
+    assert r.sta.scans == 0 and r.prov.status()["scan_count"] == 0
+    # The list: V05's inputs (each its own BSSID) through the port's buffer and the copy: 14
+    readings = [_pv_scan(b"Alpha", -70), _pv_scan(b"", -40, bssid=b"hidden"),
+                _pv_scan(b"Alpha", -50, True, bssid=b"Alph-2"), _pv_scan(b"<b>&\"'", -60)]
+    readings += [_pv_scan(b"W%02d" % i, -80 - i, bssid=b"W-%04d" % i) for i in range(20)]
+    readings += [_pv_scan(b"Mid", -70), _pv_scan(b"Late", -45)]
+    got = pv._scan_list(readings, False)
+    assert [n[0] for n in got] == (["Late", "Alpha", "<b>&\"'", "Mid"] +
+                                   ["W%02d" % i for i in range(10)])
+    assert got[1] == ("Alpha", -50, True, 1) and all(got[i - 1][1] >= got[i][1]
+                                                     for i in range(1, len(got)))
+    # More than 16 access points: 17 strong ones of one SSID keep the buffer; the weaker three
+    # never listed. The same BSSID twice: the stronger reading kept
+    mesh = [_pv_scan(b"Mesh", -40 - i % 3, bssid=b"M-%04d" % i) for i in range(17)]
+    weak = [_pv_scan(b"Weak%d" % i, -80) for i in range(3)]
+    assert [n[0] for n in pv._scan_list(mesh + weak, False)] == ["Mesh"]
+    twice = [_pv_scan(b"One", -70, channel=3, bssid=b"same01"),
+             _pv_scan(b"One", -60, channel=9, bssid=b"same01")]
+    assert pv._scan_list(twice, False) == [("One", -60, False, 9)]
+    # Ties in slot order; an SSID of NULs, bytes after a NUL; a non-UTF-8 SSID left out; hidden
+    # ones on the ESP32 dropped before the buffer
+    ties = [_pv_scan(b"B", -60), _pv_scan(b"A", -60), _pv_scan(b"C", -50)]
+    assert [n[0] for n in pv._scan_list(ties, False)] == ["C", "B", "A"]
+    odd = [_pv_scan(b"\x00\x00\x00", -30, bssid=b"nul-01"),
+           _pv_scan(b"Cut\x00junk", -50, bssid=b"cut-01"),
+           _pv_scan(b"\xff\xfe", -40, bssid=b"bad-01")]
+    assert pv._scan_list(odd, False) == [("Cut", -50, False, 1)]
+    hidden = [_pv_scan(b"", -30, bssid=b"hid-%02d" % i) for i in range(16)] + [
+        _pv_scan(b"Seen", -70)]
+    assert pv._scan_list(hidden, False) == [] and [n[0] for n in
+                                                  pv._scan_list(hidden, True)] == ["Seen"]
+    # The copy's own full branch (never reached from a scan): a stronger 17th replaces the
+    # weakest
+    nets = [["N%02d" % i, -60 - i, False, 1] for i in range(16)]
+    pv._scan_add(nets, ["New", -50, False, 1])
+    pv._scan_add(nets, ["Weaker", -99, False, 1])
+    assert len(nets) == 16 and "New" in [n[0] for n in nets] and "N15" not in [n[0] for n in nets]
+    assert "Weaker" not in [n[0] for n in nets]
+
+    # In a session: the first scan before the access point, on the known network's channel
+    r = PvRig(scan=True)
+    r.sta.scan_results = [_pv_scan(b"Strong", -40, channel=3), _pv_scan(b"Home", -70, channel=11)]
+    r.run(200)
+    r.to_active()
+    assert r.sta.scans == 1 and r.prov.status()["scan_count"] == 2
+    assert r.ap.applied["channel"] == 11 and r.prov._ap_chan == 11
+    c = r.mod.connect(_pv_req(b"GET", b"/"))
+    r.run(300)
+    assert b'<option value="Strong">Strong' in bytes(c.tx) and b'<option value="Home">' in \
+        bytes(c.tx)
+    # A later /scan changes the list (Home now on 6); the join compares the channel it started
+    # on: the station on 11, not moved
+    r.sta.scan_results = [_pv_scan(b"Home", -60, channel=6)]
+    c = r.mod.connect(_pv_req(b"GET", b"/scan"))
+    r.step()
+    assert b"303 See Other" in bytes(c.tx) and r.sta.scans == 1  # at a later poll
+    r.step()
+    assert r.sta.scans == 2 and r.prov._nets == [("Home", -60, False, 6)]
+    r.link.channel = 11
+    r.mod.connect(_pv_post(b"ssid=Cafe&password=cafepass1"))
+    r.run(300)
+    assert r.state() == pv.LINGER and r.prov._linger_now == 15000
+    # 0x04 in LINGER: the list as it is; the next session starts with an empty list
+    r.serial.out = bytearray()
+    r.serial.inbox += pv_cmd(pv.IMPROV_CMD_SCAN)
+    r.run(200)
+    pk = r.packets()
+    assert _pv_scan_result("Home", -60, False) in pk and (pv.IMPROV_TYPE_RESULT, b"\x04\x00") in pk
+    r.run(16000)
+    r.sta.scan_results = []
+    r.prov.start()
+    r.step()
+    assert r.prov.status()["scan_count"] == 0
+    r.serial.out = bytearray()
+    r.serial.inbox += pv_cmd(pv.IMPROV_CMD_SCAN)  # in STOPPING: the empty list's result
+    r.step()
+    r.step()
+    assert (pv.IMPROV_TYPE_RESULT, b"\x04\x00") in r.packets()
+    # The channel: the strongest when none is known; ap_channel set; an empty list: the default
+    for results, kw, want in (([_pv_scan(b"Strong", -40, channel=3)], {}, 3),
+                              ([_pv_scan(b"Strong", -40, channel=3)], {"ap_channel": 6}, 6),
+                              ([], {}, None)):
+        r = PvRig(scan=True, **kw)
+        r.sta.scan_results = results
+        r.run(200)
+        r.to_active()
+        assert r.ap.applied.get("channel") == want, (results, kw)
+
+    # Improv 0x04 in ACTIVE: one scan, the list's frames then the empty result, one a poll
+    r = PvRig(scan=True)
+    r.sta.scan_results = [_pv_scan(b"Alpha", -50, True), _pv_scan(b"Beta", -60)]
+    r.run(200)
+    r.to_active()
+    r.serial.out = bytearray()
+    r.serial.inbox += pv_cmd(pv.IMPROV_CMD_SCAN)
+    r.step()
+    r.step()
+    assert r.sta.scans == 2
+    r.run(300)
+    pk = [p for p in r.packets() if p[0] == pv.IMPROV_TYPE_RESULT]
+    assert pk == [_pv_scan_result("Alpha", -50, True), _pv_scan_result("Beta", -60, False),
+                  (pv.IMPROV_TYPE_RESULT, b"\x04\x00")]
+    # /scan and 0x04 together: one scan
+    r.mod.connect(_pv_req(b"GET", b"/scan"))
+    r.serial.inbox += pv_cmd(pv.IMPROV_CMD_SCAN)
+    r.run(300)
+    assert r.sta.scans == 3
+    # None while a setup page is sent (200 bytes a poll); then one
+    c = r.mod.connect(_pv_req(b"GET", b"/"))
+    c.limit = 200
+    r.step()
+    r.mod.connect(_pv_req(b"GET", b"/scan"))
+    r.run(300)
+    assert r.sta.scans == 3 and not c.closed
+    r.run(1500)
+    assert c.closed and r.sta.scans == 4
+    # A scan raising (OSError, RuntimeError, MemoryError): the list kept, a waiting 0x04 answered;
+    # a scan taking 10 s: its results left out
+    for err in (OSError(5), RuntimeError("ESP_FAIL"), MemoryError()):
+        r.sta.scan_raise = err
+        r.sta.scan_results = [_pv_scan(b"Gamma", -40)]
+        r.serial.out = bytearray()
+        r.serial.inbox += pv_cmd(pv.IMPROV_CMD_SCAN)
+        r.run(300)
+        assert [n[0] for n in r.prov._nets] == ["Alpha", "Beta"], err
+        assert _pv_scan_result("Alpha", -50, True) in r.packets()
+    r.sta.scan_raise = None
+    r.sta.scan_ms = 10000  # its results (Gamma) left out
+    r.mod.connect(_pv_req(b"GET", b"/scan"))
+    r.run(200)
+    assert [n[0] for n in r.prov._nets] == ["Alpha", "Beta"]
+    r.sta.scan_results = [_pv_scan(b"Alpha", -50, True), _pv_scan(b"Beta", -60)]
+    # A 6 s scan: a status page being sent in pieces is delivered whole, and a GET / routed
+    # after the scan is served (the clock read again, the connections' moved on)
+    r.sta.scan_ms = 6000
+    st = r.mod.connect(_pv_req(b"GET", b"/status"))
+    st.limit = 200
+    r.step()
+    r.mod.connect(_pv_req(b"GET", b"/scan"))
+    r.step()
+    g = r.mod.connect(_pv_req(b"GET", b"/"))
+    g.limit = 200
+    r.step()  # the scan, then the GET routed
+    r.run(2000)
+    assert st.closed and b"</html>" in bytes(st.tx) and g.closed and b"</html>" in bytes(g.tx)
+    r.sta.scan_ms = 0
+    # A waiting 0x04 answered after 10 s from the list as it is while setup pages are sent
+    # throughout (chained across the slots); the scan once no page is sent
+    scans = r.sta.scans
+    c = r.mod.connect(_pv_req(b"GET", b"/"))
+    c.limit = 1
+    r.step()
+    r.serial.out = bytearray()
+    r.serial.inbox += pv_cmd(pv.IMPROV_CMD_SCAN)
+    for k in range(10):
+        r.run(1000)
+        if k % 4 == 3:
+            c = r.mod.connect(_pv_req(b"GET", b"/"))
+            c.limit = 1
+    r.run(300)
+    assert _pv_scan_result("Alpha", -50, True) in r.packets() and r.sta.scans == scans
+    r.run(6000)
+    assert r.sta.scans == scans + 1
+    # A pending scan dropped by a try, with a waiting 0x04 answered
+    c = r.mod.connect(_pv_req(b"GET", b"/"))
+    c.limit = 1
+    r.step()
+    r.serial.out = bytearray()
+    r.serial.inbox += pv_cmd(pv.IMPROV_CMD_SCAN)
+    r.step()
+    assert r.prov._scan_want and r.prov._scan_waiting
+    r.serial.inbox += pv_wifi("Cafe", "cafepass1")
+    r.run(300)
+    assert not r.prov._scan_want and _pv_scan_result("Alpha", -50, True) in r.packets()
+    # 0x04 during a try: the empty result; after a failed try the /scan waits for the stop
+    r = PvRig(scan=True)
+    r.sta.scan_results = [_pv_scan(b"Alpha", -50)]
+    r.link.slow.add("Cafe")
+    r.run(200)
+    r.to_active()
+    r.serial.inbox += pv_wifi("Cafe", "cafepass1")
+    r.run(300)
+    r.serial.out = bytearray()
+    r.serial.inbox += pv_cmd(pv.IMPROV_CMD_SCAN)
+    r.run(200)
+    assert [p for p in r.packets() if p[0] == pv.IMPROV_TYPE_RESULT] == [
+        (pv.IMPROV_TYPE_RESULT, b"\x04\x00")]
+    scans = r.sta.scans
+    r.link.slow.discard("Cafe")
+    r.link.bad.add("Cafe")
+    for _ in range(80):
+        r.step()
+        if r.state() == pv.ACTIVE:
+            break  # the failure landed: the manager asked to stop, not yet stopped
+    r.mod.connect(_pv_req(b"GET", b"/scan"))
+    for _ in range(5):
+        r.clock.add(50)
+        r.prov.poll()  # the manager not polled: it never reads stopped
+    assert r.state() == pv.ACTIVE and r.prov._scan_want and r.sta.scans == scans
+    r.run(1000)
+    assert r.sta.scans == scans + 1
+    # The ESP32: an empty result counts as failed (the list kept)
+    r = PvRig(kind="esp32", scan=True)
+    r.sta.scan_results = [_pv_scan(b"Alpha", -50)]
+    r.run(200)
+    r.to_active()
+    r.sta.scan_results = []
+    r.mod.connect(_pv_req(b"GET", b"/scan"))
+    r.run(200)
+    assert [n[0] for n in r.prov._nets] == ["Alpha"]
+
+
+def test_P23_chan():
+    """The kept channel (the station's at its last connection), before the scan's rule, as the
+    C's V04c: where the access point stays up while the station joins."""
+    home6 = [_pv_scan(b"Home", -60, channel=6)]
+    # Connected on 4: the access point at once on 4 (no wait for the scan) though the scan says 6
+    r = PvRig(scan=True)
+    r.sta.scan_results = home6
+    r.link.channel = 4
+    r.run(200)
+    assert r.wifi.state() == w.CONNECTED
+    r.prov.start()
+    for _ in range(20):
+        r.step()
+        if r.state() == pv.ACTIVE:
+            break
+    assert r.ap.up  # in the poll that reached ACTIVE: no wait for the scan
+    assert r.ap.applied["channel"] == 4 and r.prov._conn_chan == 4
+    # In BACKOFF after a connection on 4: on 4
+    r = PvRig(scan=True)
+    r.sta.scan_results = home6
+    r.link.channel = 4
+    r.run(200)
+    r.link.bad.add("Home")
+    r.link.dropped = True
+    for _ in range(600):
+        r.step()
+        if r.wifi.state() == w.BACKOFF:
+            break
+    assert r.wifi.state() == w.BACKOFF
+    r.to_active()
+    r.run(300)
+    assert r.ap.applied["channel"] == 4
+    # Never connected, no manager, a channel outside 1 to 14: the scan's rule
+    r = PvRig(scan=True)
+    r.sta.scan_results = home6
+    r.link.channel = 4
+    r.link.bad.add("Home")
+    r.run(200)
+    r.to_active()
+    r.run(300)
+    assert r.ap.applied["channel"] == 6
+    r = PvRig(count=0, scan=True)
+    r.sta.scan_results = [_pv_scan(b"Alpha", -60, channel=9)]
+    r.run(200)
+    r.to_active()
+    r.run(300)
+    assert r.ap.applied["channel"] == 9
+    r = PvRig(scan=True)
+    r.sta.scan_results = home6
+    r.link.channel = 15
+    r.run(200)
+    r.to_active()
+    r.run(300)
+    assert r.ap.applied["channel"] == 6 and r.prov._conn_chan == 0
+    # A roam moved it: connected on 6, then on 4 while still CONNECTED: the start reads 4
+    r = PvRig(scan=True)
+    r.sta.scan_results = home6
+    r.link.channel = 6
+    r.run(200)
+    r.link.channel = 4
+    r.to_active()
+    assert r.ap.applied["channel"] == 4
+    # A later connection whose info gives no channel: nothing kept, the scan's rule
+    r = PvRig(scan=True)
+    r.sta.scan_results = home6
+    r.link.channel = 4
+    r.run(200)
+    r.link.channel = None
+    r.link.dropped = True
+    r.run(200)
+    r.link.dropped = False
+    for _ in range(600):
+        r.step()
+        if r.wifi.state() == w.CONNECTED:
+            break
+    assert r.wifi.state() == w.CONNECTED and r.prov._conn_chan == 0
+    r.to_active()
+    r.run(300)
+    assert r.ap.applied["channel"] == 6
+    # A start during the LINGER after a join on 4: the station's reset (its info then has no
+    # channel) doesn't clear it: the new session's access point on 4
+    r = PvRig(scan=True)
+    r.sta.scan_results = [_pv_scan(b"Alpha", -50, channel=6)]
+    r.run(200)
+    r.to_active()
+    r.run(300)
+    assert r.ap.applied["channel"] == 6
+    r.link.channel = 4
+    r.serial.inbox += pv_wifi("Cafe", "cafepass1")
+    r.run(300)
+    assert r.state() == pv.LINGER
+    r.prov.start()
+    r.step()
+    assert r.sta.calls == ["deinit", ("active", True)] and r.link.joined is None
+    r.run(300)
+    assert r.state() == pv.ACTIVE and r.ap.applied["channel"] == 4
+    # A start during Save settings' LINGER (the manager stopped): on the kept 4, not the scan's 6
+    store = _pv_store([("Home", "homepass")])
+    assert store.edit(set_values=[("mqtt", "a.local")])[0] == "OK"
+    r = _pv_rig_with(store, fields=_PV_FIELDS, scan=True)
+    r.sta.scan_results = home6
+    r.link.channel = 4
+    r.run(200)
+    r.to_active()
+    assert r.ap.applied["channel"] == 4
+    c = r.mod.connect(_pv_post(b"save=1&f0=b.local&f1=k1&f2=&other="))
+    r.run(100)
+    assert b"Settings saved." in bytes(c.tx) and r.state() == pv.LINGER
+    r.prov.start()
+    r.run(300)
+    assert r.state() == pv.ACTIVE and r.ap.applied["channel"] == 4
+    # The ESP32 (its access point stopped for each try): info() never read for it
+    r = PvRig(kind="esp32", scan=True)
+    r.link.channel = 4
+    r.run(200)
+    r.to_active()
+    assert r.link.info_calls == 0 and r.prov._conn_chan == 0
 
 
 def _pv_store(networks):
@@ -7496,7 +7989,7 @@ def _pv_rig_with(store, **kw):
 def test_P23_trace():
     # trace= (the C's OWLINK_DEBUG_PROV_TRACE): the same lines as the C, one per event
     lines = []
-    r = PvRig(trace=lines.append)
+    r = PvRig(trace=lines.append, ap_with_sta=False)  # the final page's line
     r.run(200)
     r.to_active()
     c = r.mod.connect(b"GET / HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n")
@@ -7635,8 +8128,8 @@ def test_P23_sessions():
     r.run(300)
     assert r.ap.applied == {"ssid": "OpenWiFiLink-ABCD", "key": "setup-1234",
                             "security": 0x00400004}
-    # A start in LINGER can't happen (no access point during a try): a start kept during an
-    # Improv try outside a session, then carried out
+    # A start kept during an Improv try outside a session, then carried out (a start in
+    # LINGER: test_P23_apsta)
     r = PvRig()
     r.link.slow.add("Cafe")
     r.run(200)
@@ -7655,7 +8148,7 @@ def test_P23_sessions():
 def test_P23_tries():
     # Improv in a session: the access point stops for the try (the station reset), the
     # candidate joins and is saved first with the stored network and configuration
-    r = PvRig(store=True, url="http://x.local")
+    r = PvRig(store=True, url="http://x.local", ap_with_sta=False)
     r.store.save([("Home", "homepass")], {"cooldown_ms": 45000})
     r.run(200)
     r.to_active()
@@ -7679,7 +8172,7 @@ def test_P23_tries():
     assert r.wifi.status()["network_count"] == 2
     # A failure in a session: FAILED (JOIN, AUTH_FAILED, 7), ACTIVE again, the access point
     # started again with its settings (the station's reset had cleared cyw43's)
-    r = PvRig(ap_password="setup-1234")
+    r = PvRig(ap_password="setup-1234", ap_with_sta=False)
     r.link.bad.add("Cafe")
     r.run(200)
     r.to_active()
@@ -7696,7 +8189,7 @@ def test_P23_tries():
     r.to_active()
     assert r.ap.applied["key"] == "setup-1234"  # the next session's too
     # The page: GET /, the form, the final page, the access point down 1500 ms after it
-    r = PvRig(store=True)
+    r = PvRig(store=True, ap_with_sta=False)
     r.run(200)
     r.to_active()
     c = r.mod.connect(b"GET / HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n")
@@ -7826,7 +8319,7 @@ def test_P23_platforms():
     r.run(5000)
     assert r.state() == pv.OFF and r.events[-1].result == pv.ERR_PLATFORM
     # An Improv try in a session: the access point stopped for it, the station reset
-    r = PvRig()
+    r = PvRig(ap_with_sta=False)
     r.link.slow.add("Cafe")
     r.run(200)
     r.to_active()

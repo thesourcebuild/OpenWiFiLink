@@ -5,7 +5,9 @@
  *        OpenWiFiLink-XXXX (password AP_PASSWORD) and the setup page pops up, or send the
  *        network over Improv Wi-Fi on the serial port (115200 baud). The BOOT button (ESP32) or
  *        BOOTSEL (Pico W) starts a session, and so does a minute without a connection. The
- *        network is tried first and saved only when it joins.
+ *        network is tried first and saved only when it joins, with the page's two fields (device
+ *        name, MQTT server; none on the UNO R4, whose RAM keeps them off by default); the page
+ *        also lists, reorders and forgets the saved networks.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -77,9 +79,49 @@ static bool s_prov_ok = false;
 static bool s_was_pressed = false;
 static uint32_t s_status_ms = 0;
 
-static const char *const s_prov_events[] = {"STARTED", "TRYING", "SAVED", "CONNECTED", "FAILED",
-                                            "STOPPED"};
+static const char *const s_prov_events[] = {"STARTED", "TRYING", "SAVED",  "CONNECTED",
+                                            "FAILED",  "STOPPED", "VALUES", "NETWORKS"};
 static const char *const s_prov_fails[] = {"NONE", "JOIN", "TIMEOUT", "REFUSED", "ABANDONED"};
+
+#if OWLINK_PROV_FIELDS_MAX >= 2
+/* The setup page's two fields, saved with the networks under their keys. */
+static const owlink_prov_field_t s_fields[] = {
+    {"name", "Device name", OWLINK_PROV_FIELD_TEXT, 32U, true, "e.g. lamp-1"},
+    {"mqtt", "MQTT server", OWLINK_PROV_FIELD_TEXT, 63U, false, "e.g. broker.local"}};
+
+/* The application's check of the fields, in the poll (it never blocks): the device name becomes
+ * a host name. NULL accepts; a message refuses, shown for field *bad. */
+static const char *check_fields(void *user, const char *const values[], uint8_t count,
+                                uint8_t *bad) {
+  const char *name = values[0];
+  const char *why = NULL;
+  size_t i;
+
+  (void)user;
+  (void)count;
+  for (i = 0U; (name[i] != '\0') && (why == NULL); i++) {
+    char c = name[i];
+
+    if (!(((c >= 'a') && (c <= 'z')) || ((c >= 'A') && (c <= 'Z')) ||
+          ((c >= '0') && (c <= '9')) || ((c == '-') && (i > 0U)))) {
+      why = "letters, digits and - only";
+      *bad = 0U;
+    }
+  }
+  return why;
+}
+
+/* The fields' values as the handler holds them (the store's, current). */
+static void print_values(void) {
+  const char *name = owlink_prov_value(&s_prov, "name");
+  const char *mqtt = owlink_prov_value(&s_prov, "mqtt");
+
+  IMPROV_PORT.print("VALUES name=");
+  IMPROV_PORT.print((name != NULL) ? name : "(none)");
+  IMPROV_PORT.print(" mqtt=");
+  IMPROV_PORT.println((mqtt != NULL) ? mqtt : "(none)");
+}
+#endif
 
 /* The manager's events (inside owlink_poll(), from loop()). */
 static void wifi_event(void *user, const owlink_event_t *event) {
@@ -111,11 +153,17 @@ static void prov_event(const owlink_prov_event_t *e, void *user) {
       IMPROV_PORT.print(owlink_reason_name(e->join_reason));
     }
   }
-  if ((e->id == OWLINK_PROV_EVENT_CONNECTED) || (e->id == OWLINK_PROV_EVENT_STOPPED)) {
+  if ((e->id == OWLINK_PROV_EVENT_CONNECTED) || (e->id == OWLINK_PROV_EVENT_STOPPED) ||
+      (e->id == OWLINK_PROV_EVENT_VALUES) || (e->id == OWLINK_PROV_EVENT_NETWORKS)) {
     IMPROV_PORT.print(" result=");
     IMPROV_PORT.print(owlink_result_name(e->result));
   }
   IMPROV_PORT.println();
+#if OWLINK_PROV_FIELDS_MAX >= 2
+  if (e->id == OWLINK_PROV_EVENT_VALUES) {
+    print_values();
+  }
+#endif
 }
 
 /* Called once when the handler initialises the manager itself (nothing was saved). */
@@ -202,6 +250,12 @@ void setup(void) {
   s_pcfg.ap_password = AP_PASSWORD;
   s_pcfg.cant_connect_ms = 60000UL;
   s_pcfg.timeout_ms = 600000UL;
+  s_pcfg.page_title = "OpenWiFiLink example";
+#if OWLINK_PROV_FIELDS_MAX >= 2
+  s_pcfg.fields = s_fields;
+  s_pcfg.field_count = (uint8_t)(sizeof(s_fields) / sizeof(s_fields[0]));
+  s_pcfg.check = check_fields;
+#endif
   s_setup.m = &s_wifi;
   s_setup.port = &s_port;
   s_setup.config = s_data.has_config ? &s_data.config : &s_app_config;
@@ -221,6 +275,9 @@ void setup(void) {
   }
   (void)owlink_prov_set_event_cb(&s_prov, prov_event, NULL);
   s_prov_ok = true;
+#if OWLINK_PROV_FIELDS_MAX >= 2
+  print_values();
+#endif
   if (!saved) {
     (void)owlink_prov_start(&s_prov); /* nothing saved: a session at once */
   }
